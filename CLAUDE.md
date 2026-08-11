@@ -43,6 +43,15 @@ docker compose exec django python manage.py <command>
 - Windows 本地开发：GDAL/PROJ 路径与 `CELERY_TASK_ALWAYS_EAGER` 在 `config/settings_local.py` 中配置（不提交，`settings.py` 末尾自动导入）。settings_local 里 water_auto 参照文件路径指向 `srcdata/`。
 - 无 CI、无 pre-commit、无 Makefile、无 pyproject.toml。
 
+## Git 工作流
+
+- **每次任务开始先创建新分支**：`git checkout -b <type>/<简短描述>`（type 与 Conventional Commits 一致：feat/fix/docs/refactor/chore 等），任务完成后合并回 `main` 并删除分支
+- **小步提交**：每完成一项开发、修复或文档编写，立即提交一次
+- **提交信息使用 Conventional Commits 格式**：`<type>(<scope>): <description>`，如 `feat(leg_ena): add bbox validation`、`fix(water_auto): handle missing waterbody.tif`
+- 常用 type：`feat`（新功能）、`fix`（修复）、`refactor`（重构）、`docs`（文档）、`chore`（构建/杂务）、`perf`（性能）、`test`（测试）
+- **测试代码不入库**：`**/tests/`、`config/test_settings.py` 及测试数据已在 `.gitignore` 中排除
+- **禁止提交** `.env`、`config/settings_local.py` 等敏感/本地配置（已在 `.gitignore` 中排除）
+
 ## 数据库：MySQL + PostGIS 双库
 
 | 别名 | 引擎 | 用途 |

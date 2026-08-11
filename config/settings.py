@@ -1,0 +1,240 @@
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-secret-key-change-in-production")
+DEBUG = os.environ.get("DJANGO_DEBUG", "True") == "True"
+ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
+    "django.contrib.gis",
+    "rest_framework",
+
+    "corsheaders",
+    "apps.core.apps.CoreConfig",
+    "apps.atmos_trace.apps.AtmosTraceConfig",
+    "apps.black_water.apps.BlackWaterConfig",
+    "apps.clip_connectfunc.apps.ClipConnectfuncConfig",
+    "apps.est_ph.apps.EstPhConfig",
+    "apps.forest_land_optics.apps.ForestLandOpticsConfig",
+    "apps.leg_ena.apps.LegEnaConfig",
+    "apps.leg_occupy_land.apps.LegOccupyLandConfig",
+    "apps.leg_tsm.apps.LegTsmConfig",
+    "apps.sea_ea.apps.SeaEaConfig",
+    "apps.vgt_des.apps.VgtDesConfig",
+    "apps.water_auto.apps.WaterAutoConfig",
+    "apps.llm.apps.LlmConfig",
+]
+
+MIDDLEWARE = [
+    "corsheaders.middleware.CorsMiddleware",
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+
+ROOT_URLCONF = "config.urls"
+
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.debug",
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = "config.wsgi.application"
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": os.environ.get("MYSQL_NAME", "rsdb"),
+        "HOST": os.environ.get("MYSQL_HOST", "localhost"),
+        "PORT": int(os.environ.get("MYSQL_PORT", "3306")),
+        "USER": os.environ.get("MYSQL_USER", "root"),
+        "PASSWORD": os.environ.get("MYSQL_PASSWORD", ""),
+        "OPTIONS": {"charset": "utf8mb4"},
+    },
+    "spatial": {
+        "ENGINE": "django.contrib.gis.db.backends.postgis",
+        "NAME": os.environ.get("PG_NAME", "spatial_db"),
+        "HOST": os.environ.get("PG_HOST", "localhost"),
+        "PORT": int(os.environ.get("PG_PORT", "5432")),
+        "USER": os.environ.get("PG_USER", "postgres"),
+        "PASSWORD": os.environ.get("PG_PASSWORD", ""),
+    },
+    "forest_land_optics": {
+        "ENGINE": "django.contrib.gis.db.backends.postgis",
+        "NAME": os.environ.get("FOREST_LAND_OPTICS_DB_NAME", "gj2"),
+        "HOST": os.environ.get("FOREST_LAND_OPTICS_DB_HOST", "117.50.164.132"),
+        "PORT": int(os.environ.get("FOREST_LAND_OPTICS_DB_PORT", "5433")),
+        "USER": os.environ.get("FOREST_LAND_OPTICS_DB_USER", "postgres"),
+        "PASSWORD": os.environ.get("FOREST_LAND_OPTICS_DB_PASSWORD", "zkyaircas728"),
+    },
+}
+
+DATABASE_ROUTERS = ["config.db_router.SpatialRouter"]
+
+AUTH_PASSWORD_VALIDATORS = []
+
+LANGUAGE_CODE = "zh-hans"
+TIME_ZONE = "Asia/Shanghai"
+USE_I18N = True
+USE_TZ = True
+
+STATIC_URL = "static/"
+STATIC_ROOT = BASE_DIR / "static"
+
+MEDIA_URL = "media/"
+MEDIA_ROOT = os.environ.get("MEDIA_ROOT", str(BASE_DIR / "media"))
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+CORS_ALLOW_ALL_ORIGINS = os.environ.get("CORS_ALLOW_ALL", "True") == "True"
+CORS_ALLOWED_ORIGINS = os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if os.environ.get("CORS_ALLOWED_ORIGINS") else []
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.AllowAny",
+    ],
+    "DEFAULT_RENDERER_CLASSES": [
+        "rest_framework.renderers.JSONRenderer",
+    ],
+    "EXCEPTION_HANDLER": "apps.core.exceptions.core_exception_handler",
+    "UNAUTHENTICATED_USER": None,
+    "DEFAULT_PAGINATION_CLASS": "apps.core.pagination.StandardPagination",
+    "PAGE_SIZE": 20,
+}
+
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_TIMEZONE = "Asia/Shanghai"
+CELERY_TASK_DEFAULT_RETRY_DELAY = 30
+CELERY_TASK_MAX_RETRIES = 3
+CELERY_TASK_TRACK_STARTED = True
+# 任务超时：solo pool 串行执行，过长超时会让单个卡死任务阻塞整个 worker 数小时。
+# 收敛到 15 分钟软超时 / 30 分钟硬超时，病态任务快速失败而非"进程卡死"。
+CELERY_TASK_SOFT_TIME_LIMIT = 900
+CELERY_TASK_TIME_LIMIT = 1800
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "verbose": {
+            "format": "{levelname} {asctime} {module} {message}",
+            "style": "{",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "verbose",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": os.environ.get("LOG_LEVEL", "INFO"),
+    },
+}
+
+# Temp file settings
+TEMP_TTL_MINUTES = int(os.environ.get("TEMP_TTL_MINUTES", "1440"))
+MAX_UPLOAD_SIZE_MB = int(os.environ.get("MAX_UPLOAD_SIZE_MB", "2048"))
+
+# forest_land_optics settings
+FOREST_LAND_OPTICS_MASK_SHP = os.environ.get(
+    "FOREST_LAND_OPTICS_MASK_SHP",
+    "/mnt/srcdata/model_data/ForestLand_Optics/fzdata/Mask_Shapefile.shp",
+)
+FOREST_LAND_OPTICS_ROI_SHP = os.environ.get(
+    "FOREST_LAND_OPTICS_ROI_SHP",
+    "/mnt/srcdata/model_data/ForestLand_Optics/pengze1.shp",
+)
+
+# === 阶段一：大模型智能输入解析（apps.llm）===
+# OpenAI 兼容接口（公网 API 开发期；后续按红线#3 可切换本地 vLLM/Ollama，仅需改 base_url/model）
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-plus")
+LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "30"))
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
+# parse 接口失败时是否回灌校验错误重试一次
+LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
+# 本地地名参照表开关（查表优先，避免模型猜地名）
+LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() == "true"
+
+# === 阶段一扩展：对话记忆（apps.llm.context / summarize）===
+# 短期记忆 = 上下文滑动窗口：窗口占用达到 SUMMARY_RATIO 时自动摘要最早消息
+LLM_CONTEXT_MAX_TOKENS = int(os.environ.get("LLM_CONTEXT_MAX_TOKENS", "20000"))
+LLM_CONTEXT_SUMMARY_RATIO = float(os.environ.get("LLM_CONTEXT_SUMMARY_RATIO", "0.75"))
+LLM_CONTEXT_CHUNK_TOKENS = int(os.environ.get("LLM_CONTEXT_CHUNK_TOKENS", "4000"))
+LLM_CONTEXT_RESERVE = int(os.environ.get("LLM_CONTEXT_RESERVE", "2048"))
+LLM_CONTEXT_SUMMARY_MAX_TOKENS = int(os.environ.get("LLM_CONTEXT_SUMMARY_MAX_TOKENS", "512"))
+# token 估算启发式：CJK 每字约 factor 个 token，其余按 /divisor
+LLM_TOKEN_CJK_FACTOR = float(os.environ.get("LLM_TOKEN_CJK_FACTOR", "0.6"))
+LLM_TOKEN_LATIN_DIVISOR = float(os.environ.get("LLM_TOKEN_LATIN_DIVISOR", "4"))
+
+# === 阶段零：数据质量预检 + 智能大气校正选型（apps.llm.vision / rules / atmos / recommend）===
+# 视觉 VLM（DashScope compatible-mode 多模态；方案 6.7.2 V1 档 qwen3-vl-flash）
+LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "qwen3-vl-flash")
+LLM_VISION_TIMEOUT = int(os.environ.get("LLM_VISION_TIMEOUT", "30"))
+LLM_VISION_MAX_TOKENS = int(os.environ.get("LLM_VISION_MAX_TOKENS", "512"))
+# 视觉链路独立 key/base_url（用户要求：VLM key 与 LLM 分开）；未设时回退 LLM_API_KEY/LLM_BASE_URL
+LLM_VISION_API_KEY = os.environ.get("LLM_VISION_API_KEY", "")
+LLM_VISION_BASE_URL = os.environ.get("LLM_VISION_BASE_URL", "")
+# 预检判定阈值：云量 > 阈值 → reject + 推荐替代影像（方案 P0_A2 默认 60%）；条带评分 >= 阈值 → pass_with_flag
+PRECHECK_CLOUD_THRESHOLD = float(os.environ.get("PRECHECK_CLOUD_THRESHOLD", "60"))
+PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "50"))
+# 缩略图边长上限（红线#3：仅 ≤512px JPEG 上传公网，不可还原原始地物细节）
+PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
+# 天地图替代影像检索（可插拔适配器；key/URL 未配置或调用失败 → 降级为询问用户）
+TIANDITU_API_KEY = os.environ.get("TIANDITU_API_KEY", "")
+TIANDITU_IMAGE_SEARCH_URL = os.environ.get("TIANDITU_IMAGE_SEARCH_URL", "")
+TIANDITU_TIMEOUT = int(os.environ.get("TIANDITU_TIMEOUT", "8"))
+
+# water_auto settings
+WATER_AUTO_WATERBODY_PATH = os.environ.get(
+    "WATER_AUTO_WATERBODY_PATH",
+    "/mnt/srcdata/课题二测试数据/水生态破坏/大范围/五参数/waterbody.tif",
+)
+WATER_AUTO_HAB_SHP_PATH = os.environ.get(
+    "WATER_AUTO_HAB_SHP_PATH",
+    "/mnt/srcdata/model_data/Water_Auto/shuihua/zsz/HAB_visual.shp",
+)
+WATER_AUTO_ACCURACY_DATA_DIR = os.environ.get(
+    "WATER_AUTO_ACCURACY_DATA_DIR",
+    "/mnt/srcdata",
+)
+# 水体掩膜栅格化：True=所有与矢量相交的边界像元置 1（更保守，细水体不丢，默认与原实现一致）；
+# False=仅像元中心落在矢量内的像元置 1（更精确但细水体可能漏判）。如需更高精度可设 WATER_AUTO_MASK_ALL_TOUCHED=false。
+WATER_AUTO_MASK_ALL_TOUCHED = os.environ.get("WATER_AUTO_MASK_ALL_TOUCHED", "true").lower() == "true"
+
+# Override with local settings if present (for development)
+try:
+    from .settings_local import *  # noqa
+except ImportError:
+    pass

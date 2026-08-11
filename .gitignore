@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# 环境与本地配置
+.env
+config/settings_local.py
+
+# 数据库
+db.sqlite3
+
+# 测试相关（单元测试、缓存与测试数据，不纳入版本控制）
+**/tests/
+config/test_settings.py
+.pytest_cache/
+test_media/
+_water_test_tif/
+
+# 运行产物（上传/结果/临时输出）
+media/
+result/
+logs/
+
+# 外部参照数据（容器用数据卷挂载）
+srcdata/
+bj_ref/
+
+# 大体积影像数据
+*.tif
+*.tif.aux.xml
+*.tif.ovr
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地工具
+.claude/

@@ -1,0 +1,200 @@
+import logging
+import shutil
+from pathlib import Path
+from django.conf import settings
+from django.utils import timezone
+from django.shortcuts import get_object_or_404
+from rest_framework import viewsets, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import MultiPartParser, FormParser
+
+from .models import TaskResult
+
+logger = logging.getLogger(__name__)
+
+
+def _init_task_stage(task):
+    """任务创建时初始化阶段事件（工作流阶段展示用）。"""
+    task.stage = "queued"
+    task.progress = 0
+    task.stage_log = [{
+        "ts": timezone.now().isoformat(),
+        "stage": "queued",
+        "progress": 0,
+        "message": "任务已提交",
+    }]
+
+
+class BaseViewSet(viewsets.GenericViewSet):
+    serializer_class = None
+    parser_classes = [MultiPartParser, FormParser]
+    module_name = ""
+
+    def get_module_name(self):
+        return self.module_name or self.__class__.__module__.split(".")[-2]
+
+    @action(detail=False, methods=["get"])
+    def health(self, request):
+        return Response({
+            "status": "ok",
+            "service": self.get_module_name(),
+        })
+
+    @action(detail=False, methods=["post"])
+    def process(self, request):
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "process(%s) FILES=%s POST=%s",
+            self.get_module_name(),
+            {k: [getattr(f, "name", None) for f in v] for k, v in request.FILES.lists()},
+            {k: str(v)[:100] for k, v in request.POST.items()},
+        )
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        task = TaskResult.objects.create(
+            module=self.get_module_name(),
+            status=TaskResult.Status.PENDING,
+            params={k: v for k, v in serializer.validated_data.items() if k != "input_files"},
+        )
+        _init_task_stage(task)
+        task.save(update_fields=["stage", "progress", "stage_log"])
+
+        saved_files = self._save_files(serializer.validated_data["input_files"], task.id)
+        task.input_files = saved_files
+        task.save(update_fields=["input_files"])
+
+        task = self._resolve_effective_bbox(task, saved_files)
+
+        try:
+            from apps.core.tasks import execute_algorithm
+            execute_algorithm.delay(
+                module_name=self.get_module_name(),
+                task_id=task.id,
+                input_files=saved_files,
+                params=task.params,
+            )
+        except Exception:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.exception(f"Failed to enqueue task {task.id}")
+
+        return Response({
+            "task_id": task.id,
+            "status": "pending",
+            "message": "任务已提交",
+        }, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)")
+    def task_status(self, request, task_id=None):
+        task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
+        return Response(task.to_dict(request=request))
+
+    @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)/download")
+    def download(self, request, task_id=None):
+        task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
+        if task.status != TaskResult.Status.SUCCESS:
+            raise ValidationError("任务尚未完成")
+        filename = request.query_params.get("file")
+        if not filename:
+            raise ValidationError("缺少 file 参数")
+        if filename not in task.result_files:
+            raise ValidationError("文件不存在于任务结果中")
+        file_path = task.result_files[filename]
+        if not isinstance(file_path, str) or not Path(file_path).exists():
+            raise ValidationError("文件不存在或结果为非文件类型")
+        from django.http import FileResponse
+        return FileResponse(open(Path(file_path), "rb"), filename=Path(file_path).name)
+
+    @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)/preview")
+    def preview(self, request, task_id=None):
+        task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
+        filename = request.query_params.get("file")
+        if not filename:
+            raise ValidationError("缺少 file 参数")
+        inputs = task.input_files or []
+        if not isinstance(inputs, list):
+            raise ValidationError("任务无输入文件记录")
+        match = next((p for p in inputs if Path(p).name == filename), None)
+        if not match:
+            raise ValidationError("文件不属于该任务输入")
+        file_path = Path(match)
+        if not file_path.exists():
+            raise ValidationError("输入文件不存在")
+        from apps.core.raster import render_thumbnail
+        jpeg = render_thumbnail(str(file_path))
+        if jpeg is None:
+            raise ValidationError("无法生成缩略图")
+        from django.http import HttpResponse
+        return HttpResponse(jpeg, content_type="image/jpeg")
+
+    @action(detail=False, methods=["post"])
+    def cleanup(self, request):
+        cutoff = timezone.now() - timezone.timedelta(minutes=settings.TEMP_TTL_MINUTES)
+        deleted_count = TaskResult.objects.filter(
+            module=self.get_module_name(), created_at__lt=cutoff
+        ).count()
+        for task in TaskResult.objects.filter(module=self.get_module_name(), created_at__lt=cutoff):
+            work_dir = Path(settings.MEDIA_ROOT) / "work" / str(task.id)
+            if work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+            task.delete()
+        return Response({"deleted": deleted_count})
+
+    def _save_files(self, files, task_id):
+        saved = []
+        upload_dir = Path(settings.MEDIA_ROOT) / "uploads" / str(task_id)
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            dest = upload_dir / f.name
+            with open(dest, "wb") as buf:
+                for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            saved.append(str(dest))
+        return saved
+
+    def _resolve_effective_bbox(self, task, saved_files):
+        """bbox 缺省时，用首个输入 TIF 的地理矩形范围（4326 列表）作为有效 bbox。
+
+        使各算法模块的既有 bbox 裁剪逻辑自动生效，把计算范围钳制在 TIF 范围内。
+        无论用户以字符串（"minlon,minlat,maxlon,maxlat"）还是列表提交，
+        均统一规整为 [float, float, float, float]，避免模块内 str/float 比较崩溃。
+        """
+        if task.params.get("bbox"):
+            bbox = self._coerce_bbox(task.params["bbox"])
+            if bbox:
+                task.params["bbox"] = bbox
+                task.save(update_fields=["params"])
+            return task
+        tif = next(
+            (f for f in saved_files if str(f).lower().endswith((".tif", ".tiff"))), None
+        )
+        if tif:
+            from apps.core.raster import tif_bounds_4326
+            bounds = tif_bounds_4326(tif)
+            if bounds:
+                task.params["bbox"] = bounds  # [minlon, minlat, maxlon, maxlat]
+                task.save(update_fields=["params"])
+            else:
+                logger.warning(
+                    "TIF 读不到地理范围/CRS，跳过 bbox 注入与参照 ST_Intersects 过滤: %s", tif
+                )
+        return task
+
+    @staticmethod
+    def _coerce_bbox(raw):
+        """把字符串或列表形式的 bbox 规整为 4 个浮点数列表；不合法返回 None。"""
+        if not raw:
+            return None
+        if isinstance(raw, str):
+            parts = [x.strip() for x in raw.split(",")]
+        else:
+            parts = list(raw)
+        try:
+            vals = [float(x) for x in parts]
+        except (TypeError, ValueError):
+            return None
+        return vals if len(vals) == 4 else None

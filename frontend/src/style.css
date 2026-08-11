@@ -1,0 +1,134 @@
+/* ============================================================
+   设计令牌 · 测绘工作台（遥感影像工作流）
+   色板：canvas 纸面 / surface 卡片 / ink 墨色 / pine 植被绿
+   字体：中文系统无衬线 + 等宽字体承载数据读数
+   ============================================================ */
+:root {
+  --canvas: #f1efe8;
+  --surface: #fbf9f4;
+  --surface-2: #f4f1e9;
+  --ink: #262b30;
+  --ink-2: #6d737c;
+  --ink-3: #a8aeb5;
+  --line: #e1ded3;
+  --line-2: #ece9df;
+  --pine: #1e5445;
+  --pine-deep: #184337;
+  --ochre: #b27a2e;
+  --clay: #c2504a;
+
+  /* 检视台（暗）——测绘内业检视灯台的色块，页面唯一暗色器具 */
+  --plate: #21272c;
+  --plate-2: #2a3138;
+  --plate-line: #3a434b;
+  --plate-ink: #98a2ab;
+  --plate-bright: #d7dde2;
+
+  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei', sans-serif;
+  --mono: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+
+  /* ---------- Element Plus 主题 ---------- */
+  --el-color-primary: #1e5445;
+  --el-color-primary-light-3: #62877d;
+  --el-color-primary-light-5: #8faaa2;
+  --el-color-primary-light-7: #bcccc7;
+  --el-color-primary-light-8: #d2ddda;
+  --el-color-primary-light-9: #e8eeec;
+  --el-color-primary-dark-2: #184337;
+
+  --el-color-success: #3e6b52;
+  --el-color-success-light-3: #789786;
+  --el-color-success-light-5: #9fb5a9;
+  --el-color-success-light-7: #c5d3cb;
+  --el-color-success-light-8: #d8e1dc;
+  --el-color-success-light-9: #ecf0ee;
+  --el-color-success-dark-2: #325642;
+
+  --el-color-warning: #b27a2e;
+  --el-color-warning-light-3: #c9a26d;
+  --el-color-warning-light-5: #d9bd97;
+  --el-color-warning-light-7: #e8d7c0;
+  --el-color-warning-light-8: #f0e4d5;
+  --el-color-warning-light-9: #f7f2ea;
+  --el-color-warning-dark-2: #8e6225;
+
+  --el-color-danger: #c2504a;
+  --el-color-danger-light-3: #d48580;
+  --el-color-danger-light-5: #e0a8a5;
+  --el-color-danger-light-7: #edcbc9;
+  --el-color-danger-light-8: #f3dcdb;
+  --el-color-danger-light-9: #f9eeed;
+  --el-color-danger-dark-2: #9b403b;
+
+  --el-color-info: #5a6472;
+  --el-color-info-light-3: #8c939c;
+  --el-color-info-light-5: #adb2b9;
+  --el-color-info-light-7: #ced1d5;
+  --el-color-info-light-8: #dee0e3;
+  --el-color-info-light-9: #eff0f1;
+  --el-color-info-dark-2: #48505b;
+
+  --el-bg-color: var(--surface);
+  --el-bg-color-page: var(--canvas);
+  --el-bg-color-overlay: var(--surface);
+  --el-fill-color-blank: var(--surface);
+  --el-fill-color-light: #f3f1ea;
+  --el-fill-color-lighter: #f6f4ed;
+  --el-fill-color-extra-light: #f8f6f0;
+  --el-fill-color-dark: #e8e5db;
+  --el-border-color: #e1ded3;
+  --el-border-color-light: #e6e3d9;
+  --el-border-color-lighter: #ebe8df;
+  --el-border-color-extra-light: #f0ede5;
+  --el-border-color-dark: #d8d5c9;
+  --el-text-color-primary: #262b30;
+  --el-text-color-regular: #3e444b;
+  --el-text-color-secondary: #6d737c;
+  --el-text-color-placeholder: #a8aeb5;
+  --el-text-color-disabled: #c2c7cc;
+  --el-border-radius-base: 6px;
+  --el-border-radius-small: 4px;
+  --el-box-shadow-light: 0 1px 2px rgba(38, 43, 48, .04), 0 6px 16px rgba(38, 43, 48, .05);
+  --el-box-shadow: 0 2px 6px rgba(38, 43, 48, .07), 0 12px 28px rgba(38, 43, 48, .08);
+}
+
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
+body {
+  font-family: var(--sans);
+  font-size: 14px;
+  color: var(--ink);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+::selection { background: rgba(30, 84, 69, .16); }
+:focus-visible { outline: 2px solid var(--pine); outline-offset: 2px; }
+
+.mono { font-family: var(--mono); }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #d8d5c9; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #c4c0b2; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- 流水线节点卡片通用结构 ---------- */
+.node-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.node-index {
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: .08em;
+  color: var(--ink-3);
+  min-width: 24px;
+  transition: color .25s ease;
+}
+.node-index.active { color: var(--pine); }
+.node-title { font-size: 14px; font-weight: 600; margin: 0; color: var(--ink); letter-spacing: .01em; }
+.node-flex { flex: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

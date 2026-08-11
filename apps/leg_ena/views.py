@@ -1,0 +1,47 @@
+from rest_framework import status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from apps.core.views import BaseViewSet
+from apps.core.models import TaskResult
+from .serializers import LegEnaProcessSerializer
+
+
+class LegEnaViewSet(BaseViewSet):
+    serializer_class = LegEnaProcessSerializer
+    module_name = "leg_ena"
+
+    @action(detail=False, methods=["post"])
+    def process(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        task = TaskResult.objects.create(
+            module=self.module_name,
+            status=TaskResult.Status.PENDING,
+            params={k: v for k, v in serializer.validated_data.items() if k != "input_files"},
+        )
+
+        saved_files = self._save_files(serializer.validated_data["input_files"], task.id)
+        task.input_files = saved_files
+        task.save(update_fields=["input_files"])
+
+        task = self._resolve_effective_bbox(task, saved_files)
+
+        try:
+            from .tasks import leg_ena_task
+            leg_ena_task.delay(
+                task_id=task.id,
+                input_files=saved_files,
+                params=task.params,
+            )
+        except Exception:
+            import logging
+            logger = logging.getLogger(__name__)
+            logger.exception(f"Failed to enqueue task {task.id}")
+
+        return Response({
+            "task_id": task.id,
+            "status": "pending",
+            "message": "任务已提交",
+        }, status=status.HTTP_202_ACCEPTED)

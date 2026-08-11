@@ -1,0 +1,105 @@
+# AGENTS.md
+
+## 架构
+
+**Django 6.0.7 + DRF 3.15** 单体内应用，用于遥感影像处理。已从 FastAPI 迁移到单端口架构。
+
+- `config/` — Django 项目配置、URL 路由、数据库路由
+- `apps/core/` — 公共库（BaseViewSet、BaseProcessSerializer、TaskResult 模型、Celery 配置、存储、异常处理器、分页）
+- `apps/<module>/` — 11 个算法模块，每个模块包含：`views.py`、`urls.py`、`serializers.py`、`tasks.py`、`algorithms/algorithm.py`
+
+## 双数据库（MySQL + PostGIS）
+
+| 数据库别名 | 引擎 | 用途 |
+|----------|--------|-------|
+| `default` | MySQL | 业务数据（core.TaskResult、auth、admin） |
+| `spatial` | PostGIS | 算法模型数据（全部 11 个模块） |
+
+通过 `config.db_router.SpatialRouter` 路由。所有 app 模型写入 `spatial` 库；其余数据写入 `default` 库。
+
+## URL 自动发现
+
+`config/urls.py` 自动导入所有 `apps.*.urls` 模块。路由如下：
+
+```
+/api/v1/<module_name>/
+  GET  health                        → {"status":"ok","service":"<module>"}
+  POST process                       → 上传文件、创建 TaskResult、入队 Celery 任务
+  GET  tasks/<id>                    → 任务状态 + result_files/render_data
+  GET  tasks/<id>/download?file=...  → 下载结果文件
+  POST cleanup                       → 删除过期的 TaskResult
+```
+
+所有 app 使用 `DefaultRouter(trailing_slash=False)` — 注意 **没有尾部斜杠**。
+
+## API 约定
+
+- 无认证（默认 AllowAny，UNAUTHENTICATED_USER=None）
+- 仅返回 JSON（无 Browsable API）
+- 错误格式：`{"error": "<detail>", "status_code": N}`
+- 分页：`?page=1&page_size=20`（最大 100）
+- 文件上传：multipart/form-data，字段名为 `input_files`（同名多文件，无需方括号）
+- 允许的扩展名和最大上传大小由各 app 的 serializer 定义
+
+## 任务生命周期
+
+1. POST `/api/v1/<module>/process` → 文件保存到 `media/uploads/<task_id>/` → 创建 `TaskResult(status=pending)` → 入队 Celery 任务
+2. Celery 任务以 `(input_paths, bbox, output_dir, output_name, **extra_params)` 调用 `apps.<module>.algorithms.algorithm.run()`
+3. `run()` 返回 `{"filename": "/path/to/result"}` 字典 → 保存到 `TaskResult.result_files`
+4. 完成后：结果文件可通过 `/tasks/<id>/download?file=<name>` 获取，任务状态响应中包含渲染数据（TIF 对应 base64 PNG，.geojson 对应 GeoJSON）
+
+## 设置
+
+- 在 `manage.py` 中通过 `python-dotenv` 加载 `.env`
+- 通过 `config/settings_local.py` 覆盖（不提交，在 `settings.py` 末尾导入）。用于 Windows 本地 GDAL 路径和 `CELERY_TASK_ALWAYS_EAGER`
+- 测试：使用 `--settings config.test_settings`，该配置设置 `CELERY_TASK_ALWAYS_EAGER = True`（无需 Redis），且两个数据库均使用 MySQL
+
+## 测试
+
+```powershell
+# 运行全部测试（通过 manage.py 默认或显式使用 test_settings）
+python manage.py test apps --settings config.test_settings
+
+# 运行指定 app/类/测试方法
+python manage.py test apps.core.tests.test_api --settings config.test_settings
+python manage.py test apps.core.tests.test_api.HealthCheckTests --settings config.test_settings
+python manage.py test apps.core.tests.test_api.ProcessEndpointTests.test_process_with_valid_file --settings config.test_settings
+```
+
+- 测试使用 `django.test.TestCase`（不使用 pytest）。不存在 pytest 配置文件
+- `test_async.py` 需要 Redis（不可用时优雅跳过）。其他测试均可在无需 Redis 的情况下使用 eager Celery 运行
+- `test_settings.py` 将两个数据库都覆盖为 MySQL（单元测试不需要 PostGIS）
+
+## 开发工作流
+
+```powershell
+# 首次安装
+pip install -r requirements.txt
+copy .env.example .env
+python manage.py migrate --settings config.settings
+python manage.py migrate --database=spatial --settings config.settings
+
+# 运行开发服务器
+python manage.py runserver --settings config.settings
+
+# 本地开发配置（settings_local.py）存在时自动生效
+```
+
+## Docker
+
+```bash
+docker compose up -d --build
+# 健康检查：curl http://localhost/api/v1/leg_occupy_land/health/
+# 容器内：docker compose exec django python manage.py <command>
+```
+
+7 个服务：django（gunicorn+uvicorn :8000）、celery_worker、celery_beat、redis、mysql、postgis、nginx（:80）。
+
+## 关键约定
+
+- 每个模块 app 必须提供 `algorithms/algorithm.py`，其中包含符合上述签名的 `run()` 函数 — 或者定义自己的 `tasks.py`，其中任务函数直接调用它
+- `apps/core/tasks.py:execute_algorithm` 是通用兜底实现；大多数 app 在 `apps/<module>/tasks.py` 中定义自己的任务
+- `apps/core/serializers.py` 中的 `sanitize_filename()` 会清除上传文件名中的路径遍历、空字节和危险字符
+- 临时文件 TTL：`TEMP_TTL_MINUTES`（默认 1440 分钟 = 24 小时）
+- Dockerfile 中引用的 `scripts/entrypoint.sh` 仓库中尚不存在
+- 无 CI 配置、无 pre-commit、无 Makefile、无 pyproject.toml

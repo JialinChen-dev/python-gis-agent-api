@@ -1,0 +1,21 @@
+# 排除旧 FastAPI 模块和入口
+app/
+run.py
+
+# 排除测试/调试文件
+*.html
+
+# 排除本地开发和环境文件
+.git/
+.gitignore
+.env
+.env.example
+db.sqlite3
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 排除本地数据文件（容器用数据卷）
+media/uploads/
+media/results/
+logs/

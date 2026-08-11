@@ -1,0 +1,353 @@
+<script setup>
+import { ref, computed, nextTick, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import config from '../../config'
+import {
+  store, runActions, applyParseResult, clearParseResult,
+  ensureConversation, loadConversations, loadConversation,
+  startNewConversation, manualSummarize, removeConversation, restoreConversation,
+} from '../../store'
+import { parseParams } from '../../api'
+import { getModule } from '../../modules'
+import { mockReply } from '../../mock/chat'
+
+const input = ref('')
+const listRef = ref(null)
+
+const quickChips = [
+  '帮我分析太湖西北部叶绿素浓度',
+  '识别黑臭水体',
+  '分析耕地侵占',
+  '介绍一下工作流节点',
+]
+
+// ---- 参数解析结果卡片 ----
+const paramEntries = computed(() => {
+  const p = store.parseResult?.params || {}
+  return Object.entries(p).filter(([, v]) => v !== undefined && v !== '' && v !== null)
+})
+
+const confidenceText = computed(() => {
+  const c = store.parseResult?.confidence
+  return { high: '置信度高', medium: '置信度中', low: '置信度低' }[c] || ''
+})
+
+function buildParseReply(res) {
+  if (!res.module) {
+    return res.errors?._message || '未能解析出可用参数，请换一种描述方式。'
+  }
+  const mod = getModule(res.module)
+  const lines = [`已将你的需求解析为：`, `- 模块：${mod?.label || res.module}（${res.module}）`]
+  if (res.region?.length) {
+    const r = res.region[0]
+    lines.push(`- 区域：${r.name}（bbox: ${r.bbox.join(',')}）`)
+  }
+  const entries = paramEntries.value
+  if (entries.length) {
+    lines.push(`- 参数：${entries.map(([k, v]) => `${k}=${v}`).join('，')}`)
+  } else {
+    lines.push('- 参数：暂未提取到')
+  }
+  lines.push(`- 置信度：${confidenceText.value || res.confidence}`)
+  if (res.missing_fields?.length) {
+    lines.push(`\n⚠ 缺少必填：${res.missing_fields.join('、')}，可在右侧表单补充后提交。`)
+  }
+  return lines.join('\n')
+}
+
+function scrollBottom() {
+  nextTick(() => {
+    if (listRef.value) listRef.value.scrollTop = listRef.value.scrollHeight
+  })
+}
+
+// ---- 对话记忆（长期记忆：恢复/历史/摘要）----
+onMounted(() => {
+  restoreConversation()
+})
+
+async function onManualSummarize() {
+  try {
+    await manualSummarize()
+    ElMessage.success('已手动摘要')
+    scrollBottom()
+  } catch (e) {
+    ElMessage.error(e.message || '手动摘要失败')
+  }
+}
+
+function onNewConversation() {
+  startNewConversation()
+  ElMessage.success('已开始新会话')
+}
+
+async function onDeleteConv(id) {
+  try {
+    await removeConversation(id)
+    ElMessage.success('已删除会话')
+  } catch (e) {
+    ElMessage.error(e.message || '删除失败')
+  }
+}
+
+async function onHistoryCommand(cmd) {
+  try {
+    await loadConversation(cmd.id)
+    ElMessage.success(`已恢复会话 ${cmd.id}`)
+    scrollBottom()
+  } catch (e) {
+    ElMessage.error(e.message || '会话恢复失败')
+  }
+}
+
+async function send() {
+  const text = input.value.trim()
+  if (!text || store.aiThinking) return
+  input.value = ''
+  store.messages.push({ role: 'user', content: text })
+  scrollBottom()
+  store.aiThinking = true
+  try {
+    if (config.LLM_PARSE_ENABLED) {
+      const files = store.uploadFiles.map((f) => {
+        const raw = f.raw || f
+        return { name: raw.name || '', size: raw.size || 0 }
+      })
+      const cid = await ensureConversation()
+      const res = await parseParams({
+        module: store.moduleLocked ? store.moduleKey : '',
+        message: text,
+        history: store.messages
+          .filter((m) => m.role !== 'system')
+          .map(({ role, content }) => ({ role, content }))
+          .slice(-8),
+        files,
+        conversationId: cid,
+      })
+      store.conversationId = res.conversation_id || cid
+      store.contextPercent = res.context_percent ?? store.contextPercent
+      if (res.summary_triggered) {
+        store.summaryTriggered = true
+        store.messages.push({ role: 'system', content: '系统已将较早对话压缩为摘要，以保持上下文高效。' })
+        ElMessage.info('较早对话已自动摘要')
+      }
+      applyParseResult(res)
+      store.messages.push({ role: 'ai', content: buildParseReply(res) })
+      loadConversations() // 刷新历史会话列表的条数
+    } else {
+      const r = await mockReply(text, { moduleKey: store.moduleKey })
+      store.messages.push({ role: 'ai', content: r.reply })
+      runActions(r.actions)
+    }
+  } catch (e) {
+    // 后端未配置 LLM / 服务异常 → 降级本地规则引擎
+    try {
+      const r = await mockReply(text, { moduleKey: store.moduleKey })
+      store.messages.push({
+        role: 'ai',
+        content: `${r.reply}\n\n（智能参数解析服务暂不可用：${e.message}，已降级为本地规则引擎）`,
+      })
+      runActions(r.actions)
+    } catch {
+      store.messages.push({ role: 'ai', content: `请求 AI 服务失败：${e.message}` })
+    }
+  } finally {
+    store.aiThinking = false
+    scrollBottom()
+  }
+}
+
+function confirmAndSubmit() {
+  if (!store.uploadReady) {
+    ElMessage.warning('请先在「数据准备」节点上传 TIF 影像')
+    return
+  }
+  clearParseResult()
+  store.submit()
+}
+</script>
+
+<template>
+  <div class="chat-node">
+    <!-- 对话记忆工具条：上下文百分比 + 手动摘要 / 新会话 / 历史会话 -->
+    <div class="chat-toolbar" v-if="store.contextPercent > 0 || store.conversations.length">
+      <div class="ctx-bar" v-if="store.contextPercent > 0">
+        <el-progress class="ctx-progress" :percentage="Math.round(store.contextPercent)" :stroke-width="6" :show-text="false" />
+        <span class="ctx-text">上下文 {{ Math.round(store.contextPercent) }}%</span>
+      </div>
+      <div class="toolbar-actions">
+        <el-button size="small" :disabled="!store.conversationId || store.aiThinking" @click="onManualSummarize">手动摘要</el-button>
+        <el-button size="small" :disabled="store.aiThinking" @click="onNewConversation">新会话</el-button>
+        <el-dropdown trigger="click" @command="onHistoryCommand" v-if="store.conversations.length">
+          <el-button size="small">历史会话<span class="caret">▾</span></el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="c in store.conversations" :key="c.id" :command="{ id: c.id }">
+                <span class="conv-title">{{ c.title || ('会话 ' + c.id) }}</span>
+                <span class="conv-meta">{{ c.message_count }} 条</span>
+                <span class="conv-del" @click.stop="onDeleteConv(c.id)">删除</span>
+              </el-dropdown-item>
+              <el-dropdown-item v-if="!store.conversations.length" disabled>暂无历史会话</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
+    </div>
+
+    <div class="chat-list" ref="listRef">
+      <div v-for="(m, i) in store.messages" :key="i" class="msg" :class="m.role">
+        <div class="bubble">{{ m.content }}</div>
+      </div>
+      <div v-if="store.aiThinking" class="msg ai">
+        <div class="bubble typing"><span></span><span></span><span></span></div>
+      </div>
+
+      <div v-if="store.parseResult" class="param-card">
+        <div class="param-title">
+          <span>参数解析结果</span>
+          <el-tag size="small" effect="plain" type="success" v-if="confidenceText">{{ confidenceText }}</el-tag>
+        </div>
+        <div class="param-row" v-for="([k, v], i) in paramEntries" :key="i">
+          <span class="param-key">{{ k }}</span>
+          <span class="param-val">{{ v }}</span>
+        </div>
+        <div class="param-missing" v-if="store.parseResult.missing_fields?.length">
+          ⚠ 缺失：{{ store.parseResult.missing_fields.join('、') }}
+        </div>
+        <div class="param-actions">
+          <el-button size="small" type="primary" @click="confirmAndSubmit">
+            确认并提交
+          </el-button>
+          <el-button size="small" @click="clearParseResult">清空</el-button>
+        </div>
+      </div>
+    </div>
+
+    <div class="chat-chips">
+      <button
+        v-for="(c, i) in quickChips" :key="i"
+        class="chip" type="button"
+        @click="input = c"
+      >{{ c }}</button>
+    </div>
+
+    <div class="chat-input">
+      <el-input
+        v-model="input"
+        placeholder="描述你的检测需求，例如「分析太湖西北部叶绿素浓度」…"
+        @keyup.enter="send"
+        :disabled="store.aiThinking"
+      >
+        <template #append>
+          <el-button :loading="store.aiThinking" @click="send">发送</el-button>
+        </template>
+      </el-input>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.chat-node { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 14px 18px 18px; }
+
+/* 对话记忆工具条：固定在聊天面板顶部，滚动消息时不随之滚动 */
+.chat-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: -14px -18px 0;   /* 抵消 .chat-node 顶部内边距，顶到面板顶部 */
+  padding: 12px 18px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.ctx-bar { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.ctx-progress { flex: 1; max-width: 220px; }
+.ctx-text { font-size: 11px; color: var(--ink-3); white-space: nowrap; }
+.toolbar-actions { display: flex; align-items: center; gap: 6px; }
+.caret { font-size: 10px; margin-left: 4px; }
+.conv-title { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+.conv-meta { color: var(--ink-3); font-size: 11px; margin-left: 6px; }
+.conv-del { color: var(--clay); margin-left: 8px; cursor: pointer; font-size: 12px; }
+.conv-del:hover { text-decoration: underline; }
+
+.chat-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+.msg { display: flex; margin-bottom: 12px; }
+.msg.user { justify-content: flex-end; }
+.msg.system { justify-content: center; }
+.msg.system .bubble {
+  background: rgba(128, 128, 128, .08);
+  color: var(--ink-3);
+  font-size: 12px;
+  border-style: dashed;
+  max-width: 92%;
+}
+.bubble {
+  max-width: 86%;
+  padding: 9px 13px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.msg.user .bubble { background: var(--pine); color: #f4f2ea; border: none; }
+.typing span {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  animation: blink 1s infinite;
+}
+.typing span:nth-child(2) { animation-delay: .2s; }
+.typing span:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+
+/* 参数解析结果卡片 */
+.param-card {
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--pine);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.param-title { display: flex; align-items: center; justify-content: space-between; font-weight: 600; margin-bottom: 6px; }
+.param-row { display: flex; gap: 8px; padding: 2px 0; }
+.param-key { color: var(--ink-3); font-family: var(--mono); flex-shrink: 0; }
+.param-val { color: var(--ink); word-break: break-all; }
+.param-missing { color: var(--clay); margin: 6px 0 4px; }
+.param-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+.chat-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0 8px; }
+.chip {
+  appearance: none;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 12px;
+  cursor: pointer;
+  transition: border-color .2s ease, color .2s ease;
+}
+.chip:hover { border-color: var(--pine); color: var(--pine); }
+.chat-input { margin-top: 2px; }
+</style>

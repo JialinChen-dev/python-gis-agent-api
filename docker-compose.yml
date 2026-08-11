@@ -1,0 +1,154 @@
+# ============================================================
+# Docker Compose — 遥感影像处理平台
+# 依赖: docker, docker-compose, .env 文件（从 .env.example 复制）
+# 启动: docker compose up -d
+# 停止: docker compose down
+# ============================================================
+
+services:
+
+  # ---------- Django API 服务 ----------
+  # ASGI 服务, 提供 REST API, 端口 8000
+  # 依赖 mysql+postgis+redis 全部健康后才启动
+  django:
+    build: .                                           # 使用 Dockerfile 构建 Django 镜像
+    command: >                                         # 容器启动命令: gunicorn + uvicorn worker
+      gunicorn config.wsgi:application
+      -w 4                                             # 4 个 worker 进程
+      -k uvicorn.workers.UvicornWorker                 # 使用 Uvicorn ASGI worker
+      --bind 0.0.0.0:8000                              # 监听 8000 端口
+      --max-requests 1200                              # 每个 worker 最多处理 1200 请求后重启
+      --max-requests-jitter 100                        # 重启请求数抖动值, 防止集体重启
+      --timeout 300                                     # worker 超时秒数
+    volumes:
+      - .:/app                                          # 挂载项目代码到 /app (热更新)
+      - media_data:/app/media                           # 持久化用户上传/结果文件
+      - static_data:/app/static                         # 持久化静态文件
+      - ./srcdata:/mnt/srcdata                          # 算法参照数据（水体掩膜/模型权重等）
+    env_file: .env                                      # 从 .env 文件加载环境变量
+    ports:
+      - "8000:8000"                                     # 宿主机 8000 -> 容器 8000
+    depends_on:
+      mysql:
+        condition: service_healthy                      # 等待 MySQL 健康检查通过
+      postgis:
+        condition: service_healthy                      # 等待 PostGIS 健康检查通过
+      redis:
+        condition: service_started                      # 等待 Redis 启动
+    restart: unless-stopped                             # 退出后自动重启（除非手动停止）
+    healthcheck:                                        # Docker 自身健康检查
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/leg_occupy_land/health/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ---------- Celery Worker ----------
+  # 执行异步任务（遥感算法处理）
+  # 依赖 django 启动 + redis 可用
+  celery_worker:
+    build: .
+    command: celery -A apps.core.celery worker -l info -c 2 --max-tasks-per-child 50
+    volumes:
+      - .:/app
+      - media_data:/app/media
+      - ./srcdata:/mnt/srcdata                          # 算法参照数据
+    env_file: .env
+    depends_on:
+      django:
+        condition: service_started
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------- Celery Beat ----------
+  # 定时任务调度器
+  # 依赖 django 启动 + redis 可用
+  celery_beat:
+    build: .
+    command: celery -A apps.core.celery beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    volumes:
+      - .:/app
+    env_file: .env
+    depends_on:
+      django:
+        condition: service_started
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  # ---------- Redis ----------
+  # 消息队列 / 缓存, Celery broker + result backend
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data                                # 持久化 Redis 数据 (RDB/AOF)
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ---------- MySQL ----------
+  # 主业务数据库 (default)
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}          # root 密码 (来自 .env)
+      MYSQL_DATABASE: ${MYSQL_NAME}                        # 初始创建的数据库名 (来自 .env)
+      MYSQL_USER: ${MYSQL_USER}                            # 业务用户名 (来自 .env)
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}                    # 业务用户密码 (来自 .env)
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql                       # 持久化 MySQL 数据文件
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------- PostGIS ----------
+  # 空间数据库 (spatial), 存储 GIS 数据
+  postgis:
+    image: postgis/postgis:15-3.3
+    environment:
+      POSTGRES_DB: ${PG_NAME}                           # 数据库名 (来自 .env)
+      POSTGRES_USER: ${PG_USER}                         # 用户名 (来自 .env)
+      POSTGRES_PASSWORD: ${PG_PASSWORD}                 # 密码 (来自 .env)
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgis_data:/var/lib/postgresql/data           # 持久化 PostGIS 数据文件
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ---------- Nginx ----------
+  # 反向代理, 提供静态/媒体文件服务
+  nginx:
+    image: nginx:1.25-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro           # 挂载 Nginx 配置文件 (只读)
+      - static_data:/static:ro                          # 挂载 Django 静态文件目录 (只读)
+      - media_data:/media:ro                            # 挂载用户媒体文件目录 (只读)
+    ports:
+      - "80:80"                                         # 宿主机 80 -> 容器 80
+    depends_on:
+      - django                                          # 等待 django 启动后再启动
+    restart: unless-stopped
+
+# ---------- 命名卷 ----------
+# 持久化存储, docker compose down 时不会删除
+volumes:
+  media_data:              # Django 用户上传/结果文件
+  static_data:             # Django 静态文件 (collectstatic)
+  redis_data:              # Redis 持久化数据
+  mysql_data:              # MySQL 数据库文件
+  postgis_data:            # PostGIS 数据库文件

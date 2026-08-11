@@ -1,0 +1,112 @@
+from rest_framework import serializers
+
+from apps.core.serializers import BaseProcessSerializer, MultiFileListField
+
+from .models import Conversation, ConversationMessage
+
+
+class PrecheckSerializer(BaseProcessSerializer):
+    """阶段零：数据质量预检 + 智能大气校正选型请求。
+
+    复用 BaseProcessSerializer 的 sanitize/扩展名/大小/重复名/bbox 校验；
+    覆盖 input_files 上限为恰好 1 个 TIF；decisions 为第二段用户答复。
+    """
+
+    input_files = MultiFileListField(
+        min_length=1, max_length=1, help_text="待质检 TIF（恰好 1 个）",
+    )
+    location = serializers.JSONField(
+        required=False, allow_null=True,
+        help_text='地理提示，如 {"name":"巢湖","water_type":"inland"}',
+    )
+    include_thumbnail = serializers.BooleanField(
+        required=False, default=True, help_text="响应是否附带 512px 缩略图 base64",
+    )
+    with_recommend = serializers.BooleanField(
+        required=False, default=False,
+        help_text="即使预检通过也强制检索替代影像（默认仅 reject 时检索）",
+    )
+    decisions = serializers.JSONField(
+        required=False, allow_null=True,
+        help_text='第二段用户答复：[{"decision_id":"atmos_not_configured","consent":true}]',
+    )
+    allowed_extensions = [".tif", ".tiff"]
+    max_upload_size_mb = 2048
+
+    def validate_location(self, value):
+        if not isinstance(value, dict):
+            return None
+        # water_type 非法值宽容置空，不因地理提示报错阻塞预检
+        if value.get("water_type") not in ("inland", "coastal"):
+            value = {k: v for k, v in value.items() if k != "water_type"}
+        return value
+
+    # 与 precheck.py 的降级点 decision_id 保持同步（未知 id 直接 400）
+    VALID_DECISION_IDS = {"vlm_failed", "atmos_not_configured", "tianditu_unavailable"}
+
+    def validate_decisions(self, value):
+        if value is None:
+            return None
+        if not isinstance(value, list):
+            raise serializers.ValidationError("decisions 必须是数组")
+        for d in value:
+            if not isinstance(d, dict) or not d.get("decision_id") or not isinstance(d.get("consent"), bool):
+                raise serializers.ValidationError(
+                    'decisions 每项需为 {"decision_id": "<决策ID>", "consent": true|false}'
+                )
+            if d["decision_id"] not in self.VALID_DECISION_IDS:
+                raise serializers.ValidationError(f"未知 decision_id: {d['decision_id']}")
+        return value
+
+
+class ParseRequestSerializer(serializers.Serializer):
+    module = serializers.CharField(
+        required=False, allow_blank=True,
+        help_text="算法模块 key；为空则让大模型自动 select_module",
+    )
+    message = serializers.CharField(
+        help_text="用户自然语言需求",
+    )
+    history = serializers.ListField(
+        child=serializers.DictField(),
+        required=False, default=list,
+        help_text="会话历史 [{role, content}]",
+    )
+    files = serializers.ListField(
+        child=serializers.DictField(),
+        required=False, default=list,
+        help_text="已上传文件元数据 [{name, size}]",
+    )
+    conversation_id = serializers.IntegerField(
+        required=False, allow_null=True,
+        help_text="会话 ID；提供后以服务端会话为上下文（忽略 history）",
+    )
+
+
+class ConversationMessageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ConversationMessage
+        fields = ["id", "role", "content", "data", "token_count", "created_at"]
+
+
+class ConversationSerializer(serializers.ModelSerializer):
+    summary = serializers.CharField(source="summary_text", read_only=True)
+    message_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Conversation
+        fields = [
+            "id", "title", "status", "context_percent", "summary",
+            "message_count", "created_at", "updated_at",
+        ]
+        read_only_fields = [
+            "id", "status", "context_percent", "summary",
+            "message_count", "created_at", "updated_at",
+        ]
+
+
+class ConversationDetailSerializer(ConversationSerializer):
+    messages = ConversationMessageSerializer(many=True, read_only=True)
+
+    class Meta(ConversationSerializer.Meta):
+        fields = ConversationSerializer.Meta.fields + ["messages"]

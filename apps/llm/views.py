@@ -1,0 +1,135 @@
+import logging
+import shutil
+import uuid
+from pathlib import Path
+
+from django.conf import settings
+from django.db.models import Count
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+
+from apps.core.pagination import StandardPagination
+from apps.core.views import BaseViewSet
+
+from .context import run_manual_summary
+from .llm_client import LlmError, LlmUnconfigured
+from .models import Conversation
+from .precheck import run_precheck
+from .serializers import (
+    ConversationDetailSerializer,
+    ConversationSerializer,
+    ParseRequestSerializer,
+    PrecheckSerializer,
+)
+from .service import _system_prompt, run_parse
+
+logger = logging.getLogger(__name__)
+
+
+class PrecheckViewSet(viewsets.ViewSet):
+    """阶段零：数据质量预检 + 智能大气校正选型。POST /api/v1/llm/precheck
+
+    同步两段式：第一段不带 decisions 返回 need_decision 待确认列表；
+    第二段带 decisions 提交用户答复（同意→应用降级 / 拒绝→aborted 中断）。
+    """
+
+    serializer_class = PrecheckSerializer
+    parser_classes = [MultiPartParser, FormParser]
+
+    def create(self, request):
+        serializer = self.serializer_class(
+            data=request.data, context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        upload = data["input_files"][0]
+        tmp_dir = Path(settings.MEDIA_ROOT) / "precheck" / uuid.uuid4().hex
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        dest = tmp_dir / upload.name
+        try:
+            with open(dest, "wb") as buf:
+                for chunk in upload.chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            result = run_precheck(
+                str(dest),
+                location=data.get("location"),
+                bbox=BaseViewSet._coerce_bbox(data.get("bbox")),
+                include_thumbnail=data.get("include_thumbnail", True),
+                with_recommend=data.get("with_recommend", False),
+                decisions=data.get("decisions"),
+            )
+        finally:
+            # 同步端点：请求结束即清理临时文件，不留残留
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if result.get("error"):
+            return Response(
+                {"error": result["error"], "status_code": 400},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(result)
+
+
+class ParseViewSet(viewsets.ViewSet):
+    """阶段一：大模型智能输入解析。POST /api/v1/llm/parse"""
+
+    @action(detail=False, methods=["post"])
+    def parse(self, request):
+        serializer = ParseRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            result = run_parse(
+                message=data["message"],
+                history=data.get("history") or [],
+                module=data.get("module") or None,
+                files=data.get("files") or [],
+                conversation_id=data.get("conversation_id") or None,
+            )
+        except Conversation.DoesNotExist:
+            return Response(
+                {"error": "会话不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except LlmUnconfigured as exc:
+            return Response(
+                {"error": str(exc), "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except LlmError as exc:
+            logger.exception("LLM parse 调用失败")
+            return Response(
+                {"error": f"大模型服务异常：{exc}", "status_code": status.HTTP_502_BAD_GATEWAY},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(result)
+
+
+class ConversationViewSet(viewsets.ModelViewSet):
+    """长期记忆：会话 CRUD 与手动摘要。GET/POST /api/v1/llm/conversations"""
+
+    queryset = (
+        Conversation.objects.annotate(message_count=Count("messages")).order_by("-updated_at")
+    )
+    http_method_names = ["get", "post", "delete"]
+    pagination_class = StandardPagination
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return ConversationDetailSerializer
+        return ConversationSerializer
+
+    @action(detail=True, methods=["post"])
+    def summarize(self, request, pk=None):
+        convo = self.get_object()
+        try:
+            result = run_manual_summary(convo, _system_prompt())
+        except LlmError as exc:
+            return Response(
+                {"error": f"手动摘要失败：{exc}", "status_code": status.HTTP_502_BAD_GATEWAY},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(result)

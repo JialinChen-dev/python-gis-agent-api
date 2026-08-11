@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PRODUCT> 
+  <SatelliteId></SatelliteId>  
+  <SensorId></SensorId>  
+  <ProductId>SEA</ProductId>  
+  <InputDataFile>/home/weihai/unet-pytorch-main/VOCdevkit/VOC2007/001_83.TIF</InputDataFile>  
+  <InversionArgs> 
+    <InversionArg name="CUDA" text="GPU加速" value="False"/> 
+  </InversionArgs>  
+  <OutputDataFilePath>/home/weihai/</OutputDataFilePath>  
+  <OutputDataFileList> 
+    <OutputDataFile name="OutputFile" value="001_83.png"/> 
+  </OutputDataFileList>  
+  <LogInfoFile>/home/weihai/unet-pytorch-main/VOCdevkit/VOC2007/001_83.log</LogInfoFile> 
+</PRODUCT>

@@ -1,0 +1,83 @@
+import { ElMessage } from 'element-plus'
+
+async function request(url, options) {
+  const res = await fetch(url, options)
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.error || data.detail || `请求失败 (${res.status})`)
+  }
+  return data
+}
+
+export function checkHealth(module) {
+  return request(`/api/v1/${module}/health/`)
+}
+
+export async function submitTask(module, files, params, extraFiles = {}, fileRefs = []) {
+  const form = new FormData()
+  for (const f of files) form.append('input_files', f)
+  for (const r of fileRefs) form.append('file_refs', r)
+  for (const [k, v] of Object.entries(extraFiles)) {
+    if (v) form.append(k, v)
+  }
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue
+    if (typeof v === 'boolean') form.append(k, v ? 'true' : 'false')
+    else if (Array.isArray(v)) v.forEach((item) => form.append(k, item))
+    else form.append(k, String(v))
+  }
+  const data = await request(`/api/v1/${module}/process`, { method: 'POST', body: form })
+  return data
+}
+
+// 大图即时缩略图：上传单个 TIF，服务端降采样返回 JPEG（不依赖任务，供提交前预览）
+export async function uploadPreview(module, file) {
+  const form = new FormData()
+  form.append('file', file)
+  const data = await request(`/api/v1/${module}/preview`, { method: 'POST', body: form })
+  return data
+}
+
+export function fetchTask(module, taskId) {
+  return request(`/api/v1/${module}/tasks/${taskId}`)
+}
+
+// 阶段一：大模型智能参数提取（apps.llm.parse）
+export function parseParams({ module, message, history, files, conversationId }) {
+  return request('/api/v1/llm/parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      module: module || '',
+      message,
+      history: history || [],
+      files: files || [],
+      conversation_id: conversationId ?? null,
+    }),
+  })
+}
+
+// ---- 对话记忆（长期记忆：会话 CRUD / 手动摘要）----
+export function listConversations() {
+  return request('/api/v1/llm/conversations')
+}
+
+export function createConversation(title) {
+  return request('/api/v1/llm/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: title || '' }),
+  })
+}
+
+export function getConversation(id) {
+  return request(`/api/v1/llm/conversations/${id}`)
+}
+
+export function deleteConversation(id) {
+  return request(`/api/v1/llm/conversations/${id}`, { method: 'DELETE' })
+}
+
+export function summarizeConversation(id) {
+  return request(`/api/v1/llm/conversations/${id}/summarize`, { method: 'POST' })
+}

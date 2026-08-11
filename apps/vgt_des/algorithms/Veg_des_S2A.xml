@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PRODUCT> 
+  <SatelliteId>FY3D</SatelliteId>  
+  <SensorId>NDVI</SensorId>  
+  <ProductId>EST</ProductId>  
+  <InputDataFile>/mnt/srcdata/model_data/model_caodipohuai/S2A_MSIL2A_20190704T025551_N0212_R032_T50TQQ_20190704T060836.tif|/mnt/srcdata/model_data/model_caodipohuai/S2A_MSIL2A_20200708T025551_N0214_R032_T50TQQ_20200708T070001.tif</InputDataFile>
+  <InversionArgs>
+  </InversionArgs>  
+  <OutputDataFilePath>/mnt/srcdata/model_data/model_caodipohuai/bi_det</OutputDataFilePath>
+  <OutputDataFileList> 
+    <OutputDataFile name="OutputDate" value="2A_MSIL2A_20190704T025551_N0212_20200708T025551_N0214_Pos diff.tif|2A_MSIL2A_20190704T025551_N0212_20200708T025551_N0214_Neg diff.tif"/>
+  </OutputDataFileList>  
+  <LogInfoFile>/mnt/srcdata/model_data/model_caodipohuai/Veg_des_S2A.log</LogInfoFile> 
+</PRODUCT>

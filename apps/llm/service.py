@@ -1,0 +1,371 @@
+"""parse 编排：select_module → lookup_region → extract_params → 参数预校验自纠错。
+
+流程（对应策划方案阶段一 B1）：
+  ① 无 module 时先让模型调用 select_module 选算法模块；
+  ② 地名不确定时调用 lookup_region 查近似 bbox；
+  ③ 调用 extract_params 产出参数对象（JSON Schema 约束）；
+  ④ 用该模块 serializer 做预校验，缺必填/枚举非法/bbox 越界时回灌错误重试一次。
+
+对话记忆（策划方案 6.5.1）：
+  - 传入 conversation_id 时以服务端会话为上下文（短期滑动窗口 + 滚动摘要），
+    user/assistant 消息持久化为长期记忆；未传则走旧路径（history 参数），向后兼容。
+"""
+import json
+import logging
+
+from django.conf import settings
+from django.db import transaction
+from rest_framework import serializers as drf_serializers
+from rest_framework.exceptions import ValidationError
+
+from . import gazetteer
+from .context import build_context, estimate_tokens, maybe_auto_summarize
+from .llm_client import chat_completion
+from .models import Conversation, ConversationMessage
+from .schemas import MODULES, MODULE_MAP, module_required_fields, module_schema
+
+logger = logging.getLogger(__name__)
+
+MAX_ROUNDS = 5
+
+
+# ---------------- 提示词 / 工具构建 ----------------
+def _system_prompt() -> str:
+    catalog = "\n".join(
+        f"- {m['key']}（{m['label']}）：{m['desc']}，至少 {m['min_files']} 张 TIF"
+        for m in MODULES
+    )
+    return (
+        "你是遥感影像处理 API 的智能参数助手。用户用自然语言描述检测需求，"
+        "你通过工具调用把需求转成对应算法模块的请求参数。\n\n"
+        "规则：\n"
+        "1. 若用户未指定算法模块，第一步调用 select_module 从下列模块选择最匹配的；"
+        "若用户已明确指定模块，可直接调用 extract_params；\n"
+        "2. 地名/范围不确定时，先调用 lookup_region 查询行政区划或湖泊的近似 bbox，"
+        "再据此推断 bbox 参数；\n"
+        "3. 最后调用 extract_params 输出参数对象，字段必须符合其 JSON Schema，"
+        "只输出用户需求相关且能确定的字段；\n"
+        "4. bbox 形如 \"minlon,minlat,maxlon,maxlat\"（EPSG:4326，逗号分隔），"
+        "例如太湖西北部近似取 \"119.90,30.90,120.30,31.30\"，缺省可留空表示全幅；\n"
+        "5. 若无法确定某必填参数，先给出最合理的猜测值；工具返回的 errors 会提示缺失项，"
+        "请据此修正后重新调用 extract_params。\n\n"
+        "可用模块：\n" + catalog
+    )
+
+
+def build_user_content(message: str, files=None) -> str:
+    content = message
+    if files:
+        names = ", ".join(str(f.get("name")) for f in files if f.get("name"))
+        if names:
+            content += f"\n（已上传文件：{names}）"
+    return content
+
+
+def _select_module_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "select_module",
+            "description": "从 11 个遥感算法模块中选择最匹配用户需求的模块",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "module": {
+                        "type": "string",
+                        "enum": [m["key"] for m in MODULES],
+                        "description": "模块 key",
+                    },
+                    "reasoning": {"type": "string", "description": "选择理由（供展示）"},
+                },
+                "required": ["module"],
+            },
+        },
+    }
+
+
+def _lookup_region_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "lookup_region",
+            "description": "查询行政区划/湖泊水库的近似经纬度范围，返回 bbox: [minlon,minlat,maxlon,maxlat]（EPSG:4326）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "地名关键词，如 太湖、江西"},
+                },
+                "required": ["name"],
+            },
+        },
+    }
+
+
+def _extract_params_tool(module_key: str):
+    return {
+        "type": "function",
+        "function": {
+            "name": "extract_params",
+            "description": (
+                f"提取算法模块 {module_key}（{MODULE_MAP.get(module_key, {}).get('label', module_key)}）"
+                "的请求参数对象，字段须完全符合 schema"
+            ),
+            "parameters": module_schema(module_key),
+        },
+    }
+
+
+def _assistant(tc):
+    return {"role": "assistant", "content": None, "tool_calls": [tc]}
+
+
+def _tool_result(tc, content):
+    return {"role": "tool", "tool_call_id": tc.get("id", ""), "content": content}
+
+
+# ---------------- 参数预校验 ----------------
+def validate_params(module_key: str, params: dict) -> dict:
+    """用模块 serializer 校验 LLM 提取的参数（文件相关字段跳过），返回 {字段: [错误]}。"""
+    from .schemas import get_module_serializer_class
+
+    serializer_class = get_module_serializer_class(module_key)
+    s = serializer_class()
+    errors = {}
+
+    for name in module_required_fields(module_key):
+        if params.get(name) in (None, "", []):
+            errors[name] = ["该字段必填，请根据用户描述补充"]
+
+    for name, val in params.items():
+        field = s.fields.get(name)
+        if field is None:
+            # 未知字段：跳过（service 已按 schema 白名单过滤，这里兜底不误报）
+            continue
+        if isinstance(field, (drf_serializers.FileField, drf_serializers.ListField)):
+            continue
+        try:
+            # 字段级校验（类型/枚举/边界/validators）
+            field.run_validation(val)
+            # serializer 级校验方法（如 validate_bbox / validate_output_name）
+            validator = getattr(s, f"validate_{name}", None)
+            if validator is not None:
+                validator(val)
+        except ValidationError as exc:
+            detail = exc.detail
+            if isinstance(detail, dict):
+                errors[name] = list(detail.values())
+            elif isinstance(detail, list):
+                errors[name] = detail
+            else:
+                errors[name] = [str(detail)]
+
+    return errors
+
+
+# ---------------- 结果组装 ----------------
+def _build_result(module_key, params, errors, confidence, region_hits):
+    params = params or {}
+    missing = []
+    suggested = []
+    if module_key:
+        meta = MODULE_MAP.get(module_key, {})
+        missing = [
+            name for name in module_required_fields(module_key)
+            if params.get(name) in (None, "", [])
+        ]
+        if missing:
+            suggested = [
+                f"{meta.get('label', module_key)} 缺少必填参数「{name}」，请补充（例如省份：江西）"
+                for name in missing
+            ]
+    result = {
+        "module": module_key,
+        "params": params,
+        "confidence": confidence,
+        "missing_fields": missing,
+        "errors": errors,
+        "suggested_questions": suggested,
+    }
+    if region_hits:
+        result["region"] = [
+            {"name": e["name"], "bbox": e["bbox"], "note": e["note"]} for e in region_hits
+        ]
+    return result
+
+
+def build_result_text(result: dict) -> str:
+    """服务端渲染 assistant 展示文本（镜像前端 buildParseReply），供持久化与恢复显示。"""
+    if not result.get("module"):
+        return result.get("errors", {}).get("_message") or "未能解析出可用参数，请换一种描述方式。"
+    meta = MODULE_MAP.get(result["module"], {})
+    lines = [
+        "已将你的需求解析为：",
+        f"- 模块：{meta.get('label', result['module'])}（{result['module']}）",
+    ]
+    if result.get("region"):
+        r = result["region"][0]
+        lines.append(f"- 区域：{r['name']}（bbox: {','.join(str(x) for x in r['bbox'])}）")
+    params = result.get("params") or {}
+    pairs = [f"{k}={v}" for k, v in params.items() if v not in (None, "", [])]
+    lines.append(f"- 参数：{'，'.join(pairs) if pairs else '暂未提取到'}")
+    confidence_map = {"high": "高", "medium": "中", "low": "低"}
+    lines.append(f"- 置信度：{confidence_map.get(result.get('confidence'), result.get('confidence'))}")
+    if result.get("missing_fields"):
+        lines.append(f"\n⚠ 缺少必填：{'、'.join(result['missing_fields'])}，可在右侧表单补充后提交。")
+    return "\n".join(lines)
+
+
+# ---------------- 工具循环（两种模式共用） ----------------
+def _run_tool_loop(messages, module):
+    """Function Calling 多轮循环（原 run_parse 主体）。
+
+    messages 末元素约定为「当前 user 消息」；循环内追加 tool 往返。
+    返回结构化 result dict。
+    """
+    selected_module = module or None
+    params = None
+    errors = None
+    confidence = "high"
+    seen_regions = {}
+
+    tools = []
+    if settings.LLM_GAZETTEER_ENABLED:
+        tools.append(_lookup_region_tool())
+    if not selected_module:
+        tools.append(_select_module_tool())
+
+    for _round in range(MAX_ROUNDS):
+        current_tools = list(tools)
+        if selected_module:
+            current_tools.append(_extract_params_tool(selected_module))
+
+        msg = chat_completion(messages, tools=current_tools)
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            break
+
+        # 先处理 select_module / lookup_region，再处理 extract_params，避免同轮先后依赖
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            if name == "select_module":
+                mkey = args.get("module") or selected_module
+                if mkey in MODULE_MAP:
+                    selected_module = mkey
+                messages.append(_assistant(tc))
+                messages.append(_tool_result(tc, f"已选择模块 {selected_module or ''}"))
+            elif name == "lookup_region":
+                hits = gazetteer.search(args.get("name") or "")
+                for hit in hits:
+                    seen_regions[hit["name"]] = hit
+                messages.append(_assistant(tc))
+                messages.append(_tool_result(tc, json.dumps(hits, ensure_ascii=False)))
+
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            if name != "extract_params":
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            # 兼容两种形态：常规模型按 schema 直接输出参数对象（顶层）；个别实现会包一层 "params"
+            params = args.get("params") if isinstance(args.get("params"), dict) else args
+            params = params if isinstance(params, dict) else {}
+            # 剔除 schema 之外的杂散键（如 reasoning），避免 process 序列化器拒收
+            if selected_module:
+                allowed = set(module_schema(selected_module).get("properties", {}).keys())
+                params = {k: v for k, v in params.items() if k in allowed}
+            errs = validate_params(selected_module, params) if selected_module else {"_module": ["未选择模块"]}
+            messages.append(_assistant(tc))
+            if errs:
+                errors = errs
+                confidence = "medium"
+                if not settings.LLM_RETRY:
+                    return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()))
+                messages.append(_tool_result(tc, json.dumps({"ok": False, "errors": errs}, ensure_ascii=False)))
+            else:
+                messages.append(_tool_result(tc, json.dumps({"ok": True}, ensure_ascii=False)))
+                return _build_result(selected_module, params, None, confidence, list(seen_regions.values()))
+
+    if params is not None:
+        return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()))
+    return {
+        "module": selected_module,
+        "params": {},
+        "confidence": "low",
+        "errors": {"_message": ["大模型未能提取到参数，请换一种描述方式"]},
+        "missing_fields": [],
+        "suggested_questions": ["请描述具体检测需求，例如：帮我分析太湖西北部叶绿素浓度"],
+        "region": list(seen_regions.values()),
+    }
+
+
+# ---------------- 主编排 ----------------
+def run_parse(message: str, history=None, module=None, files=None, conversation_id=None):
+    """智能参数解析入口。
+
+    - conversation_id 提供时：以服务端会话为上下文（忽略 history），
+      user/assistant 消息持久化为长期记忆，返回附带会话元数据；
+    - 否则走旧路径：history 参数回填（向后兼容，前端仍可传）。
+    """
+    if conversation_id:
+        return _run_parse_persistent(conversation_id, message, module, files)
+
+    messages = [{"role": "system", "content": _system_prompt()}]
+    for h in (history or []):
+        role = h.get("role")
+        if role == "ai":
+            # 前端 assistant 消息 role='ai'，修复此前被当作 user 的误判
+            role = "assistant"
+        elif role not in ("user", "assistant", "system"):
+            role = "user"
+        content = str(h.get("content", "")).strip()
+        if content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": build_user_content(message, files)})
+    return _run_tool_loop(messages, module)
+
+
+def _run_parse_persistent(conversation_id, message, module, files):
+    """持久化模式：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
+
+    user 消息先落库（LLM 失败也留痕）；assistant 消息在循环返回后双写
+    content（展示文本）+ data（结构化 result）。响应附带会话元数据。
+    """
+    with transaction.atomic():
+        convo = Conversation.objects.select_for_update().get(pk=conversation_id)
+        user_content = build_user_content(message, files)
+        ConversationMessage.objects.create(
+            conversation=convo, role="user",
+            content=user_content, token_count=estimate_tokens(user_content),
+        )
+        ctx = build_context(convo, _system_prompt())
+        result = _run_tool_loop(ctx["messages"], module)
+
+        text = build_result_text(result)
+        asst_msg = ConversationMessage.objects.create(
+            conversation=convo, role="assistant",
+            content=text, data=result, token_count=estimate_tokens(text),
+        )
+        if not convo.title:
+            convo.title = user_content[:30]
+        sm = maybe_auto_summarize(convo, _system_prompt())
+        # 摘要触发时 context_percent 已由 _apply_summary 刷新并落库
+        ctx_percent = sm["context_percent"] if sm["triggered"] else ctx["context_percent"]
+        convo.context_percent = ctx_percent
+        convo.save(update_fields=["context_percent", "title", "updated_at"])
+
+    return {
+        **result,
+        "conversation_id": convo.id,
+        "context_percent": ctx["context_percent"],
+        "summary_triggered": sm["triggered"],
+        "summary": convo.summary_text,
+        "assistant_message_id": asst_msg.id,
+    }

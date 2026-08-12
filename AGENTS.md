@@ -87,9 +87,9 @@ python manage.py runserver --settings config.settings
 
 ## Git 工作流
 
-- **每次任务开始先创建新分支**：`git checkout -b <type>/<简短描述>`（type 与 Conventional Commits 一致：feat/fix/docs/refactor/chore 等），任务完成后合并回 `main` 并删除分支
+- **⚠️ 每次开发必须先创建新分支，严禁直接在 `main` 分支上开发或提交**：`git checkout -b <type>/<简短描述>`（type 与 Conventional Commits 一致：feat/fix/docs/refactor/chore 等），任务完成后合并回 `main` 并删除分支
 - **小步提交**：每完成一项开发、修复或文档编写，立即提交一次
-- **提交信息使用 Conventional Commits 格式**：`<type>(<scope>): <description>`，如 `feat(leg_ena): add bbox validation`、`fix(water_auto): handle missing waterbody.tif`
+- **提交信息使用 Conventional Commits 格式，说明部分用中文**：`<type>(<scope>): <中文描述>`，如 `feat(leg_ena): 新增 bbox 校验`、`fix(water_auto): 修复 waterbody.tif 缺失问题`
 - 常用 type：`feat`（新功能）、`fix`（修复）、`refactor`（重构）、`docs`（文档）、`chore`（构建/杂务）、`perf`（性能）、`test`（测试）
 - **测试代码不入库**：`**/tests/`、`config/test_settings.py` 及测试数据已在 `.gitignore` 中排除
 - **禁止提交** `.env`、`config/settings_local.py` 等敏感/本地配置（已在 `.gitignore` 中排除）

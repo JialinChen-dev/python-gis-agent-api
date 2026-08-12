@@ -104,3 +104,64 @@ def render_thumbnail(src_path, max_dim=1200):
             return buf.getvalue()
     except Exception:
         return None
+
+
+def render_overlay(src_path, bbox_4326, max_dim=2048):
+    """渲染 JPEG 缩略图并在其上叠画 bbox 矩形（供 VLM bbox 修正的初始视图）。
+
+    bbox 为 EPSG:4326，按 geotransform 映射到缩略图像素坐标叠画红框；
+    让视觉模型在首图就能看到粗 bbox 位置。失败返回 None。
+    """
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from rasterio.warp import transform as warp_transform
+
+        with rasterio.open(src_path) as src:
+            if src.crs is None:
+                return None
+            x, y = src.width, src.height
+            if not x or not y:
+                return None
+            scale = min(1.0, max_dim / max(x, y))
+            tw = max(1, round(x * scale))
+            th = max(1, round(y * scale))
+            band_idx = (1, 2, 3)[: min(src.count, 3)]
+            arr = src.read(
+                band_idx,
+                out_shape=(len(band_idx), th, tw),
+                resampling=Resampling.average,
+            )
+            data = arr.astype("float32")
+            if src.nodata is not None:
+                data = np.where(data == src.nodata, np.nan, data)
+            p2 = np.nanpercentile(data, 2)
+            p98 = np.nanpercentile(data, 98)
+            if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
+                return None
+            data = np.clip((data - p2) / (p98 - p2), 0, 1)
+            data = np.nan_to_num(data, nan=0.0)
+            rgb = (data * 255).astype("uint8")
+            if rgb.shape[0] < 3:
+                rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]
+            rgb = np.transpose(rgb, (1, 2, 0))
+            img = Image.fromarray(rgb, "RGB")
+
+            if bbox_4326 and len(bbox_4326) == 4:
+                w, s, e, n = bbox_4326
+                xs, ys = warp_transform("EPSG:4326", src.crs, [w, e, e, w], [s, s, n, n])
+                inv = ~src.transform
+
+                def _to_px(lon, lat):
+                    col, row = inv * (float(lon), float(lat))
+                    return col * scale, row * scale
+
+                pts = [_to_px(lon, lat) for lon, lat in zip(xs, ys)]
+                draw = ImageDraw.Draw(img)
+                draw.line(pts + [pts[:1]], fill=(255, 0, 0), width=max(2, round(max_dim / 200)))
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return None

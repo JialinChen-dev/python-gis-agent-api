@@ -83,10 +83,12 @@ docker compose exec django python manage.py <command>
 `apps/llm` 额外端点：
 ```
 /api/v1/llm/
-  POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具）
+  POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具；可选 multipart `tif_file` 触发 VLM bbox 精修，见下）
   POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）
   GET/POST/DELETE conversations → 对话记忆（短期滑动窗口 + 长期 MySQL 会话）
 ```
+
+**VLM bbox 精细修正（阶段一 A3）**：`apps/llm/bbox_agent.py` 的 `refine_bbox(module, tif, coarse_bbox, intent)` 以 qwen3-vl-flash 为底层、Function Calling 工具循环（get_extent/view_region/measure_feature/finalize_bbox）驱动，VLM 看**完整分辨率渲染图**（`apps/core/raster.py:render_overlay`），按模块目标特征（水体→NDWI、植被→NDVI，`apps/core/featuremask.py:measure_feature_region`）收紧 bbox；失败/超时/超步熔断回粗框。挂进 parse（解析出粗 bbox + 带 tif_file 时触发），响应含 `bbox_refinement`（orig/refined/confidence/actions）供前端人工确认。**红线#3 修订（用户确认）**：本路径允许完整分辨率渲染图上传公网 VLM API（原始 TIF 二进制仍不直接外发，渲染后发）；`PRECHECK_MAX_IMAGE_SIDE=512` 预检路径不受影响。配置见 `settings.BBOX_REFINE_*`。
 
 **阶段零 precheck（两段式降级确认，业务红线）**：任何降级（VLM 失败 / 大气校正占位 / 影像目录无匹配）**必须经用户同意**，绝不静默兜底。第一段上传 TIF 返回 `need_decision` 待确认列表 + `provisional` 预览；第二段带 `decisions=[{decision_id, consent}]` 重跑，`consent:false` → `verdict="aborted"` 中断。降级点 `decision_id`：`vlm_failed` / `atmos_not_configured`（占位恒触发）/ `recommend_unavailable`。
 

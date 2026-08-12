@@ -4,13 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-Django + DRF 单体内应用，用于遥感影像处理算法服务（由 FastAPI 迁移到单端口架构）。依赖见 `requirements.txt`（Django 4.2 / DRF 3.15，GDAL、rasterio、geopandas、PyTorch）。文档配套：`AGENTS.md`、`docs/接口测试请求指南.md`（各模块完整参数/参照依赖）、`deploy.md`。
+Django + DRF 单体内应用，用于遥感影像处理算法服务（由 FastAPI 迁移到单端口架构）。依赖见 `requirements.txt`（Django 4.2 / DRF 3.15，GDAL、rasterio、geopandas、PyTorch）。文档配套：`AGENTS.md`、`docs/接口测试请求指南.md`（各模块完整参数/参照依赖 + 阶段零小节）、`deploy.md`、`docs/策划方案1.0.md`（Agentic 工作流总方案，6 阶段路线）。
 
 - `config/` — Django 项目配置、URL 路由、数据库路由（`db_router.py`）
-- `apps/core/` — 公共库：`BaseViewSet`、`BaseProcessSerializer`、`TaskResult` 模型、Celery 配置、`FileStorage`、异常处理器、分页、多光谱波段映射
+- `apps/core/` — 公共库：`BaseViewSet`、`BaseProcessSerializer`、`TaskResult` 模型、Celery 配置、`FileStorage`、异常处理器、分页、多光谱波段映射、TIF 元数据（`tiff_meta.py`）
+- `apps/llm/` — 阶段一智能参数解析 + 对话记忆（Conversation/Message）；阶段零数据质量预检（`precheck.py`/`vision.py`/`rules.py`/`atmos.py`）+ LLM 工具（`search_catalog`/`dispatch_image`）
+- `apps/imagery/` — 影像目录（PostGIS）：`ImageRecord` 模型 + `search_catalog()` 检索 + `dispatch_to_workflow()` 派发算法，替代影像推荐与工作流调用共用
 - `apps/<module>/` — 11 个算法模块，每个固定结构：`views.py`、`urls.py`、`serializers.py`、`tasks.py`、`algorithms/algorithm.py`
 
-模块清单（均注册在 `SPATIAL_APPS`）：`atmos_trace`、`black_water`、`clip_connectfunc`、`est_ph`、`forest_land_optics`、`leg_ena`、`leg_occupy_land`、`leg_tsm`、`sea_ea`、`vgt_des`、`water_auto`。
+11 个算法模块 + `imagery` 均注册在 `SPATIAL_APPS`（走 spatial 库；imagery 非算法模块，仅数据库路由用）：`atmos_trace`、`black_water`、`clip_connectfunc`、`est_ph`、`forest_land_optics`、`leg_ena`、`leg_occupy_land`、`leg_tsm`、`sea_ea`、`vgt_des`、`water_auto`、`imagery`。
 
 ## 常用命令
 
@@ -31,6 +33,8 @@ python manage.py test apps --settings config.test_settings
 python manage.py test apps.core.tests.test_api --settings config.test_settings
 python manage.py test apps.core.tests.test_api.HealthCheckTests --settings config.test_settings
 python manage.py test apps.core.tests.test_api.ProcessEndpointTests.test_process_with_valid_file --settings config.test_settings
+python manage.py test apps.llm.tests.test_precheck apps.core.tests.test_tiff_meta --settings config.test_settings  # 阶段零
+python manage.py test apps.imagery --settings config.test_settings  # 影像目录（PostGIS 空间查询）
 
 # Docker 部署
 docker compose up -d --build
@@ -39,7 +43,8 @@ docker compose exec django python manage.py <command>
 
 要点：
 
-- 测试必须带 `--settings config.test_settings`：该配置 `CELERY_TASK_ALWAYS_EAGER=True`（无需 Redis），且两个数据库均指向本地 MySQL（单元测试不需要 PostGIS）。`apps/core/tests/test_async.py` 需要 Redis，不可用时自动跳过。
+- 测试必须带 `--settings config.test_settings`：该配置 `CELERY_TASK_ALWAYS_EAGER=True`（无需 Redis）。`default` 库指向本地 MySQL；`spatial` 别名指向**本地 PostGIS**（`apps.imagery` 影像目录空间查询可真实验证），测试专用路由 `_TestRouter` 只把 `imagery` 路由到 spatial，其余走 default（勿改用完整 `db_router.SpatialRouter`——`atmos_trace_result` 存在跨库外键到 `core.TaskResult`，全量路由会导致迁移到 spatial 报错）。GDAL/PROJ 环境已在 test_settings 兜底（含 rasterio 自带 proj_data）。
+- 若上次测试异常残留 `test_spatial_db`，Django 会交互询问删除，CI/脚本中加 `--noinput`。`apps/core/tests/test_async.py` 需要 Redis 且要求**无本地 celery worker 消费消息**（有 worker 在跑会断言失败）。
 - Windows 本地开发：GDAL/PROJ 路径与 `CELERY_TASK_ALWAYS_EAGER` 在 `config/settings_local.py` 中配置（不提交，`settings.py` 末尾自动导入）。settings_local 里 water_auto 参照文件路径指向 `srcdata/`。
 - 无 CI、无 pre-commit、无 Makefile、无 pyproject.toml。
 
@@ -57,7 +62,7 @@ docker compose exec django python manage.py <command>
 | 别名 | 引擎 | 用途 |
 |---|---|---|
 | `default` | MySQL | 业务数据（core.TaskResult、auth、admin） |
-| `spatial` | PostGIS | 11 个算法模块的模型数据 |
+| `spatial` | PostGIS | 11 个算法模块的模型数据 + `imagery` 影像目录（`image_record`） |
 | `forest_land_optics` | PostGIS（远程） | settings.py 中定义的第三个别名，当前 app 代码未直接引用 |
 
 `config/db_router.SpatialRouter` 按 app_label 路由：`SPATIAL_APPS` 中的模块读写 `spatial` 库，其余（含 `apps.core`，所以 `TaskResult` 存 MySQL）写 `default` 库。
@@ -74,6 +79,16 @@ docker compose exec django python manage.py <command>
   GET  tasks/<id>/download?file=... → 下载结果文件
   POST cleanup        → 删除过期 TaskResult（TTL=TEMP_TTL_MINUTES）
 ```
+
+`apps/llm` 额外端点：
+```
+/api/v1/llm/
+  POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具）
+  POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）
+  GET/POST/DELETE conversations → 对话记忆（短期滑动窗口 + 长期 MySQL 会话）
+```
+
+**阶段零 precheck（两段式降级确认，业务红线）**：任何降级（VLM 失败 / 大气校正占位 / 影像目录无匹配）**必须经用户同意**，绝不静默兜底。第一段上传 TIF 返回 `need_decision` 待确认列表 + `provisional` 预览；第二段带 `decisions=[{decision_id, consent}]` 重跑，`consent:false` → `verdict="aborted"` 中断。降级点 `decision_id`：`vlm_failed` / `atmos_not_configured`（占位恒触发）/ `recommend_unavailable`。
 
 任务生命周期：
 
@@ -100,10 +115,12 @@ docker compose exec django python manage.py <command>
   - `water_auto` 依赖 `srcdata/` 文件型参照（`waterbody.tif` 水体掩膜、`HAB_visual.shp` 水华真值），路径经环境变量 `WATER_AUTO_WATERBODY_PATH` / `WATER_AUTO_HAB_SHP_PATH` 配置。
   - `sea_ea` 依赖 U-Net 权重 `apps/sea_ea/algorithms/logs/last_epoch_weights.pth`（当前缺失）。
   - 各模块完整的上传文件数、必传参数、参照明细见 `docs/接口测试请求指南.md`。
+- **影像目录（`apps/imagery`，PostGIS `image_record` 表）**：替代影像推荐（precheck 的 `recommend_alternative` → `search_catalog`）与 LLM 工具（`apps/llm/service.py` 的 `search_catalog` / `dispatch_image`）共用。`search_catalog` 按 bbox 相交（footprint ST_Intersects）+ 日期 + 云量过滤返回记录（不含 file_path）；`dispatch_to_workflow(image_id, module, params)` 用库中 file_path 直接创建 TaskResult 并入队 `execute_algorithm`（复用 `apps/core/tasks.py`），参数校验复用 `apps/llm/service.validate_params`。影像导入方式待定（用户后续自行补充）。
 - `srcdata/` 存放算法外部参照文件，Docker 挂载为 `/mnt/srcdata`，Windows 本地在 `settings_local.py` 中覆盖为绝对路径。
 - 临时文件 TTL：`TEMP_TTL_MINUTES`（默认 1440 分钟 = 24 小时）。
 
 ## 设置与部署
 
-- `manage.py` 通过 `python-dotenv` 加载 `.env`；`config/settings_local.py` 覆盖（不提交）。
+- `manage.py` 通过 `python-dotenv` 加载 `.env`；`config/settings_local.py` 覆盖（不提交，Windows 本地含 GDAL/PROJ 路径兜底）。
+- 阶段零视觉 VLM 配置：`LLM_VISION_MODEL`（默认 `qwen3-vl-flash`）、`LLM_VISION_API_KEY` / `LLM_VISION_BASE_URL`（独立于文本 LLM key，未设回退 `LLM_API_KEY`/`LLM_BASE_URL`）；预检阈值 `PRECHECK_CLOUD_THRESHOLD`（60）/ `PRECHECK_STRIPE_THRESHOLD`（50）。**替代影像推荐走影像目录数据库（`apps.imagery`，PostGIS），无外部检索 API**。
 - Docker：7 个服务 django（gunicorn+uvicorn :8000）、celery_worker、celery_beat、redis、mysql、postgis、nginx（:80）。细节见 `deploy.md`。

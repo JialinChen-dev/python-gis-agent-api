@@ -42,7 +42,7 @@ class PrecheckSerializer(BaseProcessSerializer):
         return value
 
     # 与 precheck.py 的降级点 decision_id 保持同步（未知 id 直接 400）
-    VALID_DECISION_IDS = {"vlm_failed", "atmos_not_configured", "tianditu_unavailable"}
+    VALID_DECISION_IDS = {"vlm_failed", "atmos_not_configured", "recommend_unavailable"}
 
     def validate_decisions(self, value):
         if value is None:

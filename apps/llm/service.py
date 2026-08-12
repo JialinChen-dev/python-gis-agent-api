@@ -12,6 +12,7 @@
 """
 import json
 import logging
+from datetime import date
 
 from django.conf import settings
 from django.db import transaction
@@ -49,6 +50,8 @@ def _system_prompt() -> str:
         "例如太湖西北部近似取 \"119.90,30.90,120.30,31.30\"，缺省可留空表示全幅；\n"
         "5. 若无法确定某必填参数，先给出最合理的猜测值；工具返回的 errors 会提示缺失项，"
         "请据此修正后重新调用 extract_params。\n\n"
+        "6. 需要检索影像目录中的可用影像（替代影像推荐等）时调用 search_catalog；"
+        "需要把选定影像派发到算法工作流执行时调用 dispatch_image。\n\n"
         "可用模块：\n" + catalog
     )
 
@@ -115,12 +118,104 @@ def _extract_params_tool(module_key: str):
     }
 
 
+def _search_catalog_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "search_catalog",
+            "description": "从影像目录数据库检索与指定范围相交的可用影像（Sentinel-2 等），返回影像列表（含采集日期/云量/image_id）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bbox": {"type": "string", "description": "四段经纬度 minlon,minlat,maxlon,maxlat（逗号分隔，EPSG:4326）"},
+                    "date_from": {"type": "string", "description": "开始日期 YYYY-MM-DD，可选"},
+                    "date_to": {"type": "string", "description": "结束日期 YYYY-MM-DD，可选"},
+                    "cloud_max": {"type": "number", "description": "云量上限 0~100，可选"},
+                    "limit": {"type": "integer", "description": "返回条数，默认 5，最大 100"},
+                },
+                "required": ["bbox"],
+            },
+        },
+    }
+
+
+def _dispatch_image_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "dispatch_image",
+            "description": "把影像目录中选定的一条影像派发到遥感算法工作流执行（按模块所需参数运行算法），返回 task_id",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "image_id": {"type": "integer", "description": "影像目录记录 id（来自 search_catalog 返回的 image_id）"},
+                    "module": {"type": "string", "enum": [m["key"] for m in MODULES], "description": "算法模块 key"},
+                    "params": {"type": "object", "description": "该模块的请求参数对象（模块专属字段，参照 extract_params 的 schema）"},
+                },
+                "required": ["image_id", "module"],
+            },
+        },
+    }
+
+
 def _assistant(tc):
     return {"role": "assistant", "content": None, "tool_calls": [tc]}
 
 
 def _tool_result(tc, content):
     return {"role": "tool", "tool_call_id": tc.get("id", ""), "content": content}
+
+
+def _coerce_bbox_arg(raw):
+    """bbox 字符串/列表 → [minlon,minlat,maxlon,maxlat]；非法返回 None。"""
+    if isinstance(raw, str):
+        parts = [x.strip() for x in raw.split(",")]
+    else:
+        parts = list(raw or [])
+    try:
+        vals = [float(x) for x in parts]
+    except (TypeError, ValueError):
+        return None
+    return vals if len(vals) == 4 else None
+
+
+def _parse_date_arg(value):
+    """'YYYY-MM-DD' → date；非法/空返回 None。"""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _run_search_catalog(args):
+    """search_catalog 工具执行：查影像目录，返回 {"items": [...]} 或 {"error": ...}。"""
+    bbox = _coerce_bbox_arg(args.get("bbox"))
+    if bbox is None:
+        return {"error": "bbox 格式错误，需要 minlon,minlat,maxlon,maxlat"}
+    from apps.imagery.services import search_catalog
+    items = search_catalog(
+        bbox,
+        date_from=_parse_date_arg(args.get("date_from")),
+        date_to=_parse_date_arg(args.get("date_to")),
+        cloud_max=args.get("cloud_max"),
+        limit=args.get("limit") or 5,
+    )
+    return {"items": items}
+
+
+def _run_dispatch_image(args):
+    """dispatch_image 工具执行：校验 image_id/module 后派发算法任务。"""
+    image_id = args.get("image_id")
+    module = args.get("module")
+    params = args.get("params") if isinstance(args.get("params"), dict) else {}
+    if not isinstance(image_id, int) or isinstance(image_id, bool):
+        return {"error": "image_id 必须为整数"}
+    if module not in MODULE_MAP:
+        return {"error": f"未知模块 {module}"}
+    from apps.imagery.services import dispatch_to_workflow
+    return dispatch_to_workflow(image_id, module, params)
 
 
 # ---------------- 参数预校验 ----------------
@@ -163,7 +258,7 @@ def validate_params(module_key: str, params: dict) -> dict:
 
 
 # ---------------- 结果组装 ----------------
-def _build_result(module_key, params, errors, confidence, region_hits):
+def _build_result(module_key, params, errors, confidence, region_hits, actions=None):
     params = params or {}
     missing = []
     suggested = []
@@ -190,6 +285,8 @@ def _build_result(module_key, params, errors, confidence, region_hits):
         result["region"] = [
             {"name": e["name"], "bbox": e["bbox"], "note": e["note"]} for e in region_hits
         ]
+    if actions:
+        result["actions"] = actions
     return result
 
 
@@ -227,12 +324,15 @@ def _run_tool_loop(messages, module):
     errors = None
     confidence = "high"
     seen_regions = {}
+    actions = []  # search_catalog / dispatch_image 等工具动作，随结果返回前端展示
 
     tools = []
     if settings.LLM_GAZETTEER_ENABLED:
         tools.append(_lookup_region_tool())
     if not selected_module:
         tools.append(_select_module_tool())
+    tools.append(_search_catalog_tool())
+    tools.append(_dispatch_image_tool())
 
     for _round in range(MAX_ROUNDS):
         current_tools = list(tools)
@@ -264,6 +364,16 @@ def _run_tool_loop(messages, module):
                     seen_regions[hit["name"]] = hit
                 messages.append(_assistant(tc))
                 messages.append(_tool_result(tc, json.dumps(hits, ensure_ascii=False)))
+            elif name == "search_catalog":
+                result = _run_search_catalog(args)
+                actions.append({"action": "search_catalog", **result})
+                messages.append(_assistant(tc))
+                messages.append(_tool_result(tc, json.dumps(result, ensure_ascii=False)))
+            elif name == "dispatch_image":
+                result = _run_dispatch_image(args)
+                actions.append({"action": "dispatch_image", **result})
+                messages.append(_assistant(tc))
+                messages.append(_tool_result(tc, json.dumps(result, ensure_ascii=False)))
 
         for tc in tool_calls:
             fn = tc.get("function") or {}
@@ -287,15 +397,15 @@ def _run_tool_loop(messages, module):
                 errors = errs
                 confidence = "medium"
                 if not settings.LLM_RETRY:
-                    return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()))
+                    return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()), actions)
                 messages.append(_tool_result(tc, json.dumps({"ok": False, "errors": errs}, ensure_ascii=False)))
             else:
                 messages.append(_tool_result(tc, json.dumps({"ok": True}, ensure_ascii=False)))
-                return _build_result(selected_module, params, None, confidence, list(seen_regions.values()))
+                return _build_result(selected_module, params, None, confidence, list(seen_regions.values()), actions)
 
     if params is not None:
-        return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()))
-    return {
+        return _build_result(selected_module, params, errors, confidence, list(seen_regions.values()), actions)
+    result = {
         "module": selected_module,
         "params": {},
         "confidence": "low",
@@ -304,6 +414,9 @@ def _run_tool_loop(messages, module):
         "suggested_questions": ["请描述具体检测需求，例如：帮我分析太湖西北部叶绿素浓度"],
         "region": list(seen_regions.values()),
     }
+    if actions:
+        result["actions"] = actions
+    return result
 
 
 # ---------------- 主编排 ----------------

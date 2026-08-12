@@ -158,7 +158,7 @@ def render_overlay(src_path, bbox_4326, max_dim=2048):
 
                 pts = [_to_px(lon, lat) for lon, lat in zip(xs, ys)]
                 draw = ImageDraw.Draw(img)
-                draw.line(pts + [pts[:1]], fill=(255, 0, 0), width=max(2, round(max_dim / 200)))
+                draw.line(pts + [pts[0]], fill=(255, 0, 0), width=max(2, round(max_dim / 200)))
 
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=85, optimize=True)

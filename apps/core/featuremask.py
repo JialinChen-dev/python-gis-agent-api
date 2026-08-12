@@ -212,8 +212,10 @@ def _feature_geojson(comp, transform, src_crs):
     from shapely.geometry import shape
     from shapely.geometry.polygon import orient
 
+    from rasterio import features as rio_features
+
     polys = []
-    for geom, val in rasterio.features.shapes(comp, mask=comp.astype(bool), transform=transform):
+    for geom, val in rio_features.shapes(comp, mask=comp.astype(bool), transform=transform):
         if val == 1 and geom["type"] == "Polygon":
             try:
                 polys.append(transform_geom(src_crs, "EPSG:4326", geom))

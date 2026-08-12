@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     "apps.vgt_des.apps.VgtDesConfig",
     "apps.water_auto.apps.WaterAutoConfig",
     "apps.llm.apps.LlmConfig",
+    "apps.imagery.apps.ImageryConfig",
 ]
 
 MIDDLEWARE = [
@@ -126,8 +127,11 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
 }
 
-CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
+# Redis 默认用 127.0.0.1 而非 localhost：Windows 上 localhost 先尝试 IPv6（::1）被拒后
+# 需等待超时回退 IPv4，每次新建连接白白损耗 ~2s；127.0.0.1 直连 IPv4 秒连。
+# Docker 部署由 .env 覆盖为 redis://redis:6379/0，不受影响。
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://127.0.0.1:6379/1")
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
@@ -211,10 +215,7 @@ PRECHECK_CLOUD_THRESHOLD = float(os.environ.get("PRECHECK_CLOUD_THRESHOLD", "60"
 PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "50"))
 # 缩略图边长上限（红线#3：仅 ≤512px JPEG 上传公网，不可还原原始地物细节）
 PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
-# 天地图替代影像检索（可插拔适配器；key/URL 未配置或调用失败 → 降级为询问用户）
-TIANDITU_API_KEY = os.environ.get("TIANDITU_API_KEY", "")
-TIANDITU_IMAGE_SEARCH_URL = os.environ.get("TIANDITU_IMAGE_SEARCH_URL", "")
-TIANDITU_TIMEOUT = int(os.environ.get("TIANDITU_TIMEOUT", "8"))
+# 替代影像推荐改走影像目录数据库（apps.imagery，PostGIS），无外部检索配置项
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

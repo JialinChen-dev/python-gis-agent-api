@@ -1,7 +1,7 @@
 """阶段零主编排：数据质量预检 + 智能大气校正选型（两段式人机确认）。
 
 红线（方案 §5 + 用户要求）：**所有降级必须经用户同意**。
-任一降级点（VLM 失败 / 大气校正占位 / 天地图不可用）不静默降级，而是：
+任一降级点（VLM 失败 / 大气校正占位 / 影像目录无匹配）不静默降级，而是：
   第一段  → 返回 need_decision 待确认列表 + provisional（假设全部同意的预览结果）
   第二段  → 带 decisions=[{decision_id, consent}] 重跑；同意→应用降级并记 degradations；
            拒绝→抛 DecisionAborted → 返回 verdict="aborted" 中断进程；
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 _VLM_QUESTION = "视觉质量模型调用失败，是否跳过视觉质检并继续？"
 _ATMOS_QUESTION = "大气校正执行器（6S/FLAASH/ACOLITE）未接入，是否跳过实际校正、仅返回选型参数？"
-_TIANDITU_QUESTION = "替代影像检索不可用（天地图未配置/调用失败），是否跳过替代影像推荐？"
+_RECOMMEND_QUESTION = "影像目录中未检索到同区域可用影像，是否跳过替代影像推荐？"
 
 
 class DecisionAborted(Exception):
@@ -150,7 +150,7 @@ def run_precheck(tif_path, *, location=None, bbox=None, include_thumbnail=True,
         recs = None
         if verdict == "reject" or with_recommend:
             effective_bbox = meta.get("bounds_4326") or bbox
-            recs = _recommend(effective_bbox, meta)
+            recs = _recommend(effective_bbox)
             if recs.get("degraded"):
                 def _apply_rec_skip(finalized=False):
                     # 待确认时保留原始降级 note；定稿（用户同意）才改文案
@@ -158,8 +158,8 @@ def run_precheck(tif_path, *, location=None, bbox=None, include_thumbnail=True,
                         recs["note"] = "用户同意跳过替代影像推荐"
 
                 finalizable &= collector.resolve(
-                    "tianditu_unavailable", type_="recommendation_skip",
-                    question=_TIANDITU_QUESTION, apply_degraded=_apply_rec_skip,
+                    "recommend_unavailable", type_="recommendation_skip",
+                    question=_RECOMMEND_QUESTION, apply_degraded=_apply_rec_skip,
                 )
     except DecisionAborted as exc:
         # 进程已中断，不携带任何「已同意降级」标记，避免误导
@@ -210,17 +210,21 @@ def _visual_quality(thumb_bytes, meta) -> dict:
     return run_precheck_vision(b64, meta)
 
 
-def _recommend(bbox_4326, meta) -> dict:
-    """天地图推荐（兜底：异常也降级为空，由调用方转询问）。"""
+def _recommend(bbox_4326) -> dict:
+    """影像目录推荐（兜底：异常也降级为空，由调用方转询问）。
+
+    按云量阈值过滤替代影像（当前影像因云量超阈值被判 reject，推荐同区域低云量替代）。
+    """
     try:
         return recommend_alternative(
-            bbox_4326, sensor_hint=(meta.get("sensor") or {}).get("family")
+            bbox_4326,
+            cloud_threshold=settings.PRECHECK_CLOUD_THRESHOLD,
         )
     except Exception:  # noqa: BLE001
         logger.exception("recommend_alternative 异常，降级为空")
         return {
-            "provider": "tianditu", "configured": recommend_available(),
-            "degraded": True, "note": "天地图推荐异常，已降级", "items": [],
+            "provider": "catalog", "configured": recommend_available(),
+            "degraded": True, "note": "影像目录推荐异常，已降级", "items": [],
         }
 
 

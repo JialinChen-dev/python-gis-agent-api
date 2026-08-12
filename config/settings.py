@@ -196,8 +196,9 @@ LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() 
 # embedding API 不可用时降级关键词检索，降级一律随响应告知用户（notices），绝不静默
 LLM_RAG_ENABLED = os.environ.get("LLM_RAG_ENABLED", "true").lower() == "true"
 LLM_EMBEDDING_MODEL = os.environ.get("LLM_EMBEDDING_MODEL", "text-embedding-v4")
-# 留空时由 LLM_BASE_URL 推导 OpenAI 兼容 /embeddings 端点
+# 留空时由 LLM_BASE_URL 推导 OpenAI 兼容 /embeddings 端点；key 留空时回退 LLM_API_KEY
 LLM_EMBEDDING_URL = os.environ.get("LLM_EMBEDDING_URL", "")
+LLM_EMBEDDING_API_KEY = os.environ.get("LLM_EMBEDDING_API_KEY", "")
 LLM_RAG_TOP_K = int(os.environ.get("LLM_RAG_TOP_K", "4"))
 LLM_RAG_KB_DIR = os.environ.get("LLM_RAG_KB_DIR", str(BASE_DIR / "docs"))
 

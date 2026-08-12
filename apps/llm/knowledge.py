@@ -48,8 +48,9 @@ def embedding_endpoint() -> str:
 def embed_texts(texts):
     """批量调用 embeddings API，返回 numpy [N, D] 矩阵。失败抛 EmbeddingUnavailable。"""
     headers = {"Content-Type": "application/json"}
-    if settings.LLM_API_KEY:
-        headers["Authorization"] = f"Bearer {settings.LLM_API_KEY}"
+    api_key = getattr(settings, "LLM_EMBEDDING_API_KEY", "") or settings.LLM_API_KEY
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
 
     vectors = []
     for i in range(0, len(texts), _EMBED_BATCH):

@@ -1,0 +1,229 @@
+"""按模块目标特征的本机像素测量（VLM bbox 修正 Agent 的可选复核工具 / v2 特征掩膜数据源）。
+
+模块 → 光谱指数：
+- 水体类（water_auto / black_water / est_ph / leg_ena / leg_tsm / sea_ea）→ NDWI
+- 植被类（forest_land_optics / vgt_des）→ NDVI
+- 其余模块无明确光谱特征 → `{degraded: True}`（由 VLM 视觉兜底）
+
+流水线：bbox 裁剪 → 指数掩膜（Otsu + 形态学）→ grabCut 边缘吸附（best-effort）
+→ 最大连通域（剔噪声）→ 矢量化 → 4326 外接框/占比/置信。
+
+全在本机原生分辨率完成，原始 TIF 不外发（红线#3 仅渲染图出本机）。
+"""
+import logging
+import shutil
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import rasterio
+from rasterio.warp import transform_geom
+
+from .raster import clip_tif_to_bbox_4326
+from .spectral import get_spectral_bands
+
+logger = logging.getLogger(__name__)
+
+_NDWI_MODULES = {"water_auto", "black_water", "est_ph", "leg_ena", "leg_tsm", "sea_ea"}
+_NDVI_MODULES = {"forest_land_optics", "vgt_des"}
+_INDEX_LABEL = {"ndwi": "水体", "ndvi": "植被"}
+
+
+def feature_index(module: str):
+    """模块 → 光谱指数名（ndwi / ndvi），无对应指数返回 None。"""
+    if module in _NDWI_MODULES:
+        return "ndwi"
+    if module in _NDVI_MODULES:
+        return "ndvi"
+    return None
+
+
+def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048):
+    """在 bbox 内测量目标特征的像素范围，返回结构化 dict（绝不抛异常）。
+
+    ok=False / degraded=True 表示无法测量（无对应指数 / 缺波段 / 裁剪失败），
+    由上层（bbox Agent）退回 VLM 视觉框。
+    """
+    try:
+        index = feature_index(module)
+        if index is None:
+            return _degraded(f"模块 {module} 无对应光谱指数，仅可视觉兜底")
+        tmp = Path(tempfile.mkdtemp(prefix="bbox_refine_"))
+        try:
+            idx, transform, nodata, tw, th, rgb, src_crs = _compute_index(
+                tif_path, bbox_4326, index, max_side, tmp
+            )
+            mask = _index_mask(idx, nodata, tw, th)
+            mask = _grabcut_refine(rgb, mask)
+            comp, largest_area, num_comps = _largest_component(mask)
+            if comp is None:
+                return _degraded("未检测到目标特征像素")
+            geojson = _feature_geojson(comp, transform, src_crs)
+            if geojson is None:
+                return _degraded("目标特征矢量化失败")
+            from shapely.geometry import shape
+
+            poly = shape(geojson)
+            w, s, e, n = poly.bounds
+            total = tw * th
+            fraction = round(min(1.0, largest_area / max(total, 1)), 4)
+            mask_total = int(mask.sum())
+            confidence = round(min(1.0, largest_area / max(mask_total, 1)), 2)
+            return {
+                "ok": True,
+                "degraded": False,
+                "index": index,
+                "feature": _INDEX_LABEL[index],
+                "feature_bbox_4326": [round(v, 6) for v in (w, s, e, n)],
+                "polygon_geojson": geojson,
+                "feature_fraction": fraction,
+                "confidence": confidence,
+                "stats": {"pixels": total, "largest_area": int(largest_area), "components": num_comps},
+            }
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001 —— 测量工具容错，绝不向上抛
+        logger.warning("measure_feature_region 失败: %s", exc, exc_info=True)
+        return _degraded(f"测量失败：{exc}")
+
+
+def _degraded(reason: str) -> dict:
+    return {"ok": False, "degraded": True, "reason": reason}
+
+
+def _compute_index(tif_path, bbox_4326, index, max_side, tmp: Path):
+    """裁剪 + 计算指数，返回 (index_2d, transform, nodata, tw, th, rgb, src_crs)。"""
+    from rasterio.enums import Resampling
+    from rasterio.transform import Affine
+
+    crop_path = tmp / "crop.tif"
+    if not clip_tif_to_bbox_4326(str(tif_path), str(crop_path), bbox_4326):
+        raise ValueError("bbox 裁剪失败或越界")
+    with rasterio.open(crop_path) as ds:
+        count = ds.count
+        bands = get_spectral_bands(count)  # 波段数不支持时抛 ValueError
+        if index == "ndwi":
+            need = [bands["green"], bands["nir"]]
+        else:
+            need = [bands["red"], bands["nir"]]
+        if any(b is None for b in need):
+            raise ValueError("缺少所需波段（无近红外等）")
+        src_crs = ds.crs
+        w, h = ds.width, ds.height
+        scale = min(1.0, max_side / max(w, h))
+        tw = max(1, round(w * scale))
+        th = max(1, round(h * scale))
+        nodata = ds.nodata
+        idx_arr = ds.read(need, out_shape=(len(need), th, tw), resampling=Resampling.average).astype("float32")
+        rgb_arr = ds.read(
+            (1, 2, 3)[: min(count, 3)],
+            out_shape=(min(count, 3), th, tw),
+            resampling=Resampling.average,
+        )
+        sx, sy = w / tw, h / th
+        new_transform = ds.transform * Affine.scale(sx, sy)
+
+    if nodata is not None:
+        idx_arr = np.where(idx_arr == nodata, np.nan, idx_arr)
+        rgb_arr = np.where(rgb_arr == nodata, 0, rgb_arr)
+    b0, b1 = idx_arr
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if index == "ndwi":
+            idx = (b0 - b1) / (b0 + b1)  # (G - NIR) / (G + NIR)
+        else:
+            idx = (b1 - b0) / (b1 + b0)  # (NIR - R) / (NIR + R)
+
+    rgb = _to_rgb_uint8(rgb_arr)
+    return idx, new_transform, nodata, tw, th, rgb, src_crs
+
+
+def _to_rgb_uint8(rgb_arr):
+    """多波段数组（C,H,W）→ HxWx3 uint8，做百分位拉伸。"""
+    data = rgb_arr.astype("float32")
+    p2 = np.nanpercentile(data, 2)
+    p98 = np.nanpercentile(data, 98)
+    if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
+        data = np.clip(data, 0, 255) / 255.0
+    else:
+        data = np.clip((data - p2) / (p98 - p2), 0, 1)
+    rgb = np.nan_to_num(data, nan=0.0)
+    rgb = (rgb * 255).astype("uint8")
+    if rgb.shape[0] < 3:
+        rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]
+    return np.transpose(rgb, (1, 2, 0))
+
+
+def _index_mask(idx, nodata, tw, th):
+    """指数 → 二值目标特征掩膜（Otsu + 形态学去噪填洞）。"""
+    finite = np.isfinite(idx)
+    valid = idx[finite]
+    if valid.size == 0:
+        raise ValueError("无有效像素")
+    p2, p98 = np.percentile(valid, [2, 98])
+    if not np.isfinite(p98 - p2) or p98 - p2 < 1e-9:
+        raise ValueError("指数动态范围过小")
+    ui = np.clip((idx - p2) / (p98 - p2), 0, 1)
+    ui8 = (ui * 255).astype("uint8")
+    ui8[~finite] = 0
+    _, otsu = cv2.threshold(ui8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = (otsu > 0).astype("uint8")  # 高指数 = 目标特征（水/植被）
+    k = max(3, round(min(tw, th) / 200) * 2 + 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return mask
+
+
+def _grabcut_refine(rgb, mask):
+    """grabCut 把掩膜边界吸附到真实特征边缘；失败回退原始掩膜。"""
+    if rgb is None or rgb.shape[0] < 2 or rgb.shape[1] < 2:
+        return mask
+    gm = np.full(mask.shape, cv2.GC_PR_BGD, dtype="uint8")
+    gm[mask > 0] = cv2.GC_FGD
+    # 图像四边缘（必然背景）标为确定背景，帮助区分前景/背景
+    gm[:, :1] = cv2.GC_BGD
+    gm[:, -1:] = cv2.GC_BGD
+    gm[:1, :] = cv2.GC_BGD
+    gm[-1:, :] = cv2.GC_BGD
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(rgb, gm, None, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return mask
+    return np.where((gm == cv2.GC_FGD) | (gm == cv2.GC_PR_FGD), 1, 0).astype("uint8")
+
+
+def _largest_component(mask):
+    """最大连通域（目标特征主体，剔噪声斑块），返回 (comp_mask, area, n_components)。"""
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num <= 1:
+        return None, 0, num - 1
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    idx = int(np.argmax(areas))
+    best = idx + 1
+    comp = np.where(labels == best, 1, 0).astype("uint8")
+    return comp, int(areas[idx]), num - 1
+
+
+def _feature_geojson(comp, transform, src_crs):
+    """最大连通域 → 4326 GeoJSON Polygon（含简化），失败返回 None。"""
+    from shapely.geometry import shape
+    from shapely.geometry.polygon import orient
+
+    polys = []
+    for geom, val in rasterio.features.shapes(comp, mask=comp.astype(bool), transform=transform):
+        if val == 1 and geom["type"] == "Polygon":
+            try:
+                polys.append(transform_geom(src_crs, "EPSG:4326", geom))
+            except Exception:  # noqa: BLE001 —— 重投影失败保留原始几何
+                polys.append(geom)
+    if not polys:
+        return None
+    try:
+        best = max(polys, key=lambda g: shape(g).area)
+        poly = orient(shape(best).simplify(0.0001, preserve_topology=True))
+        return poly.__geo_interface__
+    except Exception:  # noqa: BLE001
+        return None

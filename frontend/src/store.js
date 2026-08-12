@@ -125,6 +125,8 @@ export function setParams(partial) {
 
 export function applyParseResult(result) {
   if (!result) return
+  // kb / direct / search 等对话类结果不填充参数表单、不推算法/结果节点
+  if (result.mode && result.mode !== 'parse') return
   if (result.module && getModule(result.module)) {
     setModule(result.module)
   }
@@ -186,10 +188,12 @@ export async function loadConversation(id) {
   }
 }
 
-export function startNewConversation() {
-  store.conversationId = null
-  saveConvId(null)
-  store.conversations = []
+// 新会话：立即创建新 Conversation（id 递增）并切换到新 id，消息窗口清空；
+// 历史会话列表保留不移除（可随时从下拉切换查看/继续）
+export async function startNewConversation() {
+  const c = await createConversation('')
+  store.conversationId = c.id
+  saveConvId(c.id)
   store.contextPercent = 0
   store.summary = ''
   store.summaryTriggered = false
@@ -204,6 +208,7 @@ export function startNewConversation() {
       content: '你好，我是遥感影像智能检测工作流助手。可以帮你完成影像检测任务，例如：「帮我做叶绿素浓度反演」或「查询任务 3 的状态」。',
     },
   ]
+  await loadConversations() // 刷新历史会话列表（包含刚创建的新会话，不移除历史）
 }
 
 // 页面载入时恢复上次会话（长期记忆跨刷新），失败则清理并只列历史

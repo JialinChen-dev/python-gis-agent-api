@@ -33,6 +33,10 @@ const confidenceText = computed(() => {
 })
 
 function buildParseReply(res) {
+  // kb / direct / search 等对话类：直接展示模型回复文本（无参数卡片）
+  if (res.mode && res.mode !== 'parse') {
+    return res.reply || '（无回复内容）'
+  }
   if (!res.module) {
     return res.errors?._message || '未能解析出可用参数，请换一种描述方式。'
   }
@@ -77,8 +81,12 @@ async function onManualSummarize() {
 }
 
 function onNewConversation() {
-  startNewConversation()
-  ElMessage.success('已开始新会话')
+  startNewConversation().then(() => {
+    ElMessage.success('已开始新会话')
+    scrollBottom()
+  }).catch((e) => {
+    ElMessage.error(e.message || '创建新会话失败')
+  })
 }
 
 async function onDeleteConv(id) {
@@ -131,7 +139,15 @@ async function send() {
         store.messages.push({ role: 'system', content: '系统已将较早对话压缩为摘要，以保持上下文高效。' })
         ElMessage.info('较早对话已自动摘要')
       }
-      applyParseResult(res)
+      // 降级/异常告知（如意图识别不可用、向量检索降级等），一律展示给用户，绝不静默
+      ;(res.notices || []).forEach((n) => {
+        store.messages.push({ role: 'system', content: `⚠ ${n}` })
+      })
+      if (res.mode === 'parse') {
+        applyParseResult(res)
+      } else {
+        clearParseResult() // 对话类回复不保留参数卡片
+      }
       store.messages.push({ role: 'ai', content: buildParseReply(res) })
       loadConversations() // 刷新历史会话列表的条数
     } else {

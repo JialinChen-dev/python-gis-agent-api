@@ -1,14 +1,17 @@
-"""parse 编排：select_module → lookup_region → extract_params → 参数预校验自纠错。
+"""智能对话编排：意图路由（parse / kb / direct / search）→ 全持久化单路径。
 
 流程（对应策划方案阶段一 B1）：
-  ① 无 module 时先让模型调用 select_module 选算法模块；
-  ② 地名不确定时调用 lookup_region 查近似 bbox；
-  ③ 调用 extract_params 产出参数对象（JSON Schema 约束）；
-  ④ 用该模块 serializer 做预校验，缺必填/枚举非法/bbox 越界时回灌错误重试一次。
+  ① 先做四类意图分类（classify_intent）：参数检测 / 项目知识问答 / 直接回答 / 联网搜索；
+  ② parse：工具循环 select_module → lookup_region → extract_params → 参数预校验自纠错，
+     附加 search_catalog / dispatch_image 影像目录工具；
+  ③ kb：RAG 知识库检索（向量/关键词降级均随响应告知）→ 基于资料回答；
+  ④ direct：LLM 直接回答；search：占位提示（预留联网搜索 tools 接入点）。
 
 对话记忆（策划方案 6.5.1）：
-  - 传入 conversation_id 时以服务端会话为上下文（短期滑动窗口 + 滚动摘要），
-    user/assistant 消息持久化为长期记忆；未传则走旧路径（history 参数），向后兼容。
+  - 每次对话 = 一个 Conversation（持久化），会话间无上下文联系；
+  - 无 conversation_id 时自动创建会话（history 参数保留签名但不再使用）；
+  - 上下文超过 LLM_CONTEXT_SUMMARY_RATIO（默认 50%）自动 compact（滚动摘要）；
+  - 所有降级（意图分类失败/向量检索降级/自动摘要失败）一律经 notices 告知用户，绝不静默。
 """
 import json
 import logging
@@ -19,7 +22,7 @@ from django.db import transaction
 from rest_framework import serializers as drf_serializers
 from rest_framework.exceptions import ValidationError
 
-from . import gazetteer
+from . import classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
 from .llm_client import chat_completion
 from .models import Conversation, ConversationMessage
@@ -434,37 +437,67 @@ def _run_tool_loop(messages, module):
     return result
 
 
+# ---------------- RAG / 直接回答 / 搜索占位 ----------------
+def _kb_prompt(hits) -> str:
+    """kb 分支 system prompt：注入检索片段，要求仅依据资料回答、资料不足如实告知。"""
+    lines = [
+        "你是遥感影像处理平台的问答助手。用户问的是平台项目相关内容"
+        "（流程节点、平台功能、使用步骤、当前进度、算法说明等）。",
+        "请仅依据下面检索到的项目资料回答；资料未覆盖的部分明确告知用户"
+        "「知识库暂未收录该内容」，不要编造。回答注明引用的文档名（来源），保持简洁。",
+    ]
+    if hits:
+        lines.append("\n检索到的相关资料：")
+        for i, h in enumerate(hits, 1):
+            lines.append(f"--- 资料{i}（来源：{h['source']}，章节：{h['title']}）---")
+            lines.append(h["text"])
+    else:
+        lines.append("\n未检索到相关资料，请如实告知用户未找到相关内容。")
+    return "\n".join(lines)
+
+
+def _direct_prompt() -> str:
+    return (
+        "你是遥感影像处理平台的智能助手。用户的问题不需要检索项目资料即可直接回答"
+        "（寒暄、闲聊、通用常识等）。请简洁、友好地回答；"
+        "若涉及本平台能力，只描述已实现的功能，不要编造不存在的模块。"
+    )
+
+
+def _search_placeholder() -> str:
+    """search 分支占位回复。
+
+    TODO(联网搜索): 接入 search 工具后，此处替换为带联网搜索 tools 的 chat_completion
+    调用（复用 classify 的降级告知模式），回复改为模型基于搜索结果的回答。
+    """
+    return "该问题需要联网搜索实时信息才能准确回答，联网搜索模块即将上线，请稍后再试或换个问法。"
+
+
+def _rag_search(message):
+    """知识库检索，返回 (hits, notice)。notice 为降级/异常告知文本（None 表示正常）。"""
+    hits, notice = knowledge.get_knowledge_base().search(message)
+    return hits, notice
+
+
 # ---------------- 主编排 ----------------
 def run_parse(message: str, history=None, module=None, files=None, conversation_id=None):
-    """智能参数解析入口。
+    """全持久化智能对话入口：意图分类 → 单条持久化路径。
 
-    - conversation_id 提供时：以服务端会话为上下文（忽略 history），
-      user/assistant 消息持久化为长期记忆，返回附带会话元数据；
-    - 否则走旧路径：history 参数回填（向后兼容，前端仍可传）。
+    - 每次对话 = 一个 Conversation，会话间无上下文联系；
+    - 无 conversation_id 时自动创建会话（history 参数保留签名但不再使用）。
     """
-    if conversation_id:
-        return _run_parse_persistent(conversation_id, message, module, files)
-
-    messages = [{"role": "system", "content": _system_prompt()}]
-    for h in (history or []):
-        role = h.get("role")
-        if role == "ai":
-            # 前端 assistant 消息 role='ai'，修复此前被当作 user 的误判
-            role = "assistant"
-        elif role not in ("user", "assistant", "system"):
-            role = "user"
-        content = str(h.get("content", "")).strip()
-        if content:
-            messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": build_user_content(message, files)})
-    return _run_tool_loop(messages, module)
+    intent, classify_notice = classify.classify_intent(message, module)
+    if not conversation_id:
+        conversation_id = Conversation.objects.create().id
+    return _run_parse_persistent(conversation_id, message, module, files, intent, classify_notice)
 
 
-def _run_parse_persistent(conversation_id, message, module, files):
-    """持久化模式：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
+def _run_parse_persistent(conversation_id, message, module, files, intent="parse", classify_notice=None):
+    """全持久化路径：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
 
-    user 消息先落库（LLM 失败也留痕）；assistant 消息在循环返回后双写
-    content（展示文本）+ data（结构化 result）。响应附带会话元数据。
+    user 消息先落库（LLM 失败也留痕）；assistant 消息双写 content（展示文本）
+    + data（结构化结果）。按意图分发 parse / kb / direct / search 四个分支，
+    所有降级统一收集到 notices 随响应告知用户。
     """
     with transaction.atomic():
         convo = Conversation.objects.select_for_update().get(pk=conversation_id)
@@ -473,27 +506,68 @@ def _run_parse_persistent(conversation_id, message, module, files):
             conversation=convo, role="user",
             content=user_content, token_count=estimate_tokens(user_content),
         )
-        ctx = build_context(convo, _system_prompt())
-        result = _run_tool_loop(ctx["messages"], module)
+        notices = [n for n in [classify_notice] if n]
 
-        text = build_result_text(result)
+        if intent == "kb":
+            hits, rag_notice = _rag_search(message)
+            if rag_notice:
+                notices.append(rag_notice)
+            system_prompt = _kb_prompt(hits)
+            ctx = build_context(convo, system_prompt)
+            msg = chat_completion(ctx["messages"])  # 无 tools：纯知识问答
+            reply = msg.get("content") or "（未能生成回答）"
+            data = {
+                "mode": "kb",
+                "reply": reply,
+                "sources": [
+                    {"source": h["source"], "title": h["title"], "score": h.get("score")}
+                    for h in hits
+                ],
+            }
+            text = reply
+        elif intent == "direct":
+            system_prompt = _direct_prompt()
+            ctx = build_context(convo, system_prompt)
+            msg = chat_completion(ctx["messages"])  # 无 tools：直接回答
+            reply = msg.get("content") or "（未能生成回答）"
+            data = {"mode": "direct", "reply": reply}
+            text = reply
+        elif intent == "search":
+            reply = _search_placeholder()
+            system_prompt = _direct_prompt()
+            ctx = build_context(convo, system_prompt)
+            data = {"mode": "search", "reply": reply}
+            text = reply
+        else:
+            system_prompt = _system_prompt()
+            ctx = build_context(convo, system_prompt)
+            result = _run_tool_loop(ctx["messages"], module)
+            data = dict(result)
+            data["mode"] = "parse"
+            text = build_result_text(result)
+
         asst_msg = ConversationMessage.objects.create(
             conversation=convo, role="assistant",
-            content=text, data=result, token_count=estimate_tokens(text),
+            content=text, data=data, token_count=estimate_tokens(text),
         )
         if not convo.title:
             convo.title = user_content[:30]
-        sm = maybe_auto_summarize(convo, _system_prompt())
+        sm = maybe_auto_summarize(convo, system_prompt)
+        if sm.get("failed"):
+            notices.append(sm.get("error", "上下文自动压缩失败"))
         # 摘要触发时 context_percent 已由 _apply_summary 刷新并落库
         ctx_percent = sm["context_percent"] if sm["triggered"] else ctx["context_percent"]
         convo.context_percent = ctx_percent
         convo.save(update_fields=["context_percent", "title", "updated_at"])
 
-    return {
-        **result,
+    result = {
+        **data,
         "conversation_id": convo.id,
         "context_percent": ctx["context_percent"],
         "summary_triggered": sm["triggered"],
         "summary": convo.summary_text,
         "assistant_message_id": asst_msg.id,
     }
+    if notices:
+        result["notices"] = notices
+    return result

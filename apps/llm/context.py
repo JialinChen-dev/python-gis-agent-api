@@ -2,7 +2,7 @@
 
 - estimate_tokens：中文启发式 token 估算（上下文百分比/预算依据）；
 - build_context：从会话消息 + 滚动摘要构造注入 LLM 的 messages 与 context_percent；
-- maybe_auto_summarize：窗口占用达到阈值时自动压缩最旧未摘要块（失败静默）；
+- maybe_auto_summarize：窗口占用达到阈值时自动压缩最旧未摘要块（失败返回 failed 标记，由上层告知用户）；
 - run_manual_summary：手动压缩全部未摘要消息（失败上抛，由视图映射 502）。
 
 水位线约定：conversation.summary_upto_id 是只读标记，id <= 该值的 (user/assistant)
@@ -146,7 +146,8 @@ def _apply_summary(conversation, chunk, new_summary, system_prompt):
 def maybe_auto_summarize(conversation, system_prompt):
     """窗口占用达到 LLM_CONTEXT_SUMMARY_RATIO 时压缩最旧未摘要块。
 
-    失败静默（吞 LlmError），绝不中断 parse 主流程。
+    失败不静默：LlmError 时返回 {triggered: False, failed: True, error}，
+    由上层（service）随响应向用户告知，绝不静默吞掉。
     返回 {triggered, summary?, summary_upto_id?, summarized_count?, context_percent?}。
     """
     cur = build_context(conversation, system_prompt)
@@ -160,9 +161,9 @@ def maybe_auto_summarize(conversation, system_prompt):
             [{"role": m.role, "content": m.content} for m in chunk],
             existing_summary=conversation.summary_text,
         )
-    except LlmError:
-        logger.warning("auto_summarize 失败，忽略（不影响主流程）", exc_info=True)
-        return {"triggered": False}
+    except LlmError as exc:
+        logger.warning("auto_summarize 失败（将告知用户）：%s", exc)
+        return {"triggered": False, "failed": True, "error": f"上下文自动压缩失败：{exc}"}
 
     ctx = _apply_summary(conversation, chunk, new_summary, system_prompt)
     return {

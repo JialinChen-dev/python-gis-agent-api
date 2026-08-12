@@ -191,10 +191,20 @@ LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
 # 本地地名参照表开关（查表优先，避免模型猜地名）
 LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() == "true"
 
+# === 阶段一扩展：RAG 知识库问答（apps.llm.knowledge / classify）===
+# 非参数检测类问题（项目内容/流程节点/当前进度）走知识库向量检索回答；
+# embedding API 不可用时降级关键词检索，降级一律随响应告知用户（notices），绝不静默
+LLM_RAG_ENABLED = os.environ.get("LLM_RAG_ENABLED", "true").lower() == "true"
+LLM_EMBEDDING_MODEL = os.environ.get("LLM_EMBEDDING_MODEL", "text-embedding-v4")
+# 留空时由 LLM_BASE_URL 推导 OpenAI 兼容 /embeddings 端点
+LLM_EMBEDDING_URL = os.environ.get("LLM_EMBEDDING_URL", "")
+LLM_RAG_TOP_K = int(os.environ.get("LLM_RAG_TOP_K", "4"))
+LLM_RAG_KB_DIR = os.environ.get("LLM_RAG_KB_DIR", str(BASE_DIR / "docs"))
+
 # === 阶段一扩展：对话记忆（apps.llm.context / summarize）===
 # 短期记忆 = 上下文滑动窗口：窗口占用达到 SUMMARY_RATIO 时自动摘要最早消息
 LLM_CONTEXT_MAX_TOKENS = int(os.environ.get("LLM_CONTEXT_MAX_TOKENS", "20000"))
-LLM_CONTEXT_SUMMARY_RATIO = float(os.environ.get("LLM_CONTEXT_SUMMARY_RATIO", "0.75"))
+LLM_CONTEXT_SUMMARY_RATIO = float(os.environ.get("LLM_CONTEXT_SUMMARY_RATIO", "0.5"))
 LLM_CONTEXT_CHUNK_TOKENS = int(os.environ.get("LLM_CONTEXT_CHUNK_TOKENS", "4000"))
 LLM_CONTEXT_RESERVE = int(os.environ.get("LLM_CONTEXT_RESERVE", "2048"))
 LLM_CONTEXT_SUMMARY_MAX_TOKENS = int(os.environ.get("LLM_CONTEXT_SUMMARY_MAX_TOKENS", "512"))

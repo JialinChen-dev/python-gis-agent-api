@@ -15,8 +15,10 @@ finalize_bbox 输出精细 bbox 传给算法。
 熔断（红线#2）：任何异常/超时/超步 → 返回原始 coarse_bbox，绝不中断主链路。
 """
 import base64
+import hashlib
 import json
 import logging
+import os
 
 from django.conf import settings
 
@@ -30,6 +32,50 @@ logger = logging.getLogger(__name__)
 
 def _cfg(name, default):
     return getattr(settings, name, default)
+
+
+# ---------------- 推理缓存（红线#3b：影像+bbox hash，禁止重复付费推理） ----------------
+def _cache_key(tif_path, module, coarse):
+    try:
+        st = os.stat(str(tif_path))
+        ident = f"{tif_path}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        ident = str(tif_path)
+    raw = f"{module}|{ident}|{','.join(str(v) for v in coarse)}"
+    return "bbox:refine:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key):
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL, protocol=2,
+            socket_connect_timeout=1, socket_timeout=1, health_check_interval=0,
+        )
+        try:
+            raw = r.get(key)
+            return json.loads(raw) if raw else None
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001 —— 缓存失败不阻断精修
+        return None
+
+
+def _cache_set(key, value, ttl):
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL, protocol=2,
+            socket_connect_timeout=1, socket_timeout=1, health_check_interval=0,
+        )
+        try:
+            r.setex(key, ttl, json.dumps(value, ensure_ascii=False))
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------- 工具定义 ----------------
@@ -181,6 +227,13 @@ def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
     if coarse is None:
         return _result(coarse_bbox, coarse_bbox, 0, [], degraded=True, reason="粗 bbox 非法")
 
+    # 红线#3b：同一影像+bbox 命中缓存直接复用，避免重复付费推理
+    cache_ttl = _cfg("BBOX_REFINE_CACHE_TTL", 3600)
+    if cache_ttl > 0:
+        cached = _cache_get(_cache_key(tif_path, module, coarse))
+        if cached:
+            return cached
+
     max_steps = max_steps or _cfg("BBOX_REFINE_MAX_STEPS", 4)
     steps = 0
     actions = []
@@ -243,7 +296,10 @@ def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
 
         if final is None:
             return _result(coarse, coarse, steps, actions, degraded=True, reason="未收敛到 finalize_bbox")
-        return _result(coarse, final, steps, actions, degraded=False)
+        result = _result(coarse, final, steps, actions, degraded=False)
+        if cache_ttl > 0:
+            _cache_set(_cache_key(tif_path, module, coarse), result, cache_ttl)
+        return result
     except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
         logger.warning("refine_bbox 熔断回退粗框: %s", exc, exc_info=True)
         return _result(coarse, coarse, steps, actions, degraded=True, reason=f"VLM 调用失败：{exc}")

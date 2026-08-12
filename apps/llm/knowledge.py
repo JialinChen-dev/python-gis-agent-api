@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 _KB_CACHE_SECONDS = 300
 _CHUNK_MAX_CHARS = 800
-_EMBED_BATCH = 16
+_EMBED_BATCH = 10
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 
 

@@ -150,7 +150,7 @@ def run_precheck(tif_path, *, location=None, bbox=None, include_thumbnail=True,
         recs = None
         if verdict == "reject" or with_recommend:
             effective_bbox = meta.get("bounds_4326") or bbox
-            recs = _recommend(effective_bbox, meta)
+            recs = _recommend(effective_bbox)
             if recs.get("degraded"):
                 def _apply_rec_skip(finalized=False):
                     # 待确认时保留原始降级 note；定稿（用户同意）才改文案
@@ -210,11 +210,15 @@ def _visual_quality(thumb_bytes, meta) -> dict:
     return run_precheck_vision(b64, meta)
 
 
-def _recommend(bbox_4326, meta) -> dict:
-    """影像目录推荐（兜底：异常也降级为空，由调用方转询问）。"""
+def _recommend(bbox_4326) -> dict:
+    """影像目录推荐（兜底：异常也降级为空，由调用方转询问）。
+
+    按云量阈值过滤替代影像（当前影像因云量超阈值被判 reject，推荐同区域低云量替代）。
+    """
     try:
         return recommend_alternative(
-            bbox_4326, sensor_hint=(meta.get("sensor") or {}).get("family")
+            bbox_4326,
+            cloud_threshold=settings.PRECHECK_CLOUD_THRESHOLD,
         )
     except Exception:  # noqa: BLE001
         logger.exception("recommend_alternative 异常，降级为空")

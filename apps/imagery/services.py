@@ -4,6 +4,7 @@
 注意：本模块不依赖 apps.llm（避免与 llm.service 形成循环导入），
 validate_params 在 dispatch_to_workflow 内延迟导入。
 """
+import json
 import logging
 
 from django.contrib.gis.geos import Polygon
@@ -24,8 +25,12 @@ def search_catalog(bbox_4326, *, date_from=None, date_to=None, cloud_max=None, l
     """
     from .models import ImageRecord
 
+    # bbox 缺失或非法 → 无匹配，直接返回 []（绝不回退为全表返回）
+    poly, bbox_ok = _bbox_to_polygon(bbox_4326)
+    if not bbox_ok:
+        return []
+
     qs = ImageRecord.objects.filter(status="available")
-    poly = _bbox_to_polygon(bbox_4326)
     if poly is not None:
         qs = qs.filter(footprint__intersects=poly)
     if date_from:
@@ -42,7 +47,10 @@ def dispatch_to_workflow(image_id, module, params):
     """把库中影像派发到算法工作流：校验参数 → 创建 TaskResult → 入队 execute_algorithm。
 
     返回 {task_id, status}；参数校验失败返回 {errors}（供 LLM 修正回灌）；
-    记录不存在/状态不可用返回 {error}。本函数不抛异常。
+    记录不存在/状态不可用/未知模块返回 {error}。本函数不抛异常。
+
+    注意：params 中的 bbox 会被影像自身 bounds_4326 **覆盖**（语义=处理该影像全范围，
+    与 process 流程 _resolve_effective_bbox 一致）；如需子区域处理，先裁剪影像再入库。
     """
     from .models import ImageRecord
 
@@ -57,7 +65,11 @@ def dispatch_to_workflow(image_id, module, params):
     from apps.core.views import _init_task_stage
     from apps.llm.service import validate_params
 
-    errors = validate_params(module, params or {})
+    try:
+        errors = validate_params(module, params or {})
+    except (ModuleNotFoundError, KeyError):
+        # 非法模块（get_module_serializer_class 会 import 失败/找不到子类）
+        return {"error": f"未知模块 {module}"}
     if errors:
         return {"errors": errors}
 
@@ -96,26 +108,33 @@ def _record_to_dict(rec):
 
 
 def _footprint_geojson(footprint):
-    """GEOS geometry → GeoJSON dict；None/异常返回 None。"""
+    """GEOS geometry → GeoJSON dict；None/异常返回 None。
+
+    GEOS 的 .json 返回 GeoJSON 字符串，需 json.loads 成 dict（否则被二次编码）。
+    """
     if footprint is None:
         return None
     try:
-        return footprint.json
-    except Exception:  # noqa: BLE001
+        return json.loads(footprint.json)
+    except (TypeError, ValueError, KeyError):
         return None
 
 
 def _bbox_to_polygon(bbox_4326):
-    """[minlon,minlat,maxlon,maxlat] → 矩形 Polygon(4326)；非法返回 None。"""
+    """[minlon,minlat,maxlon,maxlat] → (Polygon(4326), ok)。
+
+    ok=False：bbox 缺失或非法（缺失/长度≠4/非数值/退化 min≥max 一律视为无匹配，
+    调用方应返回 []，绝不回退为全表）；ok=True 时 poly 必为合法矩形。
+    """
     if not bbox_4326 or len(bbox_4326) != 4:
-        return None
+        return None, False
     try:
         w, s, e, n = [float(x) for x in bbox_4326]
     except (TypeError, ValueError):
-        return None
+        return None, False
     if w >= e or s >= n:
-        return None
-    return Polygon.from_bbox((w, s, e, n))
+        return None, False
+    return Polygon.from_bbox((w, s, e, n)), True
 
 
 def _clamp_limit(limit):

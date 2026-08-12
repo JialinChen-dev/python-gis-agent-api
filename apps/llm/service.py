@@ -189,19 +189,34 @@ def _parse_date_arg(value):
         return None
 
 
+def _coerce_cloud_max(value):
+    """cloud_max → 0~100 浮点；非数值/越界/None → None（不过滤，避免 LLM 输出字符串把查询打爆）。"""
+    if value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(max(0.0, min(100.0, num)), 1)
+
+
 def _run_search_catalog(args):
     """search_catalog 工具执行：查影像目录，返回 {"items": [...]} 或 {"error": ...}。"""
     bbox = _coerce_bbox_arg(args.get("bbox"))
     if bbox is None:
         return {"error": "bbox 格式错误，需要 minlon,minlat,maxlon,maxlat"}
-    from apps.imagery.services import search_catalog
-    items = search_catalog(
-        bbox,
-        date_from=_parse_date_arg(args.get("date_from")),
-        date_to=_parse_date_arg(args.get("date_to")),
-        cloud_max=args.get("cloud_max"),
-        limit=args.get("limit") or 5,
-    )
+    try:
+        from apps.imagery.services import search_catalog
+        items = search_catalog(
+            bbox,
+            date_from=_parse_date_arg(args.get("date_from")),
+            date_to=_parse_date_arg(args.get("date_to")),
+            cloud_max=_coerce_cloud_max(args.get("cloud_max")),
+            limit=args.get("limit") or 5,
+        )
+    except Exception:  # noqa: BLE001 —— 工具调用容错，返回 error 由 LLM 修正
+        logger.warning("search_catalog 工具执行异常", exc_info=True)
+        return {"error": "影像目录检索失败"}
     return {"items": items}
 
 

@@ -15,7 +15,7 @@ def available() -> bool:
     return True
 
 
-def recommend_alternative(bbox_4326, *, sensor_hint=None, cloud_threshold=None, limit=5) -> dict:
+def recommend_alternative(bbox_4326, *, cloud_threshold=None, limit=5) -> dict:
     """按 bbox 从影像目录检索替代影像。任何失败降级为空列表（degraded=True + note），绝不抛。
 
     返回 {provider:"catalog", configured, degraded, note, items:[image 记录 dict]}。
@@ -25,9 +25,9 @@ def recommend_alternative(bbox_4326, *, sensor_hint=None, cloud_threshold=None, 
         return _empty("缺少地理范围，无法检索替代影像")
     try:
         items = search_catalog(bbox_4326, cloud_max=cloud_threshold, limit=limit)
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 —— 异常仅记日志，note 用固定文案避免泄露内部细节
         logger.exception("影像目录检索异常")
-        return _empty(f"影像目录检索调用失败：{exc}")
+        return _empty("影像目录检索调用失败，已降级")
     return {
         "provider": "catalog",
         "configured": True,

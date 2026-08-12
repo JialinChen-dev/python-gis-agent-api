@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## 文档同步
+
+- **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
+
 ## 架构
 
 **Django 6.0.7 + DRF 3.15** 单体内应用，用于遥感影像处理。已从 FastAPI 迁移到单端口架构。
@@ -40,6 +44,23 @@
 - 分页：`?page=1&page_size=20`（最大 100）
 - 文件上传：multipart/form-data，字段名为 `input_files`（同名多文件，无需方括号）
 - 允许的扩展名和最大上传大小由各 app 的 serializer 定义
+
+## LLM 扩展：VLM bbox 精细修正（阶段一 A3）
+
+以视觉 VLM（qwen3-vl-flash）为底层、Function Calling 工具循环驱动的粗 bbox 精修，
+覆盖全部 11 个算法模块（按模块目标特征检测：水体→NDWI、植被→NDVI，其余视觉兜底）。
+
+- `apps/llm/bbox_agent.py` — `refine_bbox(module, tif_path, coarse_bbox, intent_text)`：
+  ReAct 工具循环（get_extent / view_region / measure_feature / finalize_bbox），
+  VLM 看完整分辨率渲染图（`apps/core/raster.py:render_overlay`，粗框叠加），
+  认定后输出精细 bbox。任何失败/超时/超步 → 熔断回退粗框（红线#2）。
+- `apps/core/featuremask.py` — `measure_feature_region()`：本机像素测量（NDWI/NDVI +
+  Otsu + grabCut 边缘吸附 + 最大连通域），可选复核工具，v2 特征掩膜数据源。
+- 触发：`POST /api/v1/llm/parse` 可带可选 `tif_file`（multipart）→ 解析出粗 bbox 后自动
+  精修，响应含 `bbox_refinement`（orig/refined/confidence/actions），前端展示供人工确认。
+- 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
+  原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
+  预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `BBOX_REFINE_*`。
 
 ## 任务生命周期
 

@@ -127,8 +127,11 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
 }
 
-CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
+# Redis 默认用 127.0.0.1 而非 localhost：Windows 上 localhost 先尝试 IPv6（::1）被拒后
+# 需等待超时回退 IPv4，每次新建连接白白损耗 ~2s；127.0.0.1 直连 IPv4 秒连。
+# Docker 部署由 .env 覆盖为 redis://redis:6379/0，不受影响。
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "redis://127.0.0.1:6379/1")
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"

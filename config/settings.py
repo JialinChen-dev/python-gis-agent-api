@@ -228,6 +228,19 @@ PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "5
 PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
 # 替代影像推荐改走影像目录数据库（apps.imagery，PostGIS），无外部检索配置项
 
+# === 阶段一扩展：VLM bbox 精细修正（apps.llm.bbox_agent）===
+# 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API，
+# 供 VLM 主导做 bbox 精细划分；原始 TIF 二进制因接口格式限制仍不直接外发
+# （image_url 仅接受 jpeg/png，渲染后发送）。PRECHECK_MAX_IMAGE_SIDE 仍为预检路径独立旋钮。
+BBOX_REFINE_ENABLED = os.environ.get("BBOX_REFINE_ENABLED", "true").lower() in ("1", "true", "yes")
+BBOX_REFINE_MAX_STEPS = int(os.environ.get("BBOX_REFINE_MAX_STEPS", "4"))
+# 渲染图边长上限（可调至 API 上限；控 token 成本）
+BBOX_REFINE_MAX_RENDER_SIDE = int(os.environ.get("BBOX_REFINE_MAX_RENDER_SIDE", "2048"))
+# 本机 measure_feature 测量时裁剪边长上限（像素级精修，全在本机）
+BBOX_REFINE_MEASURE_MAX_SIDE = int(os.environ.get("BBOX_REFINE_MEASURE_MAX_SIDE", "2048"))
+# 推理缓存 TTL（红线#3b：bbox:refine:{tif_hash}:{bbox_hash}）
+BBOX_REFINE_CACHE_TTL = int(os.environ.get("BBOX_REFINE_CACHE_TTL", "3600"))
+
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(
     "WATER_AUTO_WATERBODY_PATH",

@@ -22,7 +22,7 @@ from django.db import transaction
 from rest_framework import serializers as drf_serializers
 from rest_framework.exceptions import ValidationError
 
-from . import classify, gazetteer, knowledge
+from . import bbox_agent, classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
 from .llm_client import chat_completion
 from .models import Conversation, ConversationMessage
@@ -479,20 +479,47 @@ def _rag_search(message):
     return hits, notice
 
 
+# ---------------- bbox 精细修正 ----------------
+def _apply_bbox_refinement(result, tif_path, message):
+    """解析结果带粗 bbox 且有 TIF 原图时，调用 VLM bbox 精修并写回 params。
+
+    精修失败/无 bbox/未选择模块 → 返回带 skipped 标记的补丁；绝不抛异常。
+    """
+    module = result.get("module")
+    params = result.get("params") or {}
+    coarse = params.get("bbox")
+    if not module or not coarse:
+        return {"bbox_refinement": {"skipped": True, "reason": "无 bbox 或未选择模块"}}
+    refinement = bbox_agent.refine_bbox(module, tif_path, coarse, message)
+    refined = refinement.get("refined_bbox")
+    if refined and refined != refinement.get("orig_bbox"):
+        params = dict(params)
+        params["bbox"] = refined
+        result = dict(result)
+        result["params"] = params
+    data = dict(result)
+    data["bbox_refinement"] = refinement
+    return data
+
+
 # ---------------- 主编排 ----------------
-def run_parse(message: str, history=None, module=None, files=None, conversation_id=None):
+def run_parse(message: str, history=None, module=None, files=None, conversation_id=None, tif_path=None):
     """全持久化智能对话入口：意图分类 → 单条持久化路径。
 
     - 每次对话 = 一个 Conversation，会话间无上下文联系；
-    - 无 conversation_id 时自动创建会话（history 参数保留签名但不再使用）。
+    - 无 conversation_id 时自动创建会话（history 参数保留签名但不再使用）；
+    - tif_path：可选，TIF 原图路径，解析出粗 bbox 后触发 VLM bbox 精修（红线#3 修订）。
     """
     intent, classify_notice = classify.classify_intent(message, module)
     if not conversation_id:
         conversation_id = Conversation.objects.create().id
-    return _run_parse_persistent(conversation_id, message, module, files, intent, classify_notice)
+    return _run_parse_persistent(
+        conversation_id, message, module, files, intent, classify_notice, tif_path=tif_path
+    )
 
 
-def _run_parse_persistent(conversation_id, message, module, files, intent="parse", classify_notice=None):
+def _run_parse_persistent(conversation_id, message, module, files, intent="parse", classify_notice=None,
+                          tif_path=None):
     """全持久化路径：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
 
     user 消息先落库（LLM 失败也留痕）；assistant 消息双写 content（展示文本）
@@ -543,8 +570,14 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
             ctx = build_context(convo, system_prompt)
             result = _run_tool_loop(ctx["messages"], module)
             data = dict(result)
+            # bbox 精细修正（VLM 主导）：解析出粗 bbox 且带 TIF 原图时触发
+            if getattr(settings, "BBOX_REFINE_ENABLED", True) and tif_path:
+                try:
+                    data.update(_apply_bbox_refinement(result, tif_path, message))
+                except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
+                    logger.warning("bbox refine 失败已跳过: %s", exc)
             data["mode"] = "parse"
-            text = build_result_text(result)
+            text = build_result_text(data)
 
         asst_msg = ConversationMessage.objects.create(
             conversation=convo, role="assistant",

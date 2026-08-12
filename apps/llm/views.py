@@ -11,6 +11,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from apps.core.pagination import StandardPagination
+from apps.core.serializers import sanitize_filename
 from apps.core.views import BaseViewSet
 
 from .context import run_manual_summary
@@ -81,6 +82,18 @@ class ParseViewSet(viewsets.ViewSet):
         serializer = ParseRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理
+        tif_path = None
+        tmp_dir = None
+        tif_file = data.get("tif_file")
+        if tif_file:
+            tmp_dir = Path(settings.MEDIA_ROOT) / "bbox_refine" / uuid.uuid4().hex
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            dest = tmp_dir / sanitize_filename(tif_file.name)
+            with open(dest, "wb") as buf:
+                for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            tif_path = str(dest)
         try:
             result = run_parse(
                 message=data["message"],
@@ -88,6 +101,7 @@ class ParseViewSet(viewsets.ViewSet):
                 module=data.get("module") or None,
                 files=data.get("files") or [],
                 conversation_id=data.get("conversation_id") or None,
+                tif_path=tif_path,
             )
         except Conversation.DoesNotExist:
             return Response(
@@ -105,6 +119,9 @@ class ParseViewSet(viewsets.ViewSet):
                 {"error": f"大模型服务异常：{exc}", "status_code": status.HTTP_502_BAD_GATEWAY},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
         return Response(result)
 
 

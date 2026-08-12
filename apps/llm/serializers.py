@@ -77,10 +77,25 @@ class ParseRequestSerializer(serializers.Serializer):
         required=False, default=list,
         help_text="已上传文件元数据 [{name, size}]",
     )
+    tif_file = serializers.FileField(
+        required=False, allow_null=True,
+        help_text="可选：用于 bbox 精细修正的 TIF 原图（multipart 上传；解析出粗 bbox 后由 VLM Agent 精修）",
+    )
     conversation_id = serializers.IntegerField(
         required=False, allow_null=True,
         help_text="会话 ID；提供后以服务端会话为上下文（忽略 history）",
     )
+
+    allowed_extensions = [".tif", ".tiff"]
+    max_upload_size_mb = 2048
+
+    def validate_tif_file(self, value):
+        if value is None:
+            return None
+        name = (getattr(value, "name", "") or "").lower()
+        if not any(name.endswith(ext) for ext in self.allowed_extensions):
+            raise serializers.ValidationError("bbox 修正仅支持 TIF 文件")
+        return value
 
 
 class ConversationMessageSerializer(serializers.ModelSerializer):

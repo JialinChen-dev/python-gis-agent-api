@@ -249,6 +249,14 @@ def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
         return _result(coarse, coarse, steps, actions, degraded=True, reason=f"VLM 调用失败：{exc}")
 
 
+def _safe_format(v):
+    """bbox 浮点列表 → 字符串；非法值（如非法粗框）原样 str 返回，不抛错。"""
+    try:
+        return _format_bbox(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
 def _result(orig, refined, steps, actions, *, degraded=False, reason=None):
     confidence = "low" if degraded else "medium"
     if not degraded:
@@ -259,8 +267,8 @@ def _result(orig, refined, steps, actions, *, degraded=False, reason=None):
                     confidence = "high"
                     break
     return {
-        "orig_bbox": _format_bbox(orig),
-        "refined_bbox": _format_bbox(refined),
+        "orig_bbox": _safe_format(orig),
+        "refined_bbox": _safe_format(refined),
         "confidence": confidence,
         "steps": steps,
         "actions": actions,

@@ -31,6 +31,7 @@ INSTALLED_APPS = [
     "apps.vgt_des.apps.VgtDesConfig",
     "apps.water_auto.apps.WaterAutoConfig",
     "apps.llm.apps.LlmConfig",
+    "apps.imagery.apps.ImageryConfig",
 ]
 
 MIDDLEWARE = [
@@ -211,10 +212,7 @@ PRECHECK_CLOUD_THRESHOLD = float(os.environ.get("PRECHECK_CLOUD_THRESHOLD", "60"
 PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "50"))
 # 缩略图边长上限（红线#3：仅 ≤512px JPEG 上传公网，不可还原原始地物细节）
 PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
-# 天地图替代影像检索（可插拔适配器；key/URL 未配置或调用失败 → 降级为询问用户）
-TIANDITU_API_KEY = os.environ.get("TIANDITU_API_KEY", "")
-TIANDITU_IMAGE_SEARCH_URL = os.environ.get("TIANDITU_IMAGE_SEARCH_URL", "")
-TIANDITU_TIMEOUT = int(os.environ.get("TIANDITU_TIMEOUT", "8"))
+# 替代影像推荐改走影像目录数据库（apps.imagery，PostGIS），无外部检索配置项
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

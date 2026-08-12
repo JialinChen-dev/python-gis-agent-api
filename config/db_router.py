@@ -2,6 +2,7 @@ SPATIAL_APPS = {
     "leg_occupy_land", "sea_ea", "leg_ena", "black_water",
     "est_ph", "forest_land_optics", "vgt_des", "leg_tsm",
     "clip_connectfunc", "atmos_trace", "water_auto",
+    "imagery",
 }
 
 

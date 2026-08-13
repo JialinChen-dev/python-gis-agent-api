@@ -5,6 +5,8 @@ import AiChatNode from './nodes/AiChatNode.vue'
 import UploadNode from './nodes/UploadNode.vue'
 import AlgorithmNode from './nodes/AlgorithmNode.vue'
 import AiDetectNode from './nodes/AiDetectNode.vue'
+import RefineNode from './nodes/RefineNode.vue'
+import RefineConfirmDialog from './nodes/RefineConfirmDialog.vue'
 import ResultNode from './nodes/ResultNode.vue'
 import ResultViewer from './ResultViewer.vue'
 import { store } from '../store'
@@ -69,8 +71,12 @@ const modeLabel = computed(() => (config.LLM_PARSE_ENABLED ? 'AI PARSE' : 'LOCAL
             <div class="pipe-card"><AiDetectNode :step="3" /></div>
           </div>
           <div class="pipe-row">
+            <div class="pipe-rail"><span class="rail-mark" :class="store.nodeStatus.refine"></span></div>
+            <div class="pipe-card"><RefineNode :step="4" /></div>
+          </div>
+          <div class="pipe-row">
             <div class="pipe-rail"><span class="rail-mark" :class="store.nodeStatus.result"></span></div>
-            <div class="pipe-card"><ResultNode :step="4" /></div>
+            <div class="pipe-card"><ResultNode :step="5" /></div>
           </div>
         </div>
       </section>
@@ -81,6 +87,9 @@ const modeLabel = computed(() => (config.LLM_PARSE_ENABLED ? 'AI PARSE' : 'LOCAL
         <ResultViewer />
       </section>
     </main>
+
+    <!-- 执行前 VLM 精修确认弹窗（补充指令重精修 + 三按钮决定）-->
+    <RefineConfirmDialog />
   </div>
 </template>
 

@@ -382,6 +382,10 @@ def runtask(data):
     else:
         inputshp = create_shp(data[6], data[7], inputpath, os.path.join(result_dir, "input.shp"))
         print(f"耕地红线范围获取成功{inputshp}")
+    if len(data) > 8 and data[8]:
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(data[8], inputpath), inputpath, inputshp)
+        print("已用 VLM 精修后的参照矢量面覆写耕地红线")
     coord_list = data[4]
     crs, projection = coordtransform(inputpath, coord_list)
     inpulist = [inputpath, inputshp]
@@ -507,6 +511,7 @@ def run(
     min_polygon: int = 500,
     province: Optional[str] = None,
     area_name: Optional[str] = None,
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     out_dir = output_dir or os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
@@ -535,6 +540,7 @@ def run(
         min_polygon,
         hot_shp,
         area_name,
+        refine_vector,
     ]
 
     logger.info("算法开始执行: input=%s, bbox=%s, output_dir=%s", input_paths, bbox, out_dir)

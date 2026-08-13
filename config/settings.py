@@ -228,6 +228,15 @@ PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "5
 PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
 # 替代影像推荐改走影像目录数据库（apps.imagery，PostGIS），无外部检索配置项
 
+# === 阶段一扩展：参照矢量面精修（apps.llm.bbox_agent.refine_vector）===
+# （bbox 像素精修的旧配置 BBOX_REFINE_* 已随 refine_bbox 死代码一并移除）
+# 算法计算前的参照矢量面（s_features/common_user_vectors）由 VLM 判断漏加/多余并
+# 增删（几何由本机 measure_feature_region 生成）；bbox 仅做本地轻量判断，不做 VLM 像素精修。
+VECTOR_REFINE_ENABLED = os.environ.get("VECTOR_REFINE_ENABLED", "true").lower() in ("1", "true", "yes")
+VECTOR_REFINE_MAX_STEPS = int(os.environ.get("VECTOR_REFINE_MAX_STEPS", "4"))
+VECTOR_REFINE_MAX_RENDER_SIDE = int(os.environ.get("VECTOR_REFINE_MAX_RENDER_SIDE", "2048"))
+VECTOR_REFINE_CACHE_TTL = int(os.environ.get("VECTOR_REFINE_CACHE_TTL", "3600"))
+
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(
     "WATER_AUTO_WATERBODY_PATH",

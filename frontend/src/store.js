@@ -10,6 +10,13 @@ import config from './config'
 
 const HISTORY_KEY = 'ai_workflow_history'
 const CONV_KEY = 'ai_workflow_conversation'
+const REFINE_PREF_KEY = 'bbox_refine_enabled'
+
+// VLM bbox 精修开关偏好（默认开启；localStorage 持久化，'1'/'0'，缺省 true）
+function loadBboxRefinePref() {
+  const v = localStorage.getItem(REFINE_PREF_KEY)
+  return v === null ? true : v === '1'
+}
 
 function loadHistory() {
   try {
@@ -50,12 +57,26 @@ export const store = reactive({
     upload: 'inactive',
     algorithm: 'inactive',
     detect: 'preview',
+    refine: 'ready',
     result: 'inactive',
   },
 
   // ---- 数据准备节点 ----
   uploadFiles: [],
   uploadVersion: 0,
+
+  // ---- 算法区域精修（VLM 参照矢量面精修，开关默认开启）----
+  vectorRefineEnabled: loadBboxRefinePref(),  // 沿用 localStorage 键 bbox_refine_enabled
+  // 最近一次 parse 的 vector_refinement（skipped 也存，便于节点展示）
+  vectorRefinement: null,
+  // bbox 轻量校验结果（parse 响应 bbox_check）
+  bboxCheck: null,
+  // 本次精修是否已确认/放弃（已确认则执行不再弹框）
+  refineConfirmed: false,
+  // 确认用精修面时暂存的 GeoJSON FeatureCollection 字符串，submit 时透传 params.refine_vector
+  refineVector: null,
+  // 执行前确认弹窗状态（RefineConfirmDialog.vue 消费；askRefineDecision 设置，settle 回传决策）
+  refinePending: { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null },
 
   // ---- 算法执行节点 ----
   moduleKey: 'water_auto',
@@ -123,6 +144,13 @@ export function setParams(partial) {
   Object.assign(store.params, partial)
 }
 
+// 算法区域精修开关：写入偏好并同步 rail 状态（不主动清已有精修，避免误删）
+export function setVectorRefineEnabled(val) {
+  store.vectorRefineEnabled = val
+  localStorage.setItem(REFINE_PREF_KEY, val ? '1' : '0')
+  store.nodeStatus.refine = val ? 'ready' : 'inactive'
+}
+
 export function applyParseResult(result) {
   if (!result) return
   // kb / direct / search 等对话类结果不填充参数表单、不推算法/结果节点
@@ -132,6 +160,16 @@ export function applyParseResult(result) {
   }
   if (result.params) {
     Object.assign(store.params, result.params)
+  }
+  // 矢量面精修元数据 + bbox 轻量校验独立存，供新节点展示与执行前确认；每轮解析重置确认态
+  store.vectorRefinement = result.vector_refinement || null
+  store.bboxCheck = result.bbox_check || null
+  store.refineVector = null
+  store.refineConfirmed = false
+  // 新一轮解析清掉可能残留的弹窗状态（避免 resolve 悬挂）
+  if (store.refinePending?.visible) {
+    store.refinePending.visible = false
+    store.refinePending.resolve = null
   }
   pushNode('algorithm')
   pushNode('result')
@@ -202,6 +240,11 @@ export async function startNewConversation() {
   store.moduleKey = 'water_auto'
   store.params = defaultParams('water_auto')
   store.extraFiles = {}
+  store.vectorRefinement = null
+  store.bboxCheck = null
+  store.refineVector = null
+  store.refineConfirmed = false
+  store.refinePending = { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null }
   store.messages = [
     {
       role: 'ai',
@@ -261,9 +304,66 @@ export function onParamsFilled(valid) {
 }
 
 // ---------------- 任务提交与轮询 ----------------
+// ---- 算法区域精修：执行前一律弹窗（由 RefineConfirmDialog.vue 渲染）----
+// askRefineDecision：设置待确认状态并返回 Promise；对话框 settleRefineDecision 回传决策。
+// 只要启用精修且本轮有 vector_refinement（无论 skipped/degraded/无变化），都必须弹窗展示并由用户决定，绝不静默。
+export function askRefineDecision(ref, opts = {}) {
+  const params = store.params || {}
+  store.refinePending = {
+    visible: true,
+    ref,
+    module: store.moduleKey,
+    tifFile: store.uploadFiles[0]?.raw || store.uploadFiles[0] || null,
+    province: opts.province || params.province || params.areaname || params.name || null,
+    areaName: opts.areaName || params.area_name || null,
+    resolve: null,
+  }
+  return new Promise((resolve) => {
+    store.refinePending.resolve = resolve
+  })
+}
+
+export function settleRefineDecision(decision, finalRef) {
+  const p = store.refinePending
+  if (!p) return
+  p.visible = false
+  p.ref = finalRef || p.ref
+  const resolve = p.resolve
+  p.resolve = null
+  if (resolve) resolve({ decision, finalRef: p.ref })
+}
+
 export async function submit() {
   if (!store.uploadReady) return
   if (!store.moduleKey) return
+
+  // ---- 算法区域精修门控：开关开启 + 本轮有精修结果 → 一律弹窗确认（含无变化/降级/跳过）----
+  if (store.vectorRefineEnabled && store.uploadReady && store.vectorRefinement && !store.refineConfirmed) {
+    if (store.refinePending?.visible) {
+      // 弹窗已打开：避免二次调用覆盖 resolve 导致首个 submit 悬挂
+      ElMessage.info('请在精修确认弹窗中完成操作')
+      return
+    }
+    const ref = store.vectorRefinement
+    const { decision, finalRef } = await askRefineDecision(ref)
+    if (decision === 'cancelled') {
+      ElMessage.info('已取消本次执行')
+      return
+    }
+    const chosen = finalRef || ref
+    if (decision === 'confirmed' && chosen.refined_polygons) {
+      store.refineVector = chosen.refined_polygons
+    } else if (decision === 'coarse') {
+      store.refineVector = null  // 用原参照面（PG 查询产物）
+    }
+    store.refineConfirmed = true
+    store.nodeStatus.refine = 'done'
+  } else if (store.vectorRefineEnabled && store.uploadReady && !store.vectorRefinement && !store.parseResult) {
+    // 开关开启 + 有 TIF + 本次会话未做过对话解析 → 提示先对话，不执行
+    ElMessage.warning('请先在「AI 对话解析」节点描述需求，触发 VLM 矢量面精修后再执行')
+    return
+  }
+
   const items = store.uploadFiles
   const direct = []
   const refs = []
@@ -274,6 +374,8 @@ export async function submit() {
     else direct.push(raw)
   }
   const params = { ...store.params }
+  // 任务级覆写：确认用精修面时透传 params.refine_vector（GeoJSON），算法 create_shp 后覆写
+  if (store.refineVector) params.refine_vector = store.refineVector
   const module = store.moduleKey
   store.nodeStatus.algorithm = 'running'
   store.nodeStatus.result = 'running'
@@ -349,8 +451,13 @@ export function resetWorkflow() {
   store.parseResult = null
   store.moduleLocked = false
   store.task = null
+  store.vectorRefinement = null
+  store.bboxCheck = null
+  store.refineVector = null
+  store.refineConfirmed = false
+  store.refinePending = { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null }
   store.nodeStatus = {
-    chat: 'done', upload: 'inactive', algorithm: 'inactive', detect: 'preview', result: 'inactive',
+    chat: 'done', upload: 'inactive', algorithm: 'inactive', detect: 'preview', refine: 'ready', result: 'inactive',
   }
   store.uploadVersion++
 }

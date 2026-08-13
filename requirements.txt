@@ -23,6 +23,8 @@ geopandas==1.0.1
 shapely==2.0.5
 pyproj==3.6.1
 utm==0.7.0
+# cv2 已是 sea_ea/water_auto/featuremask 等的事实依赖，补声明（服务器用 headless）
+opencv-python-headless
 
 # === 数据处理 ===
 Pillow==10.4.0

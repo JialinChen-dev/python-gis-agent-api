@@ -54,6 +54,7 @@ def run(
     huang_vegetation_tif: Optional[str] = None,
     province: Optional[str] = None,
     name: Optional[str] = None,
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     out_dir = output_dir or os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
@@ -77,6 +78,7 @@ def run(
         generate_png=generate_png,
         province=province or "",
         name=name or "",
+        refine_vector=refine_vector or "",
     )
     if algo == "HUANG":
         kwargs["huang_water_tif"] = huang_water_tif or ""

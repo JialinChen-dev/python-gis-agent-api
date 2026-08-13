@@ -1082,6 +1082,10 @@ def runtask(data):
         ### 从数据库中获取对应区域草地掩膜矢量shp
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
+        if len(data) > 9 and data[9]:
+            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
+            print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp
     templist = data[4]
     coord_list = templist
@@ -1236,11 +1240,15 @@ def indextask(data):
     coord_list = templist
     result_dir = data[2]
     grass_mask_path = None
-    if data[-3] or data[-2]:
+    if data[-3] or data[-2] or (len(data) > 9 and data[9]):
         ## 判断是否有参照数据输入，生成草地掩膜用于 geojson 标记范围限制
         from .creat_shp import create_shp
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
+        if len(data) > 9 and data[9]:
+            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
+            print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp
     crs, projection = coordtransform(imglist[0], coord_list)
     print(f"输入影像框{imglist}")

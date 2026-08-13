@@ -185,6 +185,10 @@ def runtask(data):
     else:
         print("Areaname = " + Areaname)
     inputshp = create_shp(data[5], inpulist[0], os.path.dirname(__file__) + '/outmask.shp', Areaname)
+    if len(data) > 9 and data[9]:
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(data[9], inpulist[0]), inpulist[0], inputshp)
+        print("已用 VLM 精修后的参照矢量面覆写林地破坏掩膜")
     print(f"林地破坏范围获取成功{inputshp}")
     inpulist.append(inputshp)
     templist = data[4]
@@ -252,6 +256,10 @@ def runtask_RL_new(data):
         print("Areaname = " + Areaname)
     print("--start--")
     inputshp = create_shp(data[5], inpulist[0], os.path.dirname(__file__) + '/outmask.shp', Areaname)
+    if len(data) > 9 and data[9]:
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(data[9], inpulist[0]), inpulist[0], inputshp)
+        print("已用 VLM 精修后的参照矢量面覆写林地破坏掩膜")
     print(f"林地破坏范围获取成功{inputshp}")
     inpulist.append(inputshp)
     templist = data[4]
@@ -317,6 +325,7 @@ def run(
     area_name: str = "彭泽林地",
     meter: int = 200,
     judgefunction: str = "twice",
+    refine_vector: Optional[str] = None,
     **kwargs,
 ) -> Dict[str, str]:
     if not province or province == "None":
@@ -350,6 +359,7 @@ def run(
         judgefunction,
         meter,
         area_name,
+        refine_vector,
     )
 
     captured = io.StringIO()

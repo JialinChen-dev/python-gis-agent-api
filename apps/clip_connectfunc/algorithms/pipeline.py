@@ -145,7 +145,7 @@ def calc_summary(geojson_path):
     }
 
 
-def run_pipeline(tif_path, province, work_dir, db_config, bbox=None):
+def run_pipeline(tif_path, province, work_dir, db_config, bbox=None, refine_vector=None):
     os.makedirs(work_dir, exist_ok=True)
 
     tif_name = os.path.basename(tif_path)
@@ -162,6 +162,10 @@ def run_pipeline(tif_path, province, work_dir, db_config, bbox=None):
 
     print(f"[pipeline] Querying river data for province: {province}")
     create_shp(province, tif_path, river_shp, db_config=db_config)
+    if refine_vector:
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(refine_vector, tif_path), tif_path, river_shp)
+        print("已用 VLM 精修后的参照矢量面覆写河流参照面")
 
     coord_list = copy.deepcopy(bbox) if bbox else []
     print(f"[pipeline] Coord transform, bbox={coord_list}")

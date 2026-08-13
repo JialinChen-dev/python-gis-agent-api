@@ -130,7 +130,7 @@ def shp2json(shp_file_path, outjson):
         json.dump(geojson_dict, f)
 
 
-def main(input_tif, out_dir, bbox_list, province_val, area_name_val, min_polygon_area):
+def main(input_tif, out_dir, bbox_list, province_val, area_name_val, min_polygon_area, refine_vector=None):
     from .creat_shp import create_shp
     from .OcWater_RL_NEW import OcWater_RL
 
@@ -144,6 +144,11 @@ def main(input_tif, out_dir, bbox_list, province_val, area_name_val, min_polygon
 
     outshppath = os.path.splitext(input_tif)[0] + ".shp"
     outshp = create_shp(province_val, area_name_val, input_tif, outshppath)
+    # 任务级覆写：VLM 精修后的参照矢量面（params.refine_vector，GeoJSON）覆写 create_shp 产物
+    if refine_vector:
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(refine_vector, input_tif), input_tif, outshp)
+        print("已用 VLM 精修后的参照矢量面覆写 create_shp 产物")
     templist = copy.deepcopy(bbox_list)
     crs, projection = coordtransform(input_tif, templist)
 
@@ -195,6 +200,7 @@ def run(
     province: Optional[str] = None,
     area_name: Optional[str] = None,
     min_polygon_area: int = 500,
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     out_dir = output_dir or os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
@@ -206,7 +212,8 @@ def run(
     province_val = province or ""
     area_name_val = area_name or ""
 
-    result_json = main(input_tif, out_dir, bbox_list, province_val, area_name_val, min_polygon_area)
+    result_json = main(input_tif, out_dir, bbox_list, province_val, area_name_val, min_polygon_area,
+                       refine_vector=refine_vector)
 
     if not result_json or not isinstance(result_json, str) or not os.path.exists(result_json):
         raise RuntimeError(

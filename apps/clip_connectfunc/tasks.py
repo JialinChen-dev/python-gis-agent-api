@@ -26,6 +26,7 @@ def clip_connectfunc_task(self, task_id, input_files, params):
             province=params.get("province"),
             work_dir=work_dir,
             bbox=params.get("bbox"),
+            refine_vector=params.get("refine_vector"),
         )
 
         task.status = TaskResult.Status.SUCCESS

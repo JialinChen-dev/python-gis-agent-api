@@ -83,10 +83,12 @@ docker compose exec django python manage.py <command>
 `apps/llm` 额外端点：
 ```
 /api/v1/llm/
-  POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具）
+  POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具；可选 multipart `tif_file` 触发 VLM bbox 精修，见下）
   POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）
   GET/POST/DELETE conversations → 对话记忆（短期滑动窗口 + 长期 MySQL 会话）
 ```
+
+**VLM 参照矢量面精修（阶段一 A3）**：`apps/llm/bbox_agent.py` 的 `refine_vector(module, tif, ref_gdf_4326, intent)` 以 qwen3-vl-flash 为底层、Function Calling 工具循环（add_feature/remove_feature/finalize_polygon + get_extent/view_region）驱动，VLM 看**完整分辨率渲染图**（`apps/core/raster.py:render_overlay_polygon`，参照面叠加）判断参照面**漏加/多余**并增删。**面集本机维护**：几何由 `apps/core/featuremask.py:measure_feature_region` 像素检测生成，VLM 只回传工具调用、绝不回显坐标（避免撑爆 token）。**bbox 裁剪不做 VLM 像素精修**，仅本地判断（响应 `bbox_check`）。挂进 parse（带 tif_file 时触发），响应含 `vector_refinement`（orig/refined GeoJSON FeatureCollection + confidence/actions）供前端人工确认。参照面查询：`apps/core/ref_vector.py:query_ref_vector`（PostGIS `s_features`+`common_user_vectors` 按 model_type+province/name+ST_Intersects）；模块→model_type 见 `REF_MODEL_TYPES`。**补充指令重精修端点**：`POST /api/v1/llm/bbox_refine`（`tif_file`/`module`/`province`/`area_name`/`bbox`/可选`ref_polygons`/`instruction`）重跑 VLM。前端已接入：`parseParams` 为 multipart（`tif_file` 挂本地已选 TIF，`history/files` JSON 字符串由 `apps/llm/serializers.py:JsonListField` 还原），AI 对话解析（`AiChatNode.vue`）自动触发精修。**前端"算法区域精修"节点**（`frontend/src/workflow/nodes/RefineNode.vue`，流水线第 4 节点）内置 VLM 参照面精修开关（**默认开启**，`localStorage('bbox_refine_enabled')` 持久化）；开关关闭 → `send()` 不传 `tif_file` 直接执行；开关开启 → 节点内展示 原面→精修面 面数+置信度，`store.submit()` 执行前**只要本轮有 `vector_refinement` 一律弹窗**（`RefineConfirmDialog.vue`，Promise 桥接），三按钮（确认用精修面 / 放弃回退原面 / 取消执行）+ **补充指令输入框重精修**；无变化/降级/跳过也展示并询问，**绝不静默降为原面**；本次会话未做对话解析则提示先对话不执行（`frontend/src/store.js` 门控）。**任务级覆写**：确认用精修面 → `params.refine_vector`（GeoJSON）透传 → 7 个参照模块（leg_ena/forest_land_optics/leg_occupy_land/leg_tsm/clip_connectfunc/vgt_des/water_auto）algorithm.run() 在 create_shp（water_auto 栅格化掩膜）后用 `refine_vector_to_gdf` 覆写，不动 PG 表。`POST /api/v1/{module}/preview`（`BaseViewSet.upload_preview`）返回影像 bounds 供前端叠加渲染。**红线#3 修订（用户确认）**：本路径允许完整分辨率渲染图上传公网 VLM API（原始 TIF 二进制仍不直接外发，渲染后发）；`PRECHECK_MAX_IMAGE_SIDE=512` 预检路径不受影响。配置见 `settings.VECTOR_REFINE_*`（旧 bbox 像素精修死代码 `refine_bbox`/`BBOX_REFINE_*` 已移除，不再触发）。
 
 **阶段零 precheck（两段式降级确认，业务红线）**：任何降级（VLM 失败 / 大气校正占位 / 影像目录无匹配）**必须经用户同意**，绝不静默兜底。第一段上传 TIF 返回 `need_decision` 待确认列表 + `provisional` 预览；第二段带 `decisions=[{decision_id, consent}]` 重跑，`consent:false` → `verdict="aborted"` 中断。降级点 `decision_id`：`vlm_failed` / `atmos_not_configured`（占位恒触发）/ `recommend_unavailable`。
 

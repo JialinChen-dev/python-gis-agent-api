@@ -26,6 +26,7 @@ def run(
     province: str,
     work_dir: str,
     bbox: Optional[List[float]] = None,
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     if not province:
         raise ValueError("水资源过度开发检测必须提供 province（用于查询河流参照矢量）")
@@ -37,6 +38,7 @@ def run(
         work_dir=work_dir,
         db_config=db_config,
         bbox=bbox,
+        refine_vector=refine_vector,
     )
     _ext = {"geojson_path": ".geojson", "shp_path": ".shp"}
     for key, path in list(result.items()):

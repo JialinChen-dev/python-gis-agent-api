@@ -399,7 +399,7 @@ def tif_to_png(input_path, output_path):
         print(f"转换失败: {e}")
 
 
-def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None):
+def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,refine_vector=None):
     print("读取数据")
     print(f"coord_list:{coord_list}")
     inpulist = [arrInputs]
@@ -435,12 +435,20 @@ def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None):
                 print(f"裁剪失败: {e}")
         else:
             print("ClipBBOX为空，不做裁剪")
-    # 水华真实值改从 spatial 库参照矢量提取（不再依赖 WATER_AUTO_HAB_SHP_PATH 文件）
+    # 水华真实值改从 spatial 库参照矢量提取（不再依赖 WATER_AUTO_HAB_SHP_PATH 文件）；
+    # 任务带 VLM 精修面（refine_vector）时用精修面写 shp 覆写
     from .pg_ref import HAB_MODEL_TYPE, write_hab_shp
     from apps.core.raster import tif_bounds_wkt_4326
     hab_shp = os.path.join(result_dir, "hab_from_pg.shp")
-    write_hab_shp(HAB_MODEL_TYPE, hab_shp, crs, province, name,
-                  tif_bounds_wkt=tif_bounds_wkt_4326(inpulist[0]))
+    if refine_vector:
+        from apps.core.ref_vector import refine_vector_to_gdf
+        # 精修面为 4326，重投影到 TIF CRS 再写 shp（与 write_hab_shp 一致，避免下游错位）
+        gdf = refine_vector_to_gdf(refine_vector, inpulist[0]).to_crs(crs)
+        gdf.to_file(hab_shp, encoding="utf-8")
+        print("已用 VLM 精修后的参照矢量面覆写水华真值面")
+    else:
+        write_hab_shp(HAB_MODEL_TYPE, hab_shp, crs, province, name,
+                      tif_bounds_wkt=tif_bounds_wkt_4326(inpulist[0]))
     inpulist.append(hab_shp)
     tif_4326 = os.path.join(outDir, outName)
     outtif = test_shuihua(inpulist[0], inpulist[1])
@@ -502,7 +510,9 @@ def compute(input_tif, output_dir, output_name, **kwargs):
     coord_list = kwargs.get("coord_list", [])
     province = kwargs.get("province", "") or ""
     name = kwargs.get("name", "") or ""
-    runtask(input_tif, output_dir, output_name, coord_list, province=province, name=name)
+    refine_vector = kwargs.get("refine_vector", "") or ""
+    runtask(input_tif, output_dir, output_name, coord_list, province=province, name=name,
+            refine_vector=refine_vector)
     result_tif = os.path.join(output_dir, output_name)
     result_png = result_tif.replace(".tif", ".png") if result_tif.endswith(".tif") else result_tif + ".png"
     return {"tif": result_tif, "png": result_png}

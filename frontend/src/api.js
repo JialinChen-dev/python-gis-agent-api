@@ -42,19 +42,30 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
+// VLM 参照矢量面精修专用端点：上传 TIF + 模块/区域 + 可选补充指令，重跑精修
+// 执行前确认弹窗"补充指令重新精修"调用此端点，返回 refine_vector 完整结果
+export function refineVector({ module, tifFile, province, areaName, refPolygons, instruction }) {
+  const form = new FormData()
+  form.append('module', module)
+  form.append('tif_file', tifFile)
+  if (province) form.append('province', province)
+  if (areaName) form.append('area_name', areaName)
+  if (refPolygons) form.append('ref_polygons', refPolygons)
+  if (instruction?.trim()) form.append('instruction', instruction)
+  return request('/api/v1/llm/bbox_refine', { method: 'POST', body: form })
+}
+
 // 阶段一：大模型智能参数提取（apps.llm.parse）
-export function parseParams({ module, message, history, files, conversationId }) {
-  return request('/api/v1/llm/parse', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      module: module || '',
-      message,
-      history: history || [],
-      files: files || [],
-      conversation_id: conversationId ?? null,
-    }),
-  })
+// multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
+export function parseParams({ module, message, history, files, conversationId, tifFile }) {
+  const form = new FormData()
+  if (module) form.append('module', module)
+  form.append('message', message)
+  if (history?.length) form.append('history', JSON.stringify(history))
+  if (files?.length) form.append('files', JSON.stringify(files))
+  if (conversationId != null) form.append('conversation_id', String(conversationId))
+  if (tifFile) form.append('tif_file', tifFile)
+  return request('/api/v1/llm/parse', { method: 'POST', body: form })
 }
 
 // ---- 对话记忆（长期记忆：会话 CRUD / 手动摘要）----

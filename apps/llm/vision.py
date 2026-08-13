@@ -53,12 +53,15 @@ def build_precheck_prompt(meta: dict) -> str:
     return prompt
 
 
-def vision_chat(messages, *, timeout=None, temperature=0.01, max_tokens=None):
+def vision_chat(messages, *, timeout=None, temperature=0.01, max_tokens=None,
+                tools=None, tool_choice=None):
     """多模态 chat/completions 调用，返回 choices[0].message（dict）。
 
     模型用 LLM_VISION_MODEL（缺省 qwen3-vl-flash），超时用 LLM_VISION_TIMEOUT；
     **key/base_url 独立配置**：优先 LLM_VISION_API_KEY / LLM_VISION_BASE_URL，
     未设则回退文本链路配置（LLM_API_KEY / LLM_BASE_URL），向后兼容。
+    tools/tool_choice 存在时以 Function Calling 请求，模型可能返回 tool_calls
+    （供 bbox 修正 Agent 的工具循环使用）。
     失败抛 LlmError/LlmUnconfigured。temperature 用 0.01 而非 0：评估类任务保确定性，
     又避开部分兼容服务拒绝 0。
     """
@@ -68,6 +71,9 @@ def vision_chat(messages, *, timeout=None, temperature=0.01, max_tokens=None):
         "temperature": temperature,
         "max_tokens": max_tokens or settings.LLM_VISION_MAX_TOKENS,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice or "auto"
     return llm_client._chat(
         payload,
         timeout=timeout or settings.LLM_VISION_TIMEOUT,

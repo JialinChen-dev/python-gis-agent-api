@@ -11,6 +11,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 
 from .models import TaskResult
+from .serializers import sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -143,8 +144,11 @@ class BaseViewSet(viewsets.GenericViewSet):
         file = request.FILES.get("file")
         if file is None:
             raise ValidationError("缺少 file 字段")
-        upload = Path(settings.MEDIA_ROOT) / "preview" / f"{timezone.now().timestamp():.0f}_{file.name}"
-        upload.parent.mkdir(parents=True, exist_ok=True)
+        # 每请求独立子目录（uuid），finally 只清理本请求目录，避免并发请求互相删文件
+        import uuid as _uuid
+        upload_dir = Path(settings.MEDIA_ROOT) / "preview" / _uuid.uuid4().hex
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        upload = upload_dir / sanitize_filename(file.name)
         try:
             with open(upload, "wb") as buf:
                 for chunk in file.chunks(chunk_size=8 * 1024 * 1024):
@@ -167,7 +171,7 @@ class BaseViewSet(viewsets.GenericViewSet):
                 "ref": str(upload),
             })
         finally:
-            shutil.rmtree(upload.parent, ignore_errors=True)
+            shutil.rmtree(upload_dir, ignore_errors=True)
 
     @action(detail=False, methods=["post"])
     def cleanup(self, request):

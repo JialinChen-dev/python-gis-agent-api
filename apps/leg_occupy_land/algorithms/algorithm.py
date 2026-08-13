@@ -383,9 +383,8 @@ def runtask(data):
         inputshp = create_shp(data[6], data[7], inputpath, os.path.join(result_dir, "input.shp"))
         print(f"耕地红线范围获取成功{inputshp}")
     if len(data) > 8 and data[8]:
-        from apps.core.ref_vector import refine_vector_to_gdf
-        gdf = refine_vector_to_gdf(data[8], inputpath)
-        gdf.to_file(inputshp)
+        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        write_ref_vector(refine_vector_to_gdf(data[8], inputpath), inputpath, inputshp)
         print("已用 VLM 精修后的参照矢量面覆写耕地红线")
     coord_list = data[4]
     crs, projection = coordtransform(inputpath, coord_list)

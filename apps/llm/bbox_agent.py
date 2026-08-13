@@ -23,7 +23,7 @@ import os
 from django.conf import settings
 
 from apps.core.featuremask import measure_feature_region
-from apps.core.raster import render_overlay, tif_bounds_4326
+from apps.core.raster import render_overlay, render_overlay_polygon, tif_bounds_4326
 
 from . import vision
 
@@ -41,7 +41,7 @@ def _cache_key(tif_path, module, coarse):
         ident = f"{tif_path}:{st.st_size}:{int(st.st_mtime)}"
     except OSError:
         ident = str(tif_path)
-    raw = f"{module}|{ident}|{','.join(str(v) for v in coarse)}"
+    raw = f"{module}|{ident}|{coarse}"
     return "bbox:refine:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -518,7 +518,8 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
 
     cache_ttl = _cfg("VECTOR_REFINE_CACHE_TTL", 3600)
     if cache_ttl > 0:
-        cached = _cache_get(_cache_key(tif_path, module, len(polys)))
+        # 缓存 key 需基于面集几何摘要（数量 + 原面 GeoJSON），不能传 int
+        cached = _cache_get(_cache_key(tif_path, module, _polygons_geojson(polys)))
         if cached:
             return cached
 

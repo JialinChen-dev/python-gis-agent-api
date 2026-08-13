@@ -116,6 +116,12 @@ class ParseRequestSerializer(serializers.Serializer):
         name = (getattr(value, "name", "") or "").lower()
         if not any(name.endswith(ext) for ext in self.allowed_extensions):
             raise serializers.ValidationError("bbox 修正仅支持 TIF 文件")
+        if value.size > self.max_upload_size_mb * 1024 * 1024:
+            raise serializers.ValidationError(
+                f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
+            )
+        if value.size <= 0:
+            raise serializers.ValidationError("TIF 文件为空")
         return value
 
 
@@ -179,6 +185,12 @@ class RefineBboxRequestSerializer(serializers.Serializer):
         name = (getattr(value, "name", "") or "").lower()
         if not any(name.endswith(ext) for ext in self.allowed_extensions):
             raise serializers.ValidationError("矢量面精修仅支持 TIF 文件")
+        if value.size > self.max_upload_size_mb * 1024 * 1024:
+            raise serializers.ValidationError(
+                f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
+            )
+        if value.size <= 0:
+            raise serializers.ValidationError("TIF 文件为空")
         return value
 
 

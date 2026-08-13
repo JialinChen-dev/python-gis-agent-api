@@ -442,7 +442,8 @@ def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,refine_v
     hab_shp = os.path.join(result_dir, "hab_from_pg.shp")
     if refine_vector:
         from apps.core.ref_vector import refine_vector_to_gdf
-        gdf = refine_vector_to_gdf(refine_vector, inpulist[0])
+        # 精修面为 4326，重投影到 TIF CRS 再写 shp（与 write_hab_shp 一致，避免下游错位）
+        gdf = refine_vector_to_gdf(refine_vector, inpulist[0]).to_crs(crs)
         gdf.to_file(hab_shp, encoding="utf-8")
         print("已用 VLM 精修后的参照矢量面覆写水华真值面")
     else:

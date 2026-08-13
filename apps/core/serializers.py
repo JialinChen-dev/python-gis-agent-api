@@ -47,6 +47,10 @@ class BaseProcessSerializer(serializers.Serializer):
         required=False, default="result",
         help_text="输出文件名前缀",
     )
+    refine_vector = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="VLM 精修后的参照矢量面（GeoJSON FeatureCollection 字符串，任务级覆写 create_shp 产物）",
+    )
 
     allowed_extensions = []
     max_upload_size_mb = 2048

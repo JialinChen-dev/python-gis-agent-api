@@ -170,9 +170,8 @@ def runtask(data):
     if (labelshp and labelshp.find("None") < 0) or (len(data) > 7 and data[7]):
         riverfile = create_shp(labelshp, data[0], os.path.join(result_dir, "outmask.shp"))
         if len(data) > 7 and data[7]:
-            from apps.core.ref_vector import refine_vector_to_gdf
-            gdf = refine_vector_to_gdf(data[7], data[0])
-            gdf.to_file(riverfile)
+            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            write_ref_vector(refine_vector_to_gdf(data[7], data[0]), data[0], riverfile)
             print("已用 VLM 精修后的参照矢量面覆写排污参照面")
         print(fr"riverfile:{riverfile}")
         imglist.append(riverfile)

@@ -1083,9 +1083,8 @@ def runtask(data):
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
         if len(data) > 9 and data[9]:
-            from apps.core.ref_vector import refine_vector_to_gdf
-            gdf = refine_vector_to_gdf(data[9], imglist[0])
-            gdf.to_file(outshp)
+            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
             print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp
     templist = data[4]
@@ -1247,9 +1246,8 @@ def indextask(data):
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
         if len(data) > 9 and data[9]:
-            from apps.core.ref_vector import refine_vector_to_gdf
-            gdf = refine_vector_to_gdf(data[9], imglist[0])
-            gdf.to_file(outshp)
+            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
             print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp
     crs, projection = coordtransform(imglist[0], coord_list)

@@ -59,12 +59,16 @@ class BaseViewSet(viewsets.GenericViewSet):
         task = TaskResult.objects.create(
             module=self.get_module_name(),
             status=TaskResult.Status.PENDING,
-            params={k: v for k, v in serializer.validated_data.items() if k != "input_files"},
+            params={k: v for k, v in serializer.validated_data.items() if k not in ("input_files", "file_refs")},
         )
         _init_task_stage(task)
         task.save(update_fields=["stage", "progress", "stage_log"])
 
-        saved_files = self._save_files(serializer.validated_data["input_files"], task.id)
+        saved_files = self._save_files(
+            serializer.validated_data.get("input_files") or [],
+            task.id,
+            serializer.validated_data.get("file_refs") or [],
+        )
         task.input_files = saved_files
         task.save(update_fields=["input_files"])
 
@@ -163,6 +167,8 @@ class BaseViewSet(viewsets.GenericViewSet):
             import rasterio
             with rasterio.open(upload) as src:
                 width, height = src.width, src.height
+            # 成功时保留落盘文件：ref 供前端走 file_refs 免二次上传，process 通过 validate_file_refs
+            # 校验后复制进任务 uploads 目录消费；过期预览文件由 cleanup 按 TTL 清理。
             return Response({
                 "url": f"data:image/jpeg;base64,{_b64.b64encode(jpeg).decode()}",
                 "bounds": bounds,  # [minlon, minlat, maxlon, maxlat]
@@ -170,8 +176,9 @@ class BaseViewSet(viewsets.GenericViewSet):
                 "height": height,
                 "ref": str(upload),
             })
-        finally:
+        except Exception:
             shutil.rmtree(upload_dir, ignore_errors=True)
+            raise
 
     @action(detail=False, methods=["post"])
     def cleanup(self, request):
@@ -184,17 +191,36 @@ class BaseViewSet(viewsets.GenericViewSet):
             if work_dir.exists():
                 shutil.rmtree(work_dir, ignore_errors=True)
             task.delete()
+        # preview 落盘文件按同 TTL 清理（成功后保留供 file_refs 复用，未消费的过期即删）
+        preview_root = Path(settings.MEDIA_ROOT) / "preview"
+        if preview_root.exists():
+            for d in preview_root.iterdir():
+                try:
+                    if d.is_dir() and d.stat().st_mtime < cutoff.timestamp():
+                        shutil.rmtree(d, ignore_errors=True)
+                except OSError:
+                    continue
         return Response({"deleted": deleted_count})
 
-    def _save_files(self, files, task_id):
+    def _save_files(self, files, task_id, file_refs=None):
+        """上传文件 + preview 落盘 ref 统一保存到任务 uploads 目录，返回落盘路径列表。
+
+        file_refs 为服务端 MEDIA_ROOT/preview/ 下已落盘路径（serializer 已做目录安全校验），
+        复制进任务目录使其与 input_files 统一生命周期；旧 preview 文件仍由 cleanup TTL 清理。
+        """
         saved = []
         upload_dir = Path(settings.MEDIA_ROOT) / "uploads" / str(task_id)
         upload_dir.mkdir(parents=True, exist_ok=True)
-        for f in files:
+        for f in files or []:
             dest = upload_dir / f.name
             with open(dest, "wb") as buf:
                 for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
+            saved.append(str(dest))
+        for ref in file_refs or []:
+            src = Path(ref)
+            dest = upload_dir / src.name
+            shutil.copy2(src, dest)
             saved.append(str(dest))
         return saved
 

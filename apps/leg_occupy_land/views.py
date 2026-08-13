@@ -19,10 +19,14 @@ class LegOccupyLandViewSet(BaseViewSet):
         task = TaskResult.objects.create(
             module=self.module_name,
             status=TaskResult.Status.PENDING,
-            params={k: v for k, v in serializer.validated_data.items() if k != "input_files"},
+            params={k: v for k, v in serializer.validated_data.items() if k not in ("input_files", "file_refs")},
         )
 
-        saved_files = self._save_files(serializer.validated_data["input_files"], task.id)
+        saved_files = self._save_files(
+            serializer.validated_data.get("input_files") or [],
+            task.id,
+            serializer.validated_data.get("file_refs") or [],
+        )
         task.input_files = saved_files
         task.save(update_fields=["input_files"])
 

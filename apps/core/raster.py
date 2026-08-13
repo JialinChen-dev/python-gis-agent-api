@@ -116,30 +116,6 @@ def render_thumbnail(src_path, max_dim=1200):
         return None
 
 
-def render_thumbnail_with_meta(src_path_or_file, max_dim=2048):
-    """读取影像（文件路径或可 seek 的二进制 file-like）生成 JPEG 缩略图，
-    并返回实际缩略尺寸与 EPSG:4326 地理范围。
-
-    返回 (jpeg_bytes, width, height, bounds)；bounds 为 [minlon, minlat, maxlon,
-    maxlat]（影像无 CRS 时为 None）。失败返回 None。
-    """
-    try:
-        with rasterio.open(src_path_or_file) as src:
-            out = _render_rgb_jpeg(src, max_dim)
-            if not out:
-                return None
-            jpeg, tw, th = out
-            bounds = None
-            if src.crs is not None:
-                left, bottom, right, top = src.bounds
-                w, s, e, n = transform_bounds(src.crs, "EPSG:4326", left, bottom, right, top)
-                if w < e and s < n:
-                    bounds = [w, s, e, n]
-            return jpeg, tw, th, bounds
-    except Exception:
-        return None
-
-
 def _render_base(src_path, max_dim):
     """渲染 JPEG 底图 PIL 图 + (scale, src.crs, src.transform)，供叠加层共用。
 

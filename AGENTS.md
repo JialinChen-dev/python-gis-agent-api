@@ -73,7 +73,10 @@
 - `apps/llm/bbox_agent.py` — `refine_bbox(module, tif_path, coarse_bbox, intent_text)`：
   ReAct 工具循环（get_extent / view_region / measure_feature / finalize_bbox），
   VLM 看完整分辨率渲染图（`apps/core/raster.py:render_overlay`，粗框叠加），
-  认定后输出精细 bbox。任何失败/超时/超步 → 熔断回退粗框（红线#2）。
+  认定后输出精细 bbox。**核对增/减语义**（系统提示词强制）：先 measure_feature/view_region
+  取目标特征像素外接框 `feature_bbox_4326`，再判断——特征伸出原框（漏标/漏加）→ 扩大；
+  框内含大量非目标区域（误识别/陆地/岛屿/云）→ 收缩；特征框与原框基本一致才保持并说明依据，
+  不再默认返回原框。任何失败/超时/超步 → 熔断回退粗框（红线#2）。
 - `apps/core/featuremask.py` — `measure_feature_region()`：本机像素测量（NDWI/NDVI +
   Otsu + grabCut 边缘吸附 + 最大连通域），可选复核工具，v2 特征掩膜数据源。
 - 触发：`POST /api/v1/llm/parse` 可带可选 `tif_file`（multipart）→ 解析出粗 bbox 后自动
@@ -81,16 +84,21 @@
   前端 `frontend/src/api.js:parseParams` 已改为 multipart 提交，AI 对话解析（AiChatNode）
   自动把已选 TIF 挂到 `tif_file` 触发精修（**受"算法区域精修"开关控制**）；`history/files`
   以 JSON 字符串提交，由 `apps/llm/serializers.py:JsonListField` 还原（兼容原生 list 的 JSON 客户端）。
+- **补充指令重精修端点**：`POST /api/v1/llm/bbox_refine`（`ParseViewSet.bbox_refine`，
+  `RefineBboxRequestSerializer`：`tif_file`/`module`/`bbox`/可选`instruction`）→ 直接调
+  `bbox_agent.refine_bbox` 重跑 VLM，返回完整结果。执行前确认弹窗的"补充指令重新精修"调用它。
 
 **前端"算法区域精修"节点（`frontend/src/workflow/nodes/RefineNode.vue`）**：
 - 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM bbox 精修开关，
   **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.bboxRefineEnabled`）。
 - 开关关闭 → `AiChatNode.send()` 不传 `tif_file` → 后端不触发精修，直接执行。
-- 开关开启 → 精修结果在节点内展示 orig→refined + 置信度；`store.submit()` 执行前若
-  精修待确认（`store.refineConfirmed=false`），弹 ElMessageBox 三分支：
-  **确认使用精修框**（用 refined 执行）/ **放弃精修，用原框**（回退 `orig_bbox` 继续）/
-  **关闭取消执行**；`ref.skipped` / `ref.degraded` / `refined==orig` 时无有效精修，按粗框
-  继续（熔断精神，不阻断）。
+- 开关开启 → 精修结果在节点内展示 orig→refined + 置信度；`store.submit()` 执行前**只要本轮
+  有 `bbox_refinement`（无论有无变化/降级/跳过）一律弹窗**（`RefineConfirmDialog.vue`，
+  `store.askRefineDecision`/`settleRefineDecision` Promise 桥接）：
+  - 展示 原框→精修框 + 置信度 +（有测量时）像素特征框 `feature_bbox_4326` 参考；
+  - 三按钮：**确认使用精修框** / **放弃精修，用原框** / **取消执行**；
+  - 弹窗下方**补充指令输入框** + "重新精修" → 调 `/api/v1/llm/bbox_refine` 重跑，刷新展示后再决定。
+  - **绝不静默降为粗框**：无变化/降级/跳过也展示并询问，由用户决定。
 - 执行前门控：开关开启 + 已上传 TIF + 本次会话未做过对话解析（`bboxRefinement` 与
   `parseResult` 均为空）时点"开始执行" → 提示先到对话节点描述需求，不执行。
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；

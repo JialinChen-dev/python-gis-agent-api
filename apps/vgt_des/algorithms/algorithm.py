@@ -17,6 +17,7 @@ def run(
     areaname: Optional[str] = None,
     province: Optional[str] = None,
     algo: str = "runtask",
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     if isinstance(bbox, str):
         bbox = [float(x) for x in bbox.split(",")]
@@ -33,6 +34,7 @@ def run(
         province or "",
         areaname or "",
         "false",
+        refine_vector,
     ]
 
     captured = io.StringIO()

@@ -167,8 +167,13 @@ def runtask(data):
     maskflag = False
     imglist = [inputdata]
     labelshp = data[5]
-    if labelshp and labelshp.find("None") < 0:
+    if (labelshp and labelshp.find("None") < 0) or (len(data) > 7 and data[7]):
         riverfile = create_shp(labelshp, data[0], os.path.join(result_dir, "outmask.shp"))
+        if len(data) > 7 and data[7]:
+            from apps.core.ref_vector import refine_vector_to_gdf
+            gdf = refine_vector_to_gdf(data[7], data[0])
+            gdf.to_file(riverfile)
+            print("已用 VLM 精修后的参照矢量面覆写排污参照面")
         print(fr"riverfile:{riverfile}")
         imglist.append(riverfile)
         print("矢量掩膜数据获取成功")
@@ -259,6 +264,7 @@ def run(
     output_dir: Optional[str] = None,
     output_name: Optional[str] = None,
     province: Optional[str] = None,
+    refine_vector: Optional[str] = None,
 ) -> Dict[str, str]:
     out_dir = output_dir or os.getcwd()
     os.makedirs(out_dir, exist_ok=True)
@@ -285,6 +291,7 @@ def run(
         coord_list,
         labelshp,
         "runtask",
+        refine_vector,
     )
 
     logger.info("执行算法: 非法排污—标准流程 (模板ID=3513)")

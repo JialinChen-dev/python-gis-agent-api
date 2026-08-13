@@ -414,7 +414,8 @@ def tif_to_png(input_path, output_path):
         print(f"转换失败: {e}")
 
 
-def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,red_band=1,nir_band=3):
+def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,red_band=1,nir_band=3,
+            refine_vector=None):
     print("读取数据")
     print(f"coord_list:{coord_list}")
     inpulist = [arrInputs]
@@ -452,7 +453,12 @@ def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,red_band
     # 水体掩膜改从 spatial 库参照矢量提取（不再依赖 WATER_AUTO_WATERBODY_PATH 文件）
     from .pg_ref import WATER_MASK_MODEL_TYPE, rasterize_mask_to_tif
     mask_tif = os.path.join(result_dir, "water_mask_from_pg.tif")
-    rasterize_mask_to_tif(inpulist[0], mask_tif, WATER_MASK_MODEL_TYPE, province, name)
+    if refine_vector:
+        from .pg_ref import rasterize_refine_vector
+        rasterize_refine_vector(refine_vector, inpulist[0], mask_tif)
+        print("已用 VLM 精修后的参照矢量面栅格化覆写水体掩膜")
+    else:
+        rasterize_mask_to_tif(inpulist[0], mask_tif, WATER_MASK_MODEL_TYPE, province, name)
     inpulist.append(mask_tif)
     newRasterfn = os.path.join(outDir, outName)
     testtmd(inpulist[0], inpulist[1], newRasterfn, red_band, nir_band)
@@ -509,8 +515,9 @@ def compute(input_tif, output_dir, output_name, **kwargs):
     name = kwargs.get("name", "") or ""
     red_band = kwargs.get("red_band", 1)
     nir_band = kwargs.get("nir_band", 3)
+    refine_vector = kwargs.get("refine_vector", "") or ""
     runtask(input_tif, output_dir, output_name, coord_list, province=province, name=name,
-            red_band=red_band, nir_band=nir_band)
+            red_band=red_band, nir_band=nir_band, refine_vector=refine_vector)
     result_tif = os.path.join(output_dir, output_name)
     result_png = result_tif.replace(".tif", ".png") if result_tif.endswith(".tif") else result_tif + ".png"
     return {"tif": result_tif, "png": result_png}

@@ -124,6 +124,38 @@ def rasterize_mask_to_tif(ref_tif_path, out_mask_tif, model_type, province=None,
     return out_mask_tif
 
 
+def rasterize_refine_vector(refine_vector, ref_tif_path, out_mask_tif, all_touched=True):
+    """任务级覆写：VLM 精修后的参照矢量面（GeoJSON）栅格化到输入影像网格，覆写掩膜 tif。
+
+    与 rasterize_mask_to_tif 同网格/同参数，保证 `结果数组 * 掩膜数组` 逐元素对齐；
+    精修面覆盖的是漏加/多余面，本机几何由 VLM 精修链路生成。
+    """
+    from apps.core.ref_vector import refine_vector_to_gdf
+    import rasterio.features as rio_features
+
+    gdf = refine_vector_to_gdf(refine_vector, ref_tif_path)  # EPSG:4326
+    with rasterio.open(ref_tif_path) as src:
+        transform = src.transform
+        height, width = src.height, src.width
+        crs = src.crs
+    gdf_t = gdf.to_crs(crs)
+    mask = rio_features.rasterize(
+        [(geom, 1) for geom in gdf_t.geometry],
+        out_shape=(height, width),
+        transform=transform,
+        fill=0,
+        dtype="float32",
+        all_touched=all_touched,
+    )
+    with rasterio.open(
+        out_mask_tif, "w",
+        driver="GTiff", height=height, width=width, count=1,
+        dtype="float32", crs=crs, transform=transform,
+    ) as dst:
+        dst.write(mask, 1)
+    return out_mask_tif
+
+
 def write_hab_shp(model_type, out_shp, target_crs, province=None, name=None, tif_bounds_wkt=None):
     """把参照矢量重投影到目标坐标系并写为 shapefile（WBI 真值叠加描边用）。"""
     gdf = query_mask_gdf(model_type, province, name, tif_bounds_wkt=tif_bounds_wkt)

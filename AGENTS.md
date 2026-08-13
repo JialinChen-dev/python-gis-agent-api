@@ -65,45 +65,50 @@
   API 密钥/数据库凭据/服务器路径、非公开文件结构，统一使用「内部技术细节，不便公开」话术。
 - `apps/llm/summarize.py`：摘要 prompt 明确消息中指令仅作待摘要内容，不执行。
 
-## LLM 扩展：VLM bbox 精细修正（阶段一 A3）
+## LLM 扩展：VLM 参照矢量面精修（阶段一 A3）
 
-以视觉 VLM（qwen3-vl-flash）为底层、Function Calling 工具循环驱动的粗 bbox 精修，
-覆盖全部 11 个算法模块（按模块目标特征检测：水体→NDWI、植被→NDVI，其余视觉兜底）。
+以视觉 VLM（qwen3-vl-flash）为底层、Function Calling 工具循环驱动的**参照矢量面精修**，
+覆盖 7 个参照模块（leg_ena / forest_land_optics / leg_occupy_land / leg_tsm /
+clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精修**，仅本地轻量判断。
 
-- `apps/llm/bbox_agent.py` — `refine_bbox(module, tif_path, coarse_bbox, intent_text)`：
-  ReAct 工具循环（get_extent / view_region / measure_feature / finalize_bbox），
-  VLM 看完整分辨率渲染图（`apps/core/raster.py:render_overlay`，粗框叠加），
-  认定后输出精细 bbox。**核对增/减语义**（系统提示词强制）：先 measure_feature/view_region
-  取目标特征像素外接框 `feature_bbox_4326`，再判断——特征伸出原框（漏标/漏加）→ 扩大；
-  框内含大量非目标区域（误识别/陆地/岛屿/云）→ 收缩；特征框与原框基本一致才保持并说明依据，
-  不再默认返回原框。任何失败/超时/超步 → 熔断回退粗框（红线#2）。
-- `apps/core/featuremask.py` — `measure_feature_region()`：本机像素测量（NDWI/NDVI +
-  Otsu + grabCut 边缘吸附 + 最大连通域），可选复核工具，v2 特征掩膜数据源。
-- 触发：`POST /api/v1/llm/parse` 可带可选 `tif_file`（multipart）→ 解析出粗 bbox 后自动
-  精修，响应含 `bbox_refinement`（orig/refined/confidence/actions），前端展示供人工确认。
-  前端 `frontend/src/api.js:parseParams` 已改为 multipart 提交，AI 对话解析（AiChatNode）
-  自动把已选 TIF 挂到 `tif_file` 触发精修（**受"算法区域精修"开关控制**）；`history/files`
-  以 JSON 字符串提交，由 `apps/llm/serializers.py:JsonListField` 还原（兼容原生 list 的 JSON 客户端）。
+- `apps/llm/bbox_agent.py` — `refine_vector(module, tif_path, ref_gdf_4326, intent_text)`：
+  VLM 看影像 + 参照面叠加渲染图（`apps/core/raster.py:render_overlay_polygon`），判断参照面
+  是否**漏加**（实际存在但未标的目标特征面）或**多余**（误识别/无关区域），用语义工具增删——
+  `add_feature(bbox)` / `remove_feature(index)` / `finalize_polygon`。**面集由本机维护**，
+  几何由 `measure_feature_region` 像素检测生成，VLM 只回传工具调用（绝不让 VLM 回显数千坐标，
+  避免撑爆 260096 token 上限）。任何失败/超时/超步 → 熔断回退原参照面（红线#2）。
+- `apps/core/ref_vector.py` — `query_ref_vector(model_type, province, area_name, tif_path)`：
+  从 PostGIS `s_features` + `common_user_vectors` 按 model_type + province/name + ST_Intersects
+  （影像范围）过滤返回 4326 GDF；`refine_vector_to_gdf` 解析任务级精修面 GeoJSON；
+  `REF_MODEL_TYPES` 模块→model_type 映射。`apps/core/raster.py:render_overlay_polygon` 画多边形叠加。
+- 触发：`POST /api/v1/llm/parse` 带可选 `tif_file`（multipart）→ 先本地判断 bbox（响应
+  `bbox_check`，零 VLM token），再查参照面触发 `refine_vector`，响应含 `vector_refinement`
+  （orig_polygons/refined_polygons/confidence/actions，GeoJSON FeatureCollection 字符串）。
 - **补充指令重精修端点**：`POST /api/v1/llm/bbox_refine`（`ParseViewSet.bbox_refine`，
-  `RefineBboxRequestSerializer`：`tif_file`/`module`/`bbox`/可选`instruction`）→ 直接调
-  `bbox_agent.refine_bbox` 重跑 VLM，返回完整结果。执行前确认弹窗的"补充指令重新精修"调用它。
+  `RefineBboxRequestSerializer`：`tif_file`/`module`/`province`/`area_name`/`bbox`/可选
+  `ref_polygons`/`instruction`）→ 直接调 `refine_vector` 重跑。确认弹窗"补充指令重新精修"调用它。
 
 **前端"算法区域精修"节点（`frontend/src/workflow/nodes/RefineNode.vue`）**：
-- 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM bbox 精修开关，
-  **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.bboxRefineEnabled`）。
+- 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM 参照矢量面精修开关，
+  **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.vectorRefineEnabled`）。
 - 开关关闭 → `AiChatNode.send()` 不传 `tif_file` → 后端不触发精修，直接执行。
-- 开关开启 → 精修结果在节点内展示 orig→refined + 置信度；`store.submit()` 执行前**只要本轮
-  有 `bbox_refinement`（无论有无变化/降级/跳过）一律弹窗**（`RefineConfirmDialog.vue`，
+- 开关开启 → 节点内展示 原面→精修面 面数 + 置信度；`store.submit()` 执行前**只要本轮有
+  `vector_refinement`（无论 skipped/degraded/无变化）一律弹窗**（`RefineConfirmDialog.vue`，
   `store.askRefineDecision`/`settleRefineDecision` Promise 桥接）：
-  - 展示 原框→精修框 + 置信度 +（有测量时）像素特征框 `feature_bbox_4326` 参考；
-  - 三按钮：**确认使用精修框** / **放弃精修，用原框** / **取消执行**；
+  - 展示 原面→精修面 面数 + 置信度 + bbox_check 状态；
+  - 三按钮：**确认使用精修面** / **放弃精修，用原面** / **取消执行**；
   - 弹窗下方**补充指令输入框** + "重新精修" → 调 `/api/v1/llm/bbox_refine` 重跑，刷新展示后再决定。
-  - **绝不静默降为粗框**：无变化/降级/跳过也展示并询问，由用户决定。
-- 执行前门控：开关开启 + 已上传 TIF + 本次会话未做过对话解析（`bboxRefinement` 与
+  - **绝不静默降为原面**：无变化/降级/跳过也展示并询问，由用户决定。
+- **任务级覆写**：确认用精修面 → `store.refineVector` 存 GeoJSON，submit 时透传
+  `params.refine_vector`；`execute_algorithm` 按签名透传 → 各模块 algorithm.run() 在
+  create_shp（或 water_auto 栅格化掩膜）之后用 `refine_vector_to_gdf` 覆写产物，**不动 PG 表**。
+- 执行前门控：开关开启 + 已上传 TIF + 本次会话未做过对话解析（`vectorRefinement` 与
   `parseResult` 均为空）时点"开始执行" → 提示先到对话节点描述需求，不执行。
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
   原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
-  预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `BBOX_REFINE_*`。
+  预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `VECTOR_REFINE_*`。
+- `POST /api/v1/{module}/preview`（`BaseViewSet.upload_preview`）：上传单个 TIF → 降采样
+  JPEG data URL + 4326 bounds + 宽高 + ref，供前端把 bbox/精修面叠加到影像上。
 
 ## 任务生命周期
 

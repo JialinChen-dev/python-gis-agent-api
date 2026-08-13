@@ -173,7 +173,7 @@ def _run_measure_feature(tif_path, module, args):
     bbox = _normalize_bbox(args.get("bbox"))
     if bbox is None:
         return {"error": "bbox 非法"}
-    out = measure_feature_region(str(tif_path), bbox, module)
+    out = _measure_summary(tif_path, module, bbox)
     out["bbox"] = _format_bbox(bbox)
     return out
 
@@ -182,24 +182,38 @@ def _run_view_region(tif_path, module, args):
     bbox = _normalize_bbox(args.get("bbox"))
     if bbox is None:
         return {"error": "bbox 非法"}
-    out = measure_feature_region(str(tif_path), bbox, module)
+    out = _measure_summary(tif_path, module, bbox)
     out["bbox"] = _format_bbox(bbox)
     out["note"] = "区域摘要已返回；图像回灌为后续增强，当前为像素测量结果"
     return out
 
 
+def _measure_summary(tif_path, module, bbox):
+    """measure_feature_region 的轻量摘要：只保留 VLM 需要的字段，丢弃完整 polygon 几何。
+
+    完整 polygon_geojson 坐标数组可能数千行，回灌 tool 结果会撑爆 VLM 上下文
+    （实测超 260096 token 输入上限）；v2 特征掩膜从 measure_feature_region 直接取完整结果。
+    """
+    out = measure_feature_region(str(tif_path), bbox, module)
+    keys = ("ok", "degraded", "index", "feature", "feature_bbox_4326", "feature_fraction",
+            "confidence", "reason", "stats")
+    return {k: out[k] for k in keys if k in out}
+
+
 # ---------------- 提示词 ----------------
 def _system_prompt(label, desc):
     return (
-        "你是遥感影像 bbox 精修专家。给定影像与一个粗略 bbox（可能包含大量陆地、岛屿、"
-        "无关区域），你的任务是通过工具逐步把 bbox 精修到只包围目标特征【%s】所在的区域。\n"
+        "你是遥感影像 bbox 精修专家。给定影像与一个粗略 bbox，通过工具核对目标特征【%s】"
+        "是否被准确包围，判断原框需要扩大、收缩还是保持不变，并输出最终 bbox。\n"
         "目标特征：%s。\n"
-        "规则：\n"
-        "1. bbox 均为 EPSG:4326，格式 minlon,minlat,maxlon,maxlat（逗号分隔浮点，如 119.9,31.0,120.2,31.3）。\n"
-        "2. 先看首图判断目标特征所在区域；可调用 get_extent 确认全幅范围。\n"
-        "3. 可用 view_region 查看局部摘要、measure_feature 获取像素级外接框/占比做复核。\n"
-        "4. 精修到「能完整包含目标特征、且尽量少包含非目标区域」后，调用 finalize_bbox 提交最终 bbox。\n"
-        "5. 不要无依据扩大 bbox；不要改变目标特征的语义范围。"
+        "必须按以下顺序核对：\n"
+        "1. 调用 measure_feature（或 view_region）获取目标特征像素级外接框 feature_bbox_4326 与占比；\n"
+        "2. 若目标特征延伸出原框（漏标/漏加）→ 扩大 bbox 以完整包含；\n"
+        "3. 若原框包含大量非目标区域（误识别/无关区域，如陆地、岛屿、云）→ 收缩 bbox；\n"
+        "4. 仅当特征外接框与原框基本一致时保持原框，并说明判断依据；\n"
+        "5. bbox 均为 EPSG:4326，格式 minlon,minlat,maxlon,maxlat（逗号分隔浮点，如 119.9,31.0,120.2,31.3）。\n"
+        "6. 完成核对后**必须**调用 finalize_bbox 提交最终 bbox 并结束，禁止只返回测量结果或再次测量；"
+        "不要无依据扩大，也不要忽略测量结果。"
     ) % (label, desc)
 
 
@@ -207,7 +221,8 @@ def _user_prompt(label, coarse_str, intent_text):
     return (
         "用户需求：%s\n"
         "当前粗略 bbox：%s（EPSG:4326）\n"
-        "请精修 bbox，使其精确包围目标特征【%s】。"
+        "请精修 bbox，使其精确包围目标特征【%s】。\n"
+        "完成核对后必须调用 finalize_bbox 提交最终 bbox，不要只返回测量结果。"
     ) % (intent_text or "（未提供）", coarse_str, label)
 
 
@@ -295,6 +310,12 @@ def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
                 break
 
         if final is None:
+            # VLM 未提交 finalize（超步/未收敛）：若最后一次测量已给出高置信度特征外接框，
+            # 用它作为精修结果兜底（仍标记 degraded，交由前端展示让用户确认），绝不静默回粗框。
+            feature = _last_feature_bbox(actions)
+            if feature is not None:
+                return _result(coarse, feature, steps, actions, degraded=True,
+                               reason="VLM 未提交 finalize_bbox，采用像素测量特征框兜底（请人工确认）")
             return _result(coarse, coarse, steps, actions, degraded=True, reason="未收敛到 finalize_bbox")
         result = _result(coarse, final, steps, actions, degraded=False)
         if cache_ttl > 0:
@@ -303,6 +324,20 @@ def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
     except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
         logger.warning("refine_bbox 熔断回退粗框: %s", exc, exc_info=True)
         return _result(coarse, coarse, steps, actions, degraded=True, reason=f"VLM 调用失败：{exc}")
+
+
+def _last_feature_bbox(actions):
+    """从 actions 中取最后一次 measure_feature/view_region 的 feature_bbox_4326（列表→字符串）。
+
+    用于 VLM 未 finalize 时的特征框兜底；无有效测量返回 None。
+    """
+    for a in reversed(actions or []):
+        res = a.get("result") or {}
+        if a.get("action") in ("measure_feature", "view_region") and res.get("feature_bbox_4326"):
+            bbox = _normalize_bbox(res["feature_bbox_4326"])
+            if bbox is not None:
+                return _format_bbox(bbox)
+    return None
 
 
 def _safe_format(v):

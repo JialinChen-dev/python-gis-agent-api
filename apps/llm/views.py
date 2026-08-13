@@ -14,6 +14,7 @@ from apps.core.pagination import StandardPagination
 from apps.core.serializers import sanitize_filename
 from apps.core.views import BaseViewSet
 
+from . import bbox_agent
 from .context import run_manual_summary
 from .llm_client import LlmError, LlmUnconfigured
 from .models import Conversation
@@ -23,6 +24,7 @@ from .serializers import (
     ConversationSerializer,
     ParseRequestSerializer,
     PrecheckSerializer,
+    RefineBboxRequestSerializer,
 )
 from .service import _system_prompt, run_parse
 
@@ -122,6 +124,46 @@ class ParseViewSet(viewsets.ViewSet):
         finally:
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+        return Response(result)
+
+    @action(detail=False, methods=["post"])
+    def bbox_refine(self, request):
+        """VLM bbox 精修专用端点：上传 TIF + 粗 bbox，按模块目标特征重跑精修。
+
+        前端执行前确认弹窗的"补充指令重新精修"调用此端点；
+        返回 refine_bbox 完整结果（orig_bbox/refined_bbox/confidence/steps/actions/degraded/reason）。
+        """
+        serializer = RefineBboxRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        tmp_dir = Path(settings.MEDIA_ROOT) / "bbox_refine" / uuid.uuid4().hex
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        dest = tmp_dir / sanitize_filename(data["tif_file"].name)
+        try:
+            with open(dest, "wb") as buf:
+                for chunk in data["tif_file"].chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            result = bbox_agent.refine_bbox(
+                module=data["module"],
+                tif_path=str(dest),
+                coarse_bbox=data["bbox"],
+                intent_text=data.get("instruction") or "",
+            )
+        except LlmUnconfigured as exc:
+            return Response(
+                {"error": str(exc), "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except LlmError as exc:
+            logger.exception("LLM bbox_refine 调用失败")
+            return Response(
+                {"error": f"大模型服务异常：{exc}", "status_code": status.HTTP_502_BAD_GATEWAY},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        finally:
+            # 同步端点：请求结束即清理临时 TIF，不留残留
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         return Response(result)
 
 

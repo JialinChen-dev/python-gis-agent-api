@@ -1,10 +1,12 @@
 import json
+import re
 
 from rest_framework import serializers
 
 from apps.core.serializers import BaseProcessSerializer, MultiFileListField
 
 from .models import Conversation, ConversationMessage
+from .schemas import MODULE_MAP
 
 
 class JsonListField(serializers.ListField):
@@ -114,6 +116,51 @@ class ParseRequestSerializer(serializers.Serializer):
         name = (getattr(value, "name", "") or "").lower()
         if not any(name.endswith(ext) for ext in self.allowed_extensions):
             raise serializers.ValidationError("bbox 修正仅支持 TIF 文件")
+        return value
+
+
+class RefineBboxRequestSerializer(serializers.Serializer):
+    """VLM bbox 精修专用端点：上传 TIF + 粗 bbox，按模块目标特征重跑精修（可带补充指令）。"""
+
+    tif_file = serializers.FileField(
+        help_text="TIF 原图（multipart 上传，供 VLM 像素级核对）",
+    )
+    module = serializers.CharField(
+        help_text="算法模块 key（须在 MODULE_MAP 中）",
+    )
+    bbox = serializers.CharField(
+        help_text="粗 bbox：minlon,minlat,maxlon,maxlat（EPSG:4326，逗号分隔）",
+    )
+    instruction = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text='补充指令，如"向东扩大，包含整片水域"；留空则按模块目标特征精修',
+    )
+
+    allowed_extensions = [".tif", ".tiff"]
+    max_upload_size_mb = 2048
+
+    BBOX_RE = re.compile(
+        r"^\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?\s*$"
+    )
+
+    def validate_module(self, value):
+        if value not in MODULE_MAP:
+            raise serializers.ValidationError(f"未知模块: {value}")
+        return value
+
+    def validate_bbox(self, value):
+        if not self.BBOX_RE.match(value or ""):
+            raise serializers.ValidationError(
+                "bbox 需为 minlon,minlat,maxlon,maxlat（EPSG:4326，逗号分隔）"
+            )
+        return value
+
+    def validate_tif_file(self, value):
+        if value is None:
+            return None
+        name = (getattr(value, "name", "") or "").lower()
+        if not any(name.endswith(ext) for ext in self.allowed_extensions):
+            raise serializers.ValidationError("bbox 精修仅支持 TIF 文件")
         return value
 
 

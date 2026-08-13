@@ -1,8 +1,27 @@
+import json
+
 from rest_framework import serializers
 
 from apps.core.serializers import BaseProcessSerializer, MultiFileListField
 
 from .models import Conversation, ConversationMessage
+
+
+class JsonListField(serializers.ListField):
+    """兼容 multipart 的列表字段：JSON 字符串（前端 JSON.stringify，含 HTML input 包装）或原生 list 都接受。"""
+
+    def _decode(self, value):
+        try:
+            return json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            raise serializers.ValidationError("必须是 JSON 数组")
+
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = self._decode(data)
+        elif isinstance(data, (list, tuple)) and data and all(isinstance(x, str) for x in data):
+            data = self._decode(data[0]) if len(data) == 1 else [self._decode(x) for x in data]
+        return super().to_internal_value(data)
 
 
 class PrecheckSerializer(BaseProcessSerializer):
@@ -67,12 +86,12 @@ class ParseRequestSerializer(serializers.Serializer):
     message = serializers.CharField(
         help_text="用户自然语言需求",
     )
-    history = serializers.ListField(
+    history = JsonListField(
         child=serializers.DictField(),
         required=False, default=list,
         help_text="会话历史 [{role, content}]",
     )
-    files = serializers.ListField(
+    files = JsonListField(
         child=serializers.DictField(),
         required=False, default=list,
         help_text="已上传文件元数据 [{name, size}]",

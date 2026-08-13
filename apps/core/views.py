@@ -11,6 +11,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 
 from .models import TaskResult
+from .raster import render_thumbnail_with_meta
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,37 @@ class BaseViewSet(viewsets.GenericViewSet):
             "status": "pending",
             "message": "任务已提交",
         }, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=False, methods=["post"], url_path="preview")
+    def upload_preview(self, request):
+        """提交前大图即时缩略图：上传单个 TIF，服务端降采样返回 JPEG（不落盘）。
+
+        返回 {"url": dataURL, "width", "height", "bounds", "ref": null}；
+        ref 预留给 file_refs 引用上传方案（见 AGENTS.md 上传预览链路说明）。
+        """
+        import base64
+        file_obj = request.FILES.get("file")
+        if file_obj is None:
+            raise ValidationError("缺少 file 文件字段")
+        if not (file_obj.name or "").lower().endswith((".tif", ".tiff")):
+            raise ValidationError("仅支持 .tif/.tiff 影像")
+        if file_obj.size > settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024:
+            raise ValidationError(f"文件超过 {settings.MAX_UPLOAD_SIZE_MB} MB 上限")
+        f = file_obj.open("rb")
+        try:
+            out = render_thumbnail_with_meta(f)
+        finally:
+            f.close()
+        if out is None:
+            raise ValidationError("无法生成缩略图（影像格式不支持或数据无效）")
+        jpeg, width, height, bounds = out
+        return Response({
+            "url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}",
+            "width": width,
+            "height": height,
+            "bounds": bounds,
+            "ref": None,
+        })
 
     @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)")
     def task_status(self, request, task_id=None):

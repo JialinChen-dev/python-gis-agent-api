@@ -6,6 +6,7 @@ import UploadNode from './nodes/UploadNode.vue'
 import AlgorithmNode from './nodes/AlgorithmNode.vue'
 import AiDetectNode from './nodes/AiDetectNode.vue'
 import RefineNode from './nodes/RefineNode.vue'
+import RefineConfirmDialog from './nodes/RefineConfirmDialog.vue'
 import ResultNode from './nodes/ResultNode.vue'
 import ResultViewer from './ResultViewer.vue'
 import { store } from '../store'
@@ -86,6 +87,9 @@ const modeLabel = computed(() => (config.LLM_PARSE_ENABLED ? 'AI PARSE' : 'LOCAL
         <ResultViewer />
       </section>
     </main>
+
+    <!-- 执行前 VLM 精修确认弹窗（补充指令重精修 + 三按钮决定）-->
+    <RefineConfirmDialog />
   </div>
 </template>
 

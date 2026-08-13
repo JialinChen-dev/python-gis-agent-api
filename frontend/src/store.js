@@ -1,5 +1,5 @@
 import { reactive, computed } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import {
   submitTask, fetchTask,
   listConversations, createConversation, getConversation,
@@ -71,6 +71,8 @@ export const store = reactive({
   bboxRefinement: null,
   // 本次精修是否已确认/放弃（已确认则执行不再弹框）
   refineConfirmed: false,
+  // 执行前确认弹窗状态（RefineConfirmDialog.vue 消费；askRefineDecision 设置，settle 回传决策）
+  refinePending: { visible: false, ref: null, module: null, tifFile: null, resolve: null },
 
   // ---- 算法执行节点 ----
   moduleKey: 'water_auto',
@@ -158,6 +160,11 @@ export function applyParseResult(result) {
   // 精修元数据独立存，供新节点展示与执行前确认；每轮解析重置确认态
   store.bboxRefinement = result.bbox_refinement || null
   store.refineConfirmed = false
+  // 新一轮解析清掉可能残留的弹窗状态（避免 resolve 悬挂）
+  if (store.refinePending?.visible) {
+    store.refinePending.visible = false
+    store.refinePending.resolve = null
+  }
   pushNode('algorithm')
   pushNode('result')
   store.parseResult = result
@@ -229,6 +236,7 @@ export async function startNewConversation() {
   store.extraFiles = {}
   store.bboxRefinement = null
   store.refineConfirmed = false
+  store.refinePending = { visible: false, ref: null, module: null, tifFile: null, resolve: null }
   store.messages = [
     {
       role: 'ai',
@@ -288,54 +296,53 @@ export function onParamsFilled(valid) {
 }
 
 // ---------------- 任务提交与轮询 ----------------
-// VLM 精修确认对话框：确认用精修框 / 放弃用原框继续 / 关闭取消本次执行
-async function showRefineConfirmDialog(ref) {
-  const confText = { high: '高', medium: '中', low: '低' }[ref.confidence] || ref.confidence || ''
-  const html = `
-    <div style="line-height:1.9;font-size:13px">
-      <div style="margin-bottom:6px">VLM 已完成算法区域 bbox 精修：</div>
-      <div style="font-family:monospace;background:#f5f7f5;border:1px solid #e2e5e0;border-radius:6px;padding:8px 10px;margin-bottom:6px">
-        <div>原框&nbsp;&nbsp;<span>${ref.orig_bbox || ''}</span></div>
-        <div style="color:#1e5445">精修&nbsp;&nbsp;<span>${ref.refined_bbox || ''}</span></div>
-      </div>
-      ${confText ? `<div>置信度：${confText}</div>` : ''}
-      <div style="color:#6b6f66;font-size:12px;margin-top:6px">确认后将以精修框提交算法执行；放弃则回退原框继续。</div>
-    </div>`
-  try {
-    await ElMessageBox.confirm(html, '算法区域精修', {
-      confirmButtonText: '确认使用精修框',
-      cancelButtonText: '放弃精修，用原框',
-      distinguishCancelAndClose: true,
-      dangerouslyUseHTMLString: true,
-    })
-    return 'confirmed'
-  } catch (action) {
-    if (action === 'cancel') return 'coarse'
-    return 'close'
+// ---- 算法区域精修：执行前一律弹窗（由 RefineConfirmDialog.vue 渲染）----
+// askRefineDecision：设置待确认状态并返回 Promise；对话框 settleRefineDecision 回传决策。
+// 只要启用精修且本轮有 bbox_refinement（无论 skipped/degraded/无变化），都必须弹窗展示并由用户决定，绝不静默。
+export function askRefineDecision(ref) {
+  store.refinePending = {
+    visible: true,
+    ref,
+    module: store.moduleKey,
+    tifFile: store.uploadFiles[0]?.raw || store.uploadFiles[0] || null,
+    resolve: null,
   }
+  return new Promise((resolve) => {
+    store.refinePending.resolve = resolve
+  })
+}
+
+export function settleRefineDecision(decision, finalRef) {
+  const p = store.refinePending
+  if (!p) return
+  p.visible = false
+  p.ref = finalRef || p.ref
+  const resolve = p.resolve
+  p.resolve = null
+  if (resolve) resolve({ decision, finalRef: p.ref })
 }
 
 export async function submit() {
   if (!store.uploadReady) return
   if (!store.moduleKey) return
 
-  // ---- 算法区域精修门控：开关开启时，执行前经 VLM 精修确认 ----
-  if (store.bboxRefineEnabled && store.uploadReady) {
+  // ---- 算法区域精修门控：开关开启 + 本轮有精修结果 → 一律弹窗确认（含无变化/降级/跳过）----
+  if (store.bboxRefineEnabled && store.uploadReady && store.bboxRefinement && !store.refineConfirmed) {
     const ref = store.bboxRefinement
-    const hasRefine = ref && !ref.skipped && !ref.degraded &&
-                      ref.refined_bbox && ref.refined_bbox !== ref.orig_bbox
-    if (hasRefine && !store.refineConfirmed) {
-      const decision = await showRefineConfirmDialog(ref)
-      if (decision === 'close') { ElMessage.info('已取消本次执行'); return }
-      if (decision === 'coarse') store.params.bbox = ref.orig_bbox
-      store.refineConfirmed = true
-      store.nodeStatus.refine = 'done'
-    } else if (!ref && !store.parseResult) {
-      // 开关开启 + 有 TIF + 本次会话未做过对话解析 → 提示先对话，不执行
-      ElMessage.warning('请先在「AI 对话解析」节点描述需求，触发 VLM bbox 精修后再执行')
+    const { decision, finalRef } = await askRefineDecision(ref)
+    if (decision === 'cancelled') {
+      ElMessage.info('已取消本次执行')
       return
     }
-    // ref.skipped / ref.degraded / refined==orig：无有效精修，按粗框继续（熔断精神，不阻断）
+    const chosen = finalRef || ref
+    if (decision === 'confirmed' && chosen.refined_bbox) store.params.bbox = chosen.refined_bbox
+    else if (decision === 'coarse' && chosen.orig_bbox) store.params.bbox = chosen.orig_bbox
+    store.refineConfirmed = true
+    store.nodeStatus.refine = 'done'
+  } else if (store.bboxRefineEnabled && store.uploadReady && !store.bboxRefinement && !store.parseResult) {
+    // 开关开启 + 有 TIF + 本次会话未做过对话解析 → 提示先对话，不执行
+    ElMessage.warning('请先在「AI 对话解析」节点描述需求，触发 VLM bbox 精修后再执行')
+    return
   }
 
   const items = store.uploadFiles
@@ -425,6 +432,7 @@ export function resetWorkflow() {
   store.task = null
   store.bboxRefinement = null
   store.refineConfirmed = false
+  store.refinePending = { visible: false, ref: null, module: null, tifFile: null, resolve: null }
   store.nodeStatus = {
     chat: 'done', upload: 'inactive', algorithm: 'inactive', detect: 'preview', refine: 'ready', result: 'inactive',
   }

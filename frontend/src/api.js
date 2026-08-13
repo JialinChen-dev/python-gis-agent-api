@@ -42,6 +42,17 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
+// VLM bbox 精修专用端点：上传 TIF + 粗 bbox + 可选补充指令，重跑精修
+// 执行前确认弹窗"补充指令重新精修"调用此端点，返回 refine_bbox 完整结果
+export function refineBbox({ module, tifFile, bbox, instruction }) {
+  const form = new FormData()
+  form.append('module', module)
+  form.append('tif_file', tifFile)
+  form.append('bbox', bbox)
+  if (instruction?.trim()) form.append('instruction', instruction)
+  return request('/api/v1/llm/bbox_refine', { method: 'POST', body: form })
+}
+
 // 阶段一：大模型智能参数提取（apps.llm.parse）
 // multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
 export function parseParams({ module, message, history, files, conversationId, tifFile }) {

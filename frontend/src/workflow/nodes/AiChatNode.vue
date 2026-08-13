@@ -53,6 +53,15 @@ function buildParseReply(res) {
     lines.push('- 参数：暂未提取到')
   }
   lines.push(`- 置信度：${confidenceText.value || res.confidence}`)
+  const ref = res.bbox_refinement
+  if (ref && !ref.skipped) {
+    if (ref.degraded) {
+      lines.push(`\n⚠ VLM bbox 精修不可用，已按粗框继续（${ref.reason || '未知原因'}）`)
+    } else if (ref.refined_bbox && ref.refined_bbox !== ref.orig_bbox) {
+      const confText = { high: '高', medium: '中', low: '低' }[ref.confidence] || ref.confidence
+      lines.push(`\nVLM bbox 精修：${ref.orig_bbox} → ${ref.refined_bbox}（置信度${confText}）`)
+    }
+  }
   if (res.missing_fields?.length) {
     lines.push(`\n⚠ 缺少必填：${res.missing_fields.join('、')}，可在右侧表单补充后提交。`)
   }
@@ -122,6 +131,7 @@ async function send() {
         return { name: raw.name || '', size: raw.size || 0 }
       })
       const cid = await ensureConversation()
+      const tifRaw = store.uploadFiles[0] && (store.uploadFiles[0].raw || store.uploadFiles[0])
       const res = await parseParams({
         module: store.moduleLocked ? store.moduleKey : '',
         message: text,
@@ -131,6 +141,7 @@ async function send() {
           .slice(-8),
         files,
         conversationId: cid,
+        tifFile: tifRaw,
       })
       store.conversationId = res.conversation_id || cid
       store.contextPercent = res.context_percent ?? store.contextPercent

@@ -43,18 +43,16 @@ export function fetchTask(module, taskId) {
 }
 
 // 阶段一：大模型智能参数提取（apps.llm.parse）
-export function parseParams({ module, message, history, files, conversationId }) {
-  return request('/api/v1/llm/parse', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      module: module || '',
-      message,
-      history: history || [],
-      files: files || [],
-      conversation_id: conversationId ?? null,
-    }),
-  })
+// multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
+export function parseParams({ module, message, history, files, conversationId, tifFile }) {
+  const form = new FormData()
+  if (module) form.append('module', module)
+  form.append('message', message)
+  if (history?.length) form.append('history', JSON.stringify(history))
+  if (files?.length) form.append('files', JSON.stringify(files))
+  if (conversationId != null) form.append('conversation_id', String(conversationId))
+  if (tifFile) form.append('tif_file', tifFile)
+  return request('/api/v1/llm/parse', { method: 'POST', body: form })
 }
 
 // ---- 对话记忆（长期记忆：会话 CRUD / 手动摘要）----

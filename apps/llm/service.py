@@ -471,8 +471,10 @@ def _run_tool_loop(messages, module, prev_module=None, prev_params=None):
             messages.append(_assistant(tc))
             # 多轮增量修改：本轮新值优先覆盖，未提及字段继承上一轮已确认值
             # （代码兜底，不依赖 LLM 是否忠实遵循继承指令）
+            # 只要同模块多轮就尝试合并——不依赖本轮 errs：即使本轮 extract 校验通过，
+            # 也可能漏掉上轮已确认的可选字段（如 province），漏合并会丢失已确认参数。
             if (
-                errs and selected_module == prev_module
+                selected_module == prev_module
                 and isinstance(prev_params, dict)
             ):
                 merged = {**prev_params, **params}

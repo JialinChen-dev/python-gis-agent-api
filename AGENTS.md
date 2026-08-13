@@ -37,11 +37,12 @@
 
 所有 app 使用 `DefaultRouter(trailing_slash=False)` — 注意 **没有尾部斜杠**。
 
-## 上传预览链路（提交前大图缩略图）
+## 上传预览链路（提交前大图缩略图 + file_refs 免二次上传）
 
-- 前端大图（>40MB TIF）在提交前调用 `POST /api/v1/<module>/preview`（multipart 字段 `file`），后端 `BaseViewSet.upload_preview` 用 `apps/core/raster.py:render_thumbnail_with_meta` 在**内存**中降采样生成 JPEG，返回 `{"url": dataURL, "width", "height", "bounds", "ref": null}`（bounds 为 EPSG:4326 `[minlon, minlat, maxlon, maxlat]`，无 CRS 时为 null）
+- 前端大图（>40MB TIF）在提交前调用 `POST /api/v1/<module>/preview`（multipart 字段 `file`），后端 `BaseViewSet.upload_preview` **落盘**到 `media/preview/<uuid>/`，降采样生成 JPEG data URL + 4326 bounds + 宽高，返回 `{"url", "bounds", "width", "height", "ref"}`（ref 为落盘绝对路径）
 - 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
-- **不落盘、无临时文件残留**；`ref` 字段预留「方案 B」：将来若支持 `file_refs` 引用上传（预览落盘 → process 通过 ref 复用文件、避免大文件二次上传），需同步实现 `process` 对 `file_refs` 的解析与临时文件 TTL 清理，否则前端 `store.js` 会把 `__previewRef` 作为 `file_refs` 提交导致服务端无文件（当前 `ref: null` 时前端走直传，安全）
+- **`ref` 用于 file_refs 免二次上传**：前端 `store.submit()` 对预览过的大文件把 `__previewRef` 放入 `file_refs` multipart 字段提交 `process`，后端 `BaseProcessSerializer.validate_file_refs` 校验路径必须在 `MEDIA_ROOT/preview/` 目录内（防任意文件读取），`_save_files` 把 ref 落盘文件**复制进任务 uploads 目录**与 `input_files` 统一生命周期（`input_files` 与 `file_refs` 至少提供其一）
+- 预览落盘文件成功保留、失败即删；未消费的过期预览文件由 `cleanup` 端点按 `TEMP_TTL_MINUTES` 统一清理
 
 ## API 约定
 

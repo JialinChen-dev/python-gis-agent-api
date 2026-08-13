@@ -27,7 +27,11 @@ class BlackWaterViewSet(BaseViewSet):
         _init_task_stage(task)
         task.save(update_fields=["stage", "progress", "stage_log"])
 
-        saved_files = self._save_files(serializer.validated_data["input_files"], task.id)
+        saved_files = self._save_files(
+            serializer.validated_data.get("input_files") or [],
+            task.id,
+            serializer.validated_data.get("file_refs") or [],
+        )
         task.input_files = saved_files
 
         water_shp_file = serializer.validated_data.get("water_shp")

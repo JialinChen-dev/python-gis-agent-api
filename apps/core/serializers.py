@@ -35,9 +35,16 @@ class MultiFileListField(serializers.ListField):
 
 class BaseProcessSerializer(serializers.Serializer):
     input_files = MultiFileListField(
-        min_length=1,
+        required=False,
+        min_length=0,
         max_length=20,
-        help_text="上传的文件列表（最多20个）",
+        help_text="上传的文件列表（最多20个）；与 file_refs 至少提供其一",
+    )
+    file_refs = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        default=list,
+        help_text="预览落盘文件路径列表（POST preview 返回的 ref，供大文件免二次上传复用；仅接受服务端 preview 目录内文件）",
     )
     bbox = serializers.CharField(
         required=False, allow_blank=True,
@@ -54,6 +61,30 @@ class BaseProcessSerializer(serializers.Serializer):
 
     allowed_extensions = []
     max_upload_size_mb = 2048
+
+    def validate_file_refs(self, value):
+        """校验 preview 落盘路径：必须是服务端 MEDIA_ROOT/preview/ 下的既有文件。
+
+        安全红线：客户端只能引用服务端已落盘的预览文件，禁止任意路径（防任意文件读取）。
+        """
+        preview_root = (Path(settings.MEDIA_ROOT) / "preview").resolve()
+        validated = []
+        seen = set()
+        for ref in value or []:
+            p = Path(str(ref))
+            try:
+                resolved = p.resolve()
+            except OSError:
+                raise serializers.ValidationError(f"file_refs 路径无效: {ref}")
+            if not resolved.is_relative_to(preview_root):
+                raise serializers.ValidationError(f"file_refs 仅允许 preview 目录内文件: {ref}")
+            if not resolved.is_file():
+                raise serializers.ValidationError(f"file_refs 文件不存在: {ref}")
+            if resolved in seen:
+                raise serializers.ValidationError(f"file_refs 重复: {ref}")
+            seen.add(resolved)
+            validated.append(str(resolved))
+        return validated
 
     def validate_input_files(self, files):
         validated = []
@@ -84,6 +115,12 @@ class BaseProcessSerializer(serializers.Serializer):
         if safe != value:
             raise serializers.ValidationError("输出文件名包含不安全的字符")
         return safe
+
+    def validate(self, attrs):
+        """input_files 与 file_refs 至少提供其一（大文件走 preview 落盘 + file_refs 免二次上传）。"""
+        if not attrs.get("input_files") and not attrs.get("file_refs"):
+            raise serializers.ValidationError("请上传 input_files 或提供 preview 落盘的 file_refs")
+        return attrs
 
     def validate_bbox(self, value):
         if not value:

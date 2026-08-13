@@ -58,6 +58,9 @@
   Otsu + grabCut 边缘吸附 + 最大连通域），可选复核工具，v2 特征掩膜数据源。
 - 触发：`POST /api/v1/llm/parse` 可带可选 `tif_file`（multipart）→ 解析出粗 bbox 后自动
   精修，响应含 `bbox_refinement`（orig/refined/confidence/actions），前端展示供人工确认。
+  前端 `frontend/src/api.js:parseParams` 已改为 multipart 提交，AI 对话解析（AiChatNode）
+  自动把已选 TIF 挂到 `tif_file` 触发精修；`history/files` 以 JSON 字符串提交，
+  由 `apps/llm/serializers.py:JsonListField` 还原（兼容原生 list 的 JSON 客户端）。
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
   原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
   预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `BBOX_REFINE_*`。

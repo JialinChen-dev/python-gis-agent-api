@@ -42,13 +42,15 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
-// VLM bbox 精修专用端点：上传 TIF + 粗 bbox + 可选补充指令，重跑精修
-// 执行前确认弹窗"补充指令重新精修"调用此端点，返回 refine_bbox 完整结果
-export function refineBbox({ module, tifFile, bbox, instruction }) {
+// VLM 参照矢量面精修专用端点：上传 TIF + 模块/区域 + 可选补充指令，重跑精修
+// 执行前确认弹窗"补充指令重新精修"调用此端点，返回 refine_vector 完整结果
+export function refineVector({ module, tifFile, province, areaName, refPolygons, instruction }) {
   const form = new FormData()
   form.append('module', module)
   form.append('tif_file', tifFile)
-  form.append('bbox', bbox)
+  if (province) form.append('province', province)
+  if (areaName) form.append('area_name', areaName)
+  if (refPolygons) form.append('ref_polygons', refPolygons)
   if (instruction?.trim()) form.append('instruction', instruction)
   return request('/api/v1/llm/bbox_refine', { method: 'POST', body: form })
 }

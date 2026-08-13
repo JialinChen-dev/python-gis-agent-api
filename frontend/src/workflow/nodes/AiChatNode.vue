@@ -53,14 +53,24 @@ function buildParseReply(res) {
     lines.push('- 参数：暂未提取到')
   }
   lines.push(`- 置信度：${confidenceText.value || res.confidence}`)
-  const ref = res.bbox_refinement
-  if (ref && !ref.skipped) {
-    if (ref.degraded) {
-      lines.push(`\n⚠ VLM bbox 精修不可用，已按粗框继续（${ref.reason || '未知原因'}）`)
-    } else if (ref.refined_bbox && ref.refined_bbox !== ref.orig_bbox) {
-      const confText = { high: '高', medium: '中', low: '低' }[ref.confidence] || ref.confidence
-      lines.push(`\nVLM bbox 精修：${ref.orig_bbox} → ${ref.refined_bbox}（置信度${confText}）`)
+  // bbox 本地轻量判断（零 VLM token）+ 参照矢量面精修状态
+  const bc = res.bbox_check
+  if (bc) {
+    lines.push(bc.valid ? `- bbox：已核对（${bc.bbox}）` : `- bbox：${bc.reason}`)
+  }
+  const vr = res.vector_refinement
+  if (vr && !vr.skipped) {
+    const n = (g) => { try { return (JSON.parse(g)?.features || []).length } catch { return 0 } }
+    const o = n(vr.orig_polygons)
+    const r = n(vr.refined_polygons)
+    if (vr.degraded) {
+      lines.push(`\n⚠ VLM 矢量面精修降级（${vr.reason || '未知原因'}），请核对后决定`)
+    } else {
+      const confText = { high: '高', medium: '中', low: '低' }[vr.confidence] || vr.confidence
+      lines.push(`\nVLM 参照矢量面精修：${o} 面 → ${r} 面（置信度${confText}）`)
     }
+  } else if (vr?.skipped) {
+    lines.push(`\n（矢量面精修跳过：${vr.reason || '未知原因'}）`)
   }
   if (res.missing_fields?.length) {
     lines.push(`\n⚠ 缺少必填：${res.missing_fields.join('、')}，可在右侧表单补充后提交。`)

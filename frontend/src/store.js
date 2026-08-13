@@ -339,6 +339,11 @@ export async function submit() {
 
   // ---- 算法区域精修门控：开关开启 + 本轮有精修结果 → 一律弹窗确认（含无变化/降级/跳过）----
   if (store.vectorRefineEnabled && store.uploadReady && store.vectorRefinement && !store.refineConfirmed) {
+    if (store.refinePending?.visible) {
+      // 弹窗已打开：避免二次调用覆盖 resolve 导致首个 submit 悬挂
+      ElMessage.info('请在精修确认弹窗中完成操作')
+      return
+    }
     const ref = store.vectorRefinement
     const { decision, finalRef } = await askRefineDecision(ref)
     if (decision === 'cancelled') {

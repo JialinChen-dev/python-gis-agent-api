@@ -1,18 +1,19 @@
-"""bbox 精细修正 Agent（策划阶段一 A3，VLM 主导）。
+"""参照矢量面精修 Agent（策划阶段一 A3，VLM 语义判断 + 本机几何）。
 
-以视觉 VLM（qwen3-vl-flash）为底层，通过 Function Calling 工具循环把粗 bbox 收紧到
-模块目标特征（水体/植被等）所在区域。VLM 看全分辨率渲染图（红线#3 修订：完整分辨率
-渲染图可出本机，原始 TIF 二进制仍不外发），按需调用工具测量/复核，认定没问题后
-finalize_bbox 输出精细 bbox 传给算法。
+以视觉 VLM（qwen3-vl-flash）为底层，通过 Function Calling 工具循环判断参照矢量面
+（s_features/common_user_vectors 命中的目标特征面）是否**漏加/多余**并增删修改。
+VLM 看完整分辨率渲染图（红线#3 修订：完整分辨率渲染图可出本机，原始 TIF 二进制
+仍不外发），面集由本机维护（几何由 measure_feature_region 像素检测生成，VLM 只回传
+工具调用、绝不回显坐标，避免撑爆上下文）。bbox 裁剪不再做 VLM 像素精修（仅本地判断）。
 
 工具：
 - get_extent       → 全幅范围/尺寸（复用 tif_bounds_4326）
-- view_region      → 查看区域（v1 返回像素测量摘要；图像回灌为后续增强，规避
-                      多模态 tool 消息在兼容 API 上的不确定性）
-- measure_feature  → 按模块指数的本机像素复核（apps.core.featuremask）
-- finalize_bbox    → 终态，输出精细 bbox
+- view_region      → 查看区域像素测量摘要（apps.core.featuremask）
+- add_feature      → VLM 指定 bbox，本机检测目标特征面并加入面集
+- remove_feature   → 按索引移除多余面
+- finalize_polygon → 终态，提交最终面集
 
-熔断（红线#2）：任何异常/超时/超步 → 返回原始 coarse_bbox，绝不中断主链路。
+熔断（红线#2）：任何异常/超时/超步 → 返回原参照面，绝不中断主链路。
 """
 import base64
 import hashlib
@@ -23,7 +24,7 @@ import os
 from django.conf import settings
 
 from apps.core.featuremask import measure_feature_region
-from apps.core.raster import render_overlay, render_overlay_polygon, tif_bounds_4326
+from apps.core.raster import render_overlay_polygon, tif_bounds_4326
 
 from . import vision
 
@@ -34,7 +35,7 @@ def _cfg(name, default):
     return getattr(settings, name, default)
 
 
-# ---------------- 推理缓存（红线#3b：影像+bbox hash，禁止重复付费推理） ----------------
+# ---------------- 推理缓存（红线#3b：影像+面集 hash，禁止重复付费推理） ----------------
 def _cache_key(tif_path, module, coarse):
     try:
         st = os.stat(str(tif_path))
@@ -42,7 +43,7 @@ def _cache_key(tif_path, module, coarse):
     except OSError:
         ident = str(tif_path)
     raw = f"{module}|{ident}|{coarse}"
-    return "bbox:refine:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return "vector:refine:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _cache_get(key):
@@ -94,33 +95,6 @@ def _tool(name, description, properties=None, required=()):
     }
 
 
-def _tools():
-    return [
-        _tool("get_extent", "获取影像全幅范围（EPSG:4326）与像素尺寸"),
-        _tool(
-            "view_region",
-            "查看指定 bbox 区域的放大视图摘要（含目标特征像素测量，用于确认边界位置）",
-            {"bbox": {"type": "string", "description": "minlon,minlat,maxlon,maxlat（EPSG:4326）"}},
-            required=("bbox",),
-        ),
-        _tool(
-            "measure_feature",
-            "对指定 bbox 内目标特征做像素级测量，返回特征外接框/占比/置信度（复核用）",
-            {"bbox": {"type": "string", "description": "minlon,minlat,maxlon,maxlat（EPSG:4326）"}},
-            required=("bbox",),
-        ),
-        _tool(
-            "finalize_bbox",
-            "提交最终精修的 bbox，结束修正流程",
-            {
-                "bbox": {"type": "string", "description": "minlon,minlat,maxlon,maxlat（EPSG:4326）"},
-                "note": {"type": "string", "description": "修正说明（可选）"},
-            },
-            required=("bbox",),
-        ),
-    ]
-
-
 def _assistant(tc):
     return {"role": "assistant", "content": None, "tool_calls": [tc]}
 
@@ -169,15 +143,6 @@ def _run_get_extent(tif_path):
     return {"bbox_4326": bbox, **dims}
 
 
-def _run_measure_feature(tif_path, module, args):
-    bbox = _normalize_bbox(args.get("bbox"))
-    if bbox is None:
-        return {"error": "bbox 非法"}
-    out = _measure_summary(tif_path, module, bbox)
-    out["bbox"] = _format_bbox(bbox)
-    return out
-
-
 def _run_view_region(tif_path, module, args):
     bbox = _normalize_bbox(args.get("bbox"))
     if bbox is None:
@@ -198,174 +163,6 @@ def _measure_summary(tif_path, module, bbox):
     keys = ("ok", "degraded", "index", "feature", "feature_bbox_4326", "feature_fraction",
             "confidence", "reason", "stats")
     return {k: out[k] for k in keys if k in out}
-
-
-# ---------------- 提示词 ----------------
-def _system_prompt(label, desc):
-    return (
-        "你是遥感影像 bbox 精修专家。给定影像与一个粗略 bbox，通过工具核对目标特征【%s】"
-        "是否被准确包围，判断原框需要扩大、收缩还是保持不变，并输出最终 bbox。\n"
-        "目标特征：%s。\n"
-        "必须按以下顺序核对：\n"
-        "1. 调用 measure_feature（或 view_region）获取目标特征像素级外接框 feature_bbox_4326 与占比；\n"
-        "2. 若目标特征延伸出原框（漏标/漏加）→ 扩大 bbox 以完整包含；\n"
-        "3. 若原框包含大量非目标区域（误识别/无关区域，如陆地、岛屿、云）→ 收缩 bbox；\n"
-        "4. 仅当特征外接框与原框基本一致时保持原框，并说明判断依据；\n"
-        "5. bbox 均为 EPSG:4326，格式 minlon,minlat,maxlon,maxlat（逗号分隔浮点，如 119.9,31.0,120.2,31.3）。\n"
-        "6. 完成核对后**必须**调用 finalize_bbox 提交最终 bbox 并结束，禁止只返回测量结果或再次测量；"
-        "不要无依据扩大，也不要忽略测量结果。"
-    ) % (label, desc)
-
-
-def _user_prompt(label, coarse_str, intent_text):
-    return (
-        "用户需求：%s\n"
-        "当前粗略 bbox：%s（EPSG:4326）\n"
-        "请精修 bbox，使其精确包围目标特征【%s】。\n"
-        "完成核对后必须调用 finalize_bbox 提交最终 bbox，不要只返回测量结果。"
-    ) % (intent_text or "（未提供）", coarse_str, label)
-
-
-# ---------------- 主编排 ----------------
-def refine_bbox(module, tif_path, coarse_bbox, intent_text, *, max_steps=None):
-    """VLM 主导的 bbox 精修。返回 dict；任何失败/超步都返回 coarse_bbox（熔断）。
-
-    coarse_bbox 可为字符串或 [float x4]；结果 bbox 统一为字符串
-    "minlon,minlat,maxlon,maxlat"（与 parse 的 params 格式一致）。
-    """
-    from .schemas import MODULE_MAP
-
-    meta = MODULE_MAP.get(module, {})
-    label = meta.get("label", module)
-    desc = meta.get("desc", "")
-    coarse = _normalize_bbox(coarse_bbox)
-    if coarse is None:
-        return _result(coarse_bbox, coarse_bbox, 0, [], degraded=True, reason="粗 bbox 非法")
-
-    # 红线#3b：同一影像+bbox 命中缓存直接复用，避免重复付费推理
-    cache_ttl = _cfg("BBOX_REFINE_CACHE_TTL", 3600)
-    if cache_ttl > 0:
-        cached = _cache_get(_cache_key(tif_path, module, coarse))
-        if cached:
-            return cached
-
-    max_steps = max_steps or _cfg("BBOX_REFINE_MAX_STEPS", 4)
-    steps = 0
-    actions = []
-    try:
-        thumb = render_overlay(str(tif_path), coarse, max_dim=_cfg("BBOX_REFINE_MAX_RENDER_SIDE", 2048))
-        if not thumb:
-            return _result(coarse, coarse, 0, actions, degraded=True, reason="渲染初始视图失败")
-
-        messages = [
-            {"role": "system", "content": _system_prompt(label, desc)},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": _user_prompt(label, _format_bbox(coarse), intent_text)},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(thumb).decode()}"},
-                    },
-                ],
-            },
-        ]
-        tools = _tools()
-        final = None
-        for _ in range(max_steps):
-            steps += 1
-            msg = vision.vision_chat(messages, tools=tools)
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                break  # 模型无工具调用（直接文本）→ 未收敛，回退粗框
-            for tc in tool_calls:
-                fn = tc.get("function") or {}
-                name = fn.get("name") or ""
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                if name == "get_extent":
-                    out = _run_get_extent(tif_path)
-                elif name == "view_region":
-                    out = _run_view_region(tif_path, module, args)
-                elif name == "measure_feature":
-                    out = _run_measure_feature(tif_path, module, args)
-                elif name == "finalize_bbox":
-                    fb = _normalize_bbox(args.get("bbox"))
-                    messages.append(_assistant(tc))
-                    messages.append(_tool_result(tc, json.dumps({"ok": bool(fb)}, ensure_ascii=False)))
-                    actions.append(
-                        {"action": "finalize_bbox", "bbox": _format_bbox(fb) if fb else None, "note": args.get("note")}
-                    )
-                    if fb:
-                        final = fb
-                    break
-                else:
-                    out = {"error": f"未知工具 {name}"}
-                actions.append({"action": name, "args": args, "result": out})
-                messages.append(_assistant(tc))
-                messages.append(_tool_result(tc, json.dumps(out, ensure_ascii=False)))
-            if final is not None:
-                break
-
-        if final is None:
-            # VLM 未提交 finalize（超步/未收敛）：若最后一次测量已给出高置信度特征外接框，
-            # 用它作为精修结果兜底（仍标记 degraded，交由前端展示让用户确认），绝不静默回粗框。
-            feature = _last_feature_bbox(actions)
-            if feature is not None:
-                return _result(coarse, feature, steps, actions, degraded=True,
-                               reason="VLM 未提交 finalize_bbox，采用像素测量特征框兜底（请人工确认）")
-            return _result(coarse, coarse, steps, actions, degraded=True, reason="未收敛到 finalize_bbox")
-        result = _result(coarse, final, steps, actions, degraded=False)
-        if cache_ttl > 0:
-            _cache_set(_cache_key(tif_path, module, coarse), result, cache_ttl)
-        return result
-    except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
-        logger.warning("refine_bbox 熔断回退粗框: %s", exc, exc_info=True)
-        return _result(coarse, coarse, steps, actions, degraded=True, reason=f"VLM 调用失败：{exc}")
-
-
-def _last_feature_bbox(actions):
-    """从 actions 中取最后一次 measure_feature/view_region 的 feature_bbox_4326（列表→字符串）。
-
-    用于 VLM 未 finalize 时的特征框兜底；无有效测量返回 None。
-    """
-    for a in reversed(actions or []):
-        res = a.get("result") or {}
-        if a.get("action") in ("measure_feature", "view_region") and res.get("feature_bbox_4326"):
-            bbox = _normalize_bbox(res["feature_bbox_4326"])
-            if bbox is not None:
-                return _format_bbox(bbox)
-    return None
-
-
-def _safe_format(v):
-    """bbox 浮点列表 → 字符串；非法值（如非法粗框）原样 str 返回，不抛错。"""
-    try:
-        return _format_bbox(v)
-    except (TypeError, ValueError):
-        return str(v)
-
-
-def _result(orig, refined, steps, actions, *, degraded=False, reason=None):
-    confidence = "low" if degraded else "medium"
-    if not degraded:
-        for a in actions:
-            res = a.get("result") or {}
-            if a.get("action") == "measure_feature" and isinstance(res.get("confidence"), (int, float)):
-                if res["confidence"] >= 0.8:
-                    confidence = "high"
-                    break
-    return {
-        "orig_bbox": _safe_format(orig),
-        "refined_bbox": _safe_format(refined),
-        "confidence": confidence,
-        "steps": steps,
-        "actions": actions,
-        "degraded": degraded,
-        "reason": reason,
-    }
 
 
 # ---------------- 矢量面精修 Agent（VLM 语义判断 + 本机几何） ----------------
@@ -519,7 +316,7 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
     cache_ttl = _cfg("VECTOR_REFINE_CACHE_TTL", 3600)
     if cache_ttl > 0:
         # 缓存 key 需基于面集几何摘要（数量 + 原面 GeoJSON），不能传 int
-        cached = _cache_get(_cache_key(tif_path, module, _polygons_geojson(polys)))
+        cached = _cache_get(_cache_key(tif_path, module, orig_geojson))
         if cached:
             return cached
 
@@ -591,7 +388,9 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
                                   reason="VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）")
         result = _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=False)
         if cache_ttl > 0:
-            _cache_set(_cache_key(tif_path, module, len(polys)), result, cache_ttl)
+            # 写 key 必须与读 key 一致（原面集 GeoJSON）——此前误用 len(polys)（整数且循环后可变）
+            # 导致缓存永不命中，红线#3b 重复付费推理防护失效
+            _cache_set(_cache_key(tif_path, module, orig_geojson), result, cache_ttl)
         return result
     except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
         logger.warning("refine_vector 熔断回退原参照面: %s", exc, exc_info=True)

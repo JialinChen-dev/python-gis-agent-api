@@ -1,5 +1,5 @@
 import { reactive, computed } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   submitTask, fetchTask,
   listConversations, createConversation, getConversation,
@@ -10,6 +10,13 @@ import config from './config'
 
 const HISTORY_KEY = 'ai_workflow_history'
 const CONV_KEY = 'ai_workflow_conversation'
+const REFINE_PREF_KEY = 'bbox_refine_enabled'
+
+// VLM bbox 精修开关偏好（默认开启；localStorage 持久化，'1'/'0'，缺省 true）
+function loadBboxRefinePref() {
+  const v = localStorage.getItem(REFINE_PREF_KEY)
+  return v === null ? true : v === '1'
+}
 
 function loadHistory() {
   try {
@@ -50,12 +57,20 @@ export const store = reactive({
     upload: 'inactive',
     algorithm: 'inactive',
     detect: 'preview',
+    refine: 'ready',
     result: 'inactive',
   },
 
   // ---- 数据准备节点 ----
   uploadFiles: [],
   uploadVersion: 0,
+
+  // ---- 算法区域精修（VLM bbox 精修，开关默认开启）----
+  bboxRefineEnabled: loadBboxRefinePref(),
+  // 最近一次 parse 的 bbox_refinement（skipped/degraded 也存，便于节点展示）
+  bboxRefinement: null,
+  // 本次精修是否已确认/放弃（已确认则执行不再弹框）
+  refineConfirmed: false,
 
   // ---- 算法执行节点 ----
   moduleKey: 'water_auto',
@@ -123,6 +138,13 @@ export function setParams(partial) {
   Object.assign(store.params, partial)
 }
 
+// 算法区域精修开关：写入偏好并同步 rail 状态（不主动清已有精修，避免误删）
+export function setBboxRefineEnabled(val) {
+  store.bboxRefineEnabled = val
+  localStorage.setItem(REFINE_PREF_KEY, val ? '1' : '0')
+  store.nodeStatus.refine = val ? 'ready' : 'inactive'
+}
+
 export function applyParseResult(result) {
   if (!result) return
   // kb / direct / search 等对话类结果不填充参数表单、不推算法/结果节点
@@ -133,6 +155,9 @@ export function applyParseResult(result) {
   if (result.params) {
     Object.assign(store.params, result.params)
   }
+  // 精修元数据独立存，供新节点展示与执行前确认；每轮解析重置确认态
+  store.bboxRefinement = result.bbox_refinement || null
+  store.refineConfirmed = false
   pushNode('algorithm')
   pushNode('result')
   store.parseResult = result
@@ -202,6 +227,8 @@ export async function startNewConversation() {
   store.moduleKey = 'water_auto'
   store.params = defaultParams('water_auto')
   store.extraFiles = {}
+  store.bboxRefinement = null
+  store.refineConfirmed = false
   store.messages = [
     {
       role: 'ai',
@@ -261,9 +288,56 @@ export function onParamsFilled(valid) {
 }
 
 // ---------------- 任务提交与轮询 ----------------
+// VLM 精修确认对话框：确认用精修框 / 放弃用原框继续 / 关闭取消本次执行
+async function showRefineConfirmDialog(ref) {
+  const confText = { high: '高', medium: '中', low: '低' }[ref.confidence] || ref.confidence || ''
+  const html = `
+    <div style="line-height:1.9;font-size:13px">
+      <div style="margin-bottom:6px">VLM 已完成算法区域 bbox 精修：</div>
+      <div style="font-family:monospace;background:#f5f7f5;border:1px solid #e2e5e0;border-radius:6px;padding:8px 10px;margin-bottom:6px">
+        <div>原框&nbsp;&nbsp;<span>${ref.orig_bbox || ''}</span></div>
+        <div style="color:#1e5445">精修&nbsp;&nbsp;<span>${ref.refined_bbox || ''}</span></div>
+      </div>
+      ${confText ? `<div>置信度：${confText}</div>` : ''}
+      <div style="color:#6b6f66;font-size:12px;margin-top:6px">确认后将以精修框提交算法执行；放弃则回退原框继续。</div>
+    </div>`
+  try {
+    await ElMessageBox.confirm(html, '算法区域精修', {
+      confirmButtonText: '确认使用精修框',
+      cancelButtonText: '放弃精修，用原框',
+      distinguishCancelAndClose: true,
+      dangerouslyUseHTMLString: true,
+    })
+    return 'confirmed'
+  } catch (action) {
+    if (action === 'cancel') return 'coarse'
+    return 'close'
+  }
+}
+
 export async function submit() {
   if (!store.uploadReady) return
   if (!store.moduleKey) return
+
+  // ---- 算法区域精修门控：开关开启时，执行前经 VLM 精修确认 ----
+  if (store.bboxRefineEnabled && store.uploadReady) {
+    const ref = store.bboxRefinement
+    const hasRefine = ref && !ref.skipped && !ref.degraded &&
+                      ref.refined_bbox && ref.refined_bbox !== ref.orig_bbox
+    if (hasRefine && !store.refineConfirmed) {
+      const decision = await showRefineConfirmDialog(ref)
+      if (decision === 'close') { ElMessage.info('已取消本次执行'); return }
+      if (decision === 'coarse') store.params.bbox = ref.orig_bbox
+      store.refineConfirmed = true
+      store.nodeStatus.refine = 'done'
+    } else if (!ref && !store.parseResult) {
+      // 开关开启 + 有 TIF + 本次会话未做过对话解析 → 提示先对话，不执行
+      ElMessage.warning('请先在「AI 对话解析」节点描述需求，触发 VLM bbox 精修后再执行')
+      return
+    }
+    // ref.skipped / ref.degraded / refined==orig：无有效精修，按粗框继续（熔断精神，不阻断）
+  }
+
   const items = store.uploadFiles
   const direct = []
   const refs = []
@@ -349,8 +423,10 @@ export function resetWorkflow() {
   store.parseResult = null
   store.moduleLocked = false
   store.task = null
+  store.bboxRefinement = null
+  store.refineConfirmed = false
   store.nodeStatus = {
-    chat: 'done', upload: 'inactive', algorithm: 'inactive', detect: 'preview', result: 'inactive',
+    chat: 'done', upload: 'inactive', algorithm: 'inactive', detect: 'preview', refine: 'ready', result: 'inactive',
   }
   store.uploadVersion++
 }

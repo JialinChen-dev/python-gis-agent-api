@@ -141,7 +141,7 @@ async function send() {
           .slice(-8),
         files,
         conversationId: cid,
-        tifFile: tifRaw,
+        tifFile: store.bboxRefineEnabled ? tifRaw : null,
       })
       store.conversationId = res.conversation_id || cid
       store.contextPercent = res.context_percent ?? store.contextPercent

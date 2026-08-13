@@ -65,6 +65,43 @@ def tif_bounds_wkt_4326(tif_path):
     return f"POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))"
 
 
+def _render_rgb_jpeg(src, max_dim):
+    """从已打开的 rasterio dataset 生成 JPEG 缩略图。
+
+    窗口化降采样 + 2%~98% 百分位拉伸，内存有界（out_shape 走分块读取/overview，
+    不会整幅解码进内存）。失败（全无效值/编码错误）返回 None。
+    """
+    x, y = src.width, src.height
+    if not x or not y:
+        return None
+    scale = min(1.0, max_dim / max(x, y))
+    tw = max(1, round(x * scale))
+    th = max(1, round(y * scale))
+    band_idx = (1, 2, 3)[: min(src.count, 3)]
+    arr = src.read(
+        band_idx,
+        out_shape=(len(band_idx), th, tw),
+        resampling=Resampling.average,
+    )
+    data = arr.astype("float32")
+    if src.nodata is not None:
+        data = np.where(data == src.nodata, np.nan, data)
+    p2 = np.nanpercentile(data, 2)
+    p98 = np.nanpercentile(data, 98)
+    if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
+        return None
+    data = np.clip((data - p2) / (p98 - p2), 0, 1)
+    data = np.nan_to_num(data, nan=0.0)
+    rgb = (data * 255).astype("uint8")
+    if rgb.shape[0] < 3:
+        rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]
+    rgb = np.transpose(rgb, (1, 2, 0))
+    img = Image.fromarray(rgb, "RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue(), tw, th
+
+
 def render_thumbnail(src_path, max_dim=1200):
     """读取影像生成 JPEG 缩略图字节流（窗口化降采样 + 2%~98% 百分位拉伸，内存有界）。
 
@@ -73,34 +110,31 @@ def render_thumbnail(src_path, max_dim=1200):
     """
     try:
         with rasterio.open(src_path) as src:
-            x, y = src.width, src.height
-            if not x or not y:
+            out = _render_rgb_jpeg(src, max_dim)
+        return out[0] if out else None
+    except Exception:
+        return None
+
+
+def render_thumbnail_with_meta(src_path_or_file, max_dim=2048):
+    """读取影像（文件路径或可 seek 的二进制 file-like）生成 JPEG 缩略图，
+    并返回实际缩略尺寸与 EPSG:4326 地理范围。
+
+    返回 (jpeg_bytes, width, height, bounds)；bounds 为 [minlon, minlat, maxlon,
+    maxlat]（影像无 CRS 时为 None）。失败返回 None。
+    """
+    try:
+        with rasterio.open(src_path_or_file) as src:
+            out = _render_rgb_jpeg(src, max_dim)
+            if not out:
                 return None
-            scale = min(1.0, max_dim / max(x, y))
-            tw = max(1, round(x * scale))
-            th = max(1, round(y * scale))
-            band_idx = (1, 2, 3)[: min(src.count, 3)]
-            arr = src.read(
-                band_idx,
-                out_shape=(len(band_idx), th, tw),
-                resampling=Resampling.average,
-            )
-            data = arr.astype("float32")
-            if src.nodata is not None:
-                data = np.where(data == src.nodata, np.nan, data)
-            p2 = np.nanpercentile(data, 2)
-            p98 = np.nanpercentile(data, 98)
-            if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
-                return None
-            data = np.clip((data - p2) / (p98 - p2), 0, 1)
-            data = np.nan_to_num(data, nan=0.0)
-            rgb = (data * 255).astype("uint8")
-            if rgb.shape[0] < 3:
-                rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]
-            rgb = np.transpose(rgb, (1, 2, 0))
-            img = Image.fromarray(rgb, "RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, optimize=True)
-            return buf.getvalue()
+            jpeg, tw, th = out
+            bounds = None
+            if src.crs is not None:
+                left, bottom, right, top = src.bounds
+                w, s, e, n = transform_bounds(src.crs, "EPSG:4326", left, bottom, right, top)
+                if w < e and s < n:
+                    bounds = [w, s, e, n]
+            return jpeg, tw, th, bounds
     except Exception:
         return None

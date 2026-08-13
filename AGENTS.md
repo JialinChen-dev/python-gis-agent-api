@@ -25,12 +25,19 @@
 /api/v1/<module_name>/
   GET  health                        → {"status":"ok","service":"<module>"}
   POST process                       → 上传文件、创建 TaskResult、入队 Celery 任务
+  POST preview                       → 提交前大图即时缩略图（上传单个 TIF，不落盘）
   GET  tasks/<id>                    → 任务状态 + result_files/render_data
   GET  tasks/<id>/download?file=...  → 下载结果文件
   POST cleanup                       → 删除过期的 TaskResult
 ```
 
 所有 app 使用 `DefaultRouter(trailing_slash=False)` — 注意 **没有尾部斜杠**。
+
+## 上传预览链路（提交前大图缩略图）
+
+- 前端大图（>40MB TIF）在提交前调用 `POST /api/v1/<module>/preview`（multipart 字段 `file`），后端 `BaseViewSet.upload_preview` 用 `apps/core/raster.py:render_thumbnail_with_meta` 在**内存**中降采样生成 JPEG，返回 `{"url": dataURL, "width", "height", "bounds", "ref": null}`（bounds 为 EPSG:4326 `[minlon, minlat, maxlon, maxlat]`，无 CRS 时为 null）
+- 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
+- **不落盘、无临时文件残留**；`ref` 字段预留「方案 B」：将来若支持 `file_refs` 引用上传（预览落盘 → process 通过 ref 复用文件、避免大文件二次上传），需同步实现 `process` 对 `file_refs` 的解析与临时文件 TTL 清理，否则前端 `store.js` 会把 `__previewRef` 作为 `file_refs` 提交导致服务端无文件（当前 `ref: null` 时前端走直传，安全）
 
 ## API 约定
 

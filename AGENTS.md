@@ -59,8 +59,20 @@
 - 触发：`POST /api/v1/llm/parse` 可带可选 `tif_file`（multipart）→ 解析出粗 bbox 后自动
   精修，响应含 `bbox_refinement`（orig/refined/confidence/actions），前端展示供人工确认。
   前端 `frontend/src/api.js:parseParams` 已改为 multipart 提交，AI 对话解析（AiChatNode）
-  自动把已选 TIF 挂到 `tif_file` 触发精修；`history/files` 以 JSON 字符串提交，
-  由 `apps/llm/serializers.py:JsonListField` 还原（兼容原生 list 的 JSON 客户端）。
+  自动把已选 TIF 挂到 `tif_file` 触发精修（**受"算法区域精修"开关控制**）；`history/files`
+  以 JSON 字符串提交，由 `apps/llm/serializers.py:JsonListField` 还原（兼容原生 list 的 JSON 客户端）。
+
+**前端"算法区域精修"节点（`frontend/src/workflow/nodes/RefineNode.vue`）**：
+- 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM bbox 精修开关，
+  **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.bboxRefineEnabled`）。
+- 开关关闭 → `AiChatNode.send()` 不传 `tif_file` → 后端不触发精修，直接执行。
+- 开关开启 → 精修结果在节点内展示 orig→refined + 置信度；`store.submit()` 执行前若
+  精修待确认（`store.refineConfirmed=false`），弹 ElMessageBox 三分支：
+  **确认使用精修框**（用 refined 执行）/ **放弃精修，用原框**（回退 `orig_bbox` 继续）/
+  **关闭取消执行**；`ref.skipped` / `ref.degraded` / `refined==orig` 时无有效精修，按粗框
+  继续（熔断精神，不阻断）。
+- 执行前门控：开关开启 + 已上传 TIF + 本次会话未做过对话解析（`bboxRefinement` 与
+  `parseResult` 均为空）时点"开始执行" → 提示先到对话节点描述需求，不执行。
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
   原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
   预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `BBOX_REFINE_*`。

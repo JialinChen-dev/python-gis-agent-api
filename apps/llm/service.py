@@ -480,16 +480,33 @@ def _rag_search(message):
 
 
 # ---------------- bbox 精细修正 ----------------
+def _coarse_bbox_from_result(result) -> str:
+    """取解析结果的粗 bbox（字符串 minlon,minlat,maxlon,maxlat）。
+
+    优先 LLM 在 extract_params 输出的 params.bbox；缺失时回退 lookup_region
+    地名库命中的 region[0].bbox（列表 → 逗号分隔字符串）。无粗框返回 None。
+    """
+    params = result.get("params") or {}
+    coarse = params.get("bbox")
+    if coarse:
+        return str(coarse)
+    region = result.get("region") or []
+    if region and region[0].get("bbox"):
+        return ",".join(str(v) for v in region[0]["bbox"])
+    return None
+
+
 def _apply_bbox_refinement(result, tif_path, message):
     """解析结果带粗 bbox 且有 TIF 原图时，调用 VLM bbox 精修并写回 params。
 
     精修失败/无 bbox/未选择模块 → 返回带 skipped 标记的补丁；绝不抛异常。
     """
     module = result.get("module")
-    params = result.get("params") or {}
-    coarse = params.get("bbox")
+    coarse = _coarse_bbox_from_result(result)
     if not module or not coarse:
-        return {"bbox_refinement": {"skipped": True, "reason": "无 bbox 或未选择模块"}}
+        reason = "未选择模块" if not module else "解析未产出粗 bbox（params.bbox 与 region.bbox 均为空）"
+        return {"bbox_refinement": {"skipped": True, "reason": reason}}
+    params = result.get("params") or {}
     refinement = bbox_agent.refine_bbox(module, tif_path, coarse, message)
     refined = refinement.get("refined_bbox")
     if refined and refined != refinement.get("orig_bbox"):

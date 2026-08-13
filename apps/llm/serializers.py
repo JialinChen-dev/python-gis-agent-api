@@ -120,20 +120,36 @@ class ParseRequestSerializer(serializers.Serializer):
 
 
 class RefineBboxRequestSerializer(serializers.Serializer):
-    """VLM bbox 精修专用端点：上传 TIF + 粗 bbox，按模块目标特征重跑精修（可带补充指令）。"""
+    """矢量面精修专用端点：上传 TIF + 模块/区域，重跑 VLM 参照矢量面精修（可带补充指令）。
+
+    前端确认弹窗"补充指令重新精修"调用此端点；bbox 仅作轻量参考（非 VLM 像素精修目标）。
+    """
 
     tif_file = serializers.FileField(
-        help_text="TIF 原图（multipart 上传，供 VLM 像素级核对）",
+        help_text="TIF 原图（multipart 上传，供 VLM 看影像判断漏加/多余）",
     )
     module = serializers.CharField(
         help_text="算法模块 key（须在 MODULE_MAP 中）",
     )
+    province = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="省份/区域（用于查询参照矢量面）",
+    )
+    area_name = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="区域名称",
+    )
     bbox = serializers.CharField(
-        help_text="粗 bbox：minlon,minlat,maxlon,maxlat（EPSG:4326，逗号分隔）",
+        required=False, allow_blank=True, allow_null=True,
+        help_text="bbox：minlon,minlat,maxlon,maxlat（EPSG:4326，逗号分隔），仅作范围参考",
+    )
+    ref_polygons = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="原始参照面 GeoJSON FeatureCollection 字符串（可选，不传则查 PG）",
     )
     instruction = serializers.CharField(
         required=False, allow_blank=True, allow_null=True,
-        help_text='补充指令，如"向东扩大，包含整片水域"；留空则按模块目标特征精修',
+        help_text='补充指令，如"西北角那片水体漏标了，加上"；留空则按模块目标特征精修',
     )
 
     allowed_extensions = [".tif", ".tiff"]
@@ -149,7 +165,9 @@ class RefineBboxRequestSerializer(serializers.Serializer):
         return value
 
     def validate_bbox(self, value):
-        if not self.BBOX_RE.match(value or ""):
+        if not value:
+            return None
+        if not self.BBOX_RE.match(value):
             raise serializers.ValidationError(
                 "bbox 需为 minlon,minlat,maxlon,maxlat（EPSG:4326，逗号分隔）"
             )
@@ -160,7 +178,7 @@ class RefineBboxRequestSerializer(serializers.Serializer):
             return None
         name = (getattr(value, "name", "") or "").lower()
         if not any(name.endswith(ext) for ext in self.allowed_extensions):
-            raise serializers.ValidationError("bbox 精修仅支持 TIF 文件")
+            raise serializers.ValidationError("矢量面精修仅支持 TIF 文件")
         return value
 
 

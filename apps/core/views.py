@@ -131,6 +131,44 @@ class BaseViewSet(viewsets.GenericViewSet):
         from django.http import HttpResponse
         return HttpResponse(jpeg, content_type="image/jpeg")
 
+    @action(detail=False, methods=["post"], url_path="preview")
+    def upload_preview(self, request):
+        """上传单个 TIF → 降采样 JPEG data URL + 地理 bounds（供前端叠加渲染）。
+
+        前端 ResultViewer 提交前预览调用（uploadPreview）：需影像 4326 范围 + 像素尺寸，
+        才能把 bbox/精修矢量面叠加到影像上。返回 {url, bounds, width, height, ref}。
+        """
+        import base64 as _b64
+
+        file = request.FILES.get("file")
+        if file is None:
+            raise ValidationError("缺少 file 字段")
+        upload = Path(settings.MEDIA_ROOT) / "preview" / f"{timezone.now().timestamp():.0f}_{file.name}"
+        upload.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(upload, "wb") as buf:
+                for chunk in file.chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            from apps.core.raster import render_thumbnail, tif_bounds_4326
+            jpeg = render_thumbnail(str(upload))
+            if jpeg is None:
+                raise ValidationError("无法生成预览缩略图")
+            bounds = tif_bounds_4326(str(upload))
+            if bounds is None:
+                raise ValidationError("无法读取影像地理范围")
+            import rasterio
+            with rasterio.open(upload) as src:
+                width, height = src.width, src.height
+            return Response({
+                "url": f"data:image/jpeg;base64,{_b64.b64encode(jpeg).decode()}",
+                "bounds": bounds,  # [minlon, minlat, maxlon, maxlat]
+                "width": width,
+                "height": height,
+                "ref": str(upload),
+            })
+        finally:
+            shutil.rmtree(upload.parent, ignore_errors=True)
+
     @action(detail=False, methods=["post"])
     def cleanup(self, request):
         cutoff = timezone.now() - timezone.timedelta(minutes=settings.TEMP_TTL_MINUTES)

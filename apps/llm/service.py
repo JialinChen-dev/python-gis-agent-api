@@ -22,6 +22,8 @@ from django.db import transaction
 from rest_framework import serializers as drf_serializers
 from rest_framework.exceptions import ValidationError
 
+from apps.core.ref_vector import REF_MODEL_TYPES, query_ref_vector
+
 from . import bbox_agent, classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
 from .llm_client import chat_completion
@@ -567,7 +569,7 @@ def _rag_search(message):
     return hits, notice
 
 
-# ---------------- bbox 精细修正 ----------------
+# ---------------- 矢量面精修 + 轻量 bbox 判断 ----------------
 def _coarse_bbox_from_result(result) -> str:
     """取解析结果的粗 bbox（字符串 minlon,minlat,maxlon,maxlat）。
 
@@ -584,26 +586,75 @@ def _coarse_bbox_from_result(result) -> str:
     return None
 
 
-def _apply_bbox_refinement(result, tif_path, message):
-    """解析结果带粗 bbox 且有 TIF 原图时，调用 VLM bbox 精修并写回 params。
+def _check_bbox(result, tif_path):
+    """轻量 bbox 本地判断（零 VLM）：有效性 + 与影像相交。
 
-    精修失败/无 bbox/未选择模块 → 返回带 skipped 标记的补丁；绝不抛异常。
+    bbox 裁剪只需判断是否符合用户描述并决策，不跑 VLM 像素精修。
+    返回 {valid, reason, bbox}。
+    """
+    coarse = _coarse_bbox_from_result(result)
+    if not coarse:
+        return {"valid": False, "reason": "解析未产出 bbox，将按全幅处理", "bbox": None}
+    parts = [p.strip() for p in str(coarse).split(",")]
+    try:
+        w, s, e, n = (float(p) for p in parts)
+    except (TypeError, ValueError):
+        return {"valid": False, "reason": "bbox 格式非法（需 minlon,minlat,maxlon,maxlat）", "bbox": coarse}
+    if not (-180 <= w <= 180 and -180 <= e <= 180 and -90 <= s <= 90 and -90 <= n <= 90):
+        return {"valid": False, "reason": "bbox 经纬度越界", "bbox": coarse}
+    if w >= e or s >= n:
+        return {"valid": False, "reason": "bbox 范围倒置（min>=max）", "bbox": coarse}
+    # 与影像范围相交校验（可选，影像无 CRS 时跳过）
+    try:
+        from apps.core.raster import tif_bounds_4326
+        tb = tif_bounds_4326(str(tif_path))
+        if tb and not (w < tb[2] and e > tb[0] and s < tb[3] and n > tb[1]):
+            return {"valid": False, "reason": "bbox 与影像范围不相交", "bbox": coarse}
+    except Exception:  # noqa: BLE001 —— 影像范围校验失败不阻断
+        pass
+    return {"valid": True, "reason": "bbox 校验通过，可按此范围裁剪", "bbox": coarse}
+
+
+def _apply_vector_refinement(result, tif_path, message):
+    """解析出模块+区域且带 TIF 原图时：轻量校验 bbox + VLM 精修参照矢量面。
+
+    - bbox 仅做本地判断（零 VLM token），写回 data["bbox_check"]；
+    - 参照矢量面（s_features/common_user_vectors）由 refine_vector 判断漏加/多余并增删，
+      写回 data["vector_refinement"]（orig/refined GeoJSON + confidence）；
+    - 无模块/无参照/精修失败 → vector_refinement.skipped；绝不抛异常。
     """
     module = result.get("module")
-    coarse = _coarse_bbox_from_result(result)
-    if not module or not coarse:
-        reason = "未选择模块" if not module else "解析未产出粗 bbox（params.bbox 与 region.bbox 均为空）"
-        return {"bbox_refinement": {"skipped": True, "reason": reason}}
     params = result.get("params") or {}
-    refinement = bbox_agent.refine_bbox(module, tif_path, coarse, message)
-    refined = refinement.get("refined_bbox")
-    if refined and refined != refinement.get("orig_bbox"):
-        params = dict(params)
-        params["bbox"] = refined
-        result = dict(result)
-        result["params"] = params
     data = dict(result)
-    data["bbox_refinement"] = refinement
+    data["bbox_check"] = _check_bbox(result, tif_path)
+
+    if not module:
+        return _with_vector_skipped(data, "未选择模块")
+    model_type = REF_MODEL_TYPES.get(module)
+    if not model_type:
+        return _with_vector_skipped(data, f"模块 {module} 无 PG 参照矢量面，跳过精修")
+
+    province = str(params.get("province") or params.get("areaname") or params.get("name") or "").strip() or None
+    area_name = str(params.get("area_name") or params.get("areaname") or "").strip() or None
+    try:
+        ref_gdf = query_ref_vector(model_type, province, area_name, tif_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ref_vector 查询失败已跳过: %s", exc)
+        return _with_vector_skipped(data, f"参照矢量面查询失败：{exc}")
+
+    try:
+        refinement = bbox_agent.refine_vector(module, tif_path, ref_gdf, message)
+        data["vector_refinement"] = refinement
+    except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
+        logger.warning("vector refine 失败已跳过: %s", exc)
+        data["vector_refinement"] = {
+            "skipped": True, "reason": f"VLM 矢量面精修失败：{exc}",
+        }
+    return data
+
+
+def _with_vector_skipped(data, reason):
+    data["vector_refinement"] = {"skipped": True, "reason": reason}
     return data
 
 
@@ -702,12 +753,12 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
                 prev_module=prev_module, prev_params=prev_params,
             )
             data = dict(result)
-            # bbox 精细修正（VLM 主导）：解析出粗 bbox 且带 TIF 原图时触发
-            if getattr(settings, "BBOX_REFINE_ENABLED", True) and tif_path:
+            # 参照矢量面精修（VLM 判断漏加/多余）+ 轻量 bbox 判断：带 TIF 原图时触发
+            if getattr(settings, "VECTOR_REFINE_ENABLED", True) and tif_path:
                 try:
-                    data.update(_apply_bbox_refinement(result, tif_path, message))
+                    data.update(_apply_vector_refinement(result, tif_path, message))
                 except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
-                    logger.warning("bbox refine 失败已跳过: %s", exc)
+                    logger.warning("vector refine 失败已跳过: %s", exc)
             data["mode"] = "parse"
             text = build_result_text(data, prev_params=prev_params)
 

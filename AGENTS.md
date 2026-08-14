@@ -80,12 +80,19 @@
 覆盖 7 个参照模块（leg_ena / forest_land_optics / leg_occupy_land / leg_tsm /
 clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精修**，仅本地轻量判断。
 
-- `apps/llm/bbox_agent.py` — `refine_vector(module, tif_path, ref_gdf_4326, intent_text)`：
+- `apps/llm/bbox_agent.py` — **自包含「矢量面精修 skill」**，入口 `refine_vector(module, tif_path,
+  ref_gdf_4326, intent_text)`：
   VLM 看影像 + 参照面叠加渲染图（`apps/core/raster.py:render_overlay_polygon`），判断参照面
   是否**漏加**（实际存在但未标的目标特征面）或**多余**（误识别/无关区域），用语义工具增删——
   `add_feature(bbox)` / `remove_feature(index)` / `finalize_polygon`。**面集由本机维护**，
   几何由 `measure_feature_region` 像素检测生成，VLM 只回传工具调用（绝不让 VLM 回显数千坐标，
-  避免撑爆 260096 token 上限）。任何失败/超时/超步 → 熔断回退原参照面（红线#2）。
+  避免撑爆 260096 token 上限）。**强制工具**：精修模型用 `VECTOR_REFINE_MODEL`（默认
+  `qwen3-vl-plus`，独立于预检 flash；`qwen-vl-max` 会把工具当文本返回，禁用），每轮
+  `tool_choice=VECTOR_REFINE_FORCE_TOOL_CHOICE`（默认 `"required"`）必调工具，末轮改用指定
+  `finalize_polygon` 的 tool_choice 兜底收敛，循环直到模型调 finalize 或耗尽
+  `VECTOR_REFINE_MAX_STEPS`（默认 10）；provider 拒收 required/指定函数时降级 `"auto"` 重试一次。
+  `VECTOR_REFINE_MAX_TOKENS`（默认 4096）为精修路径独立 token 预算。任何失败/超时/超步 →
+  熔断回退原参照面（红线#2）。
 - `apps/core/ref_vector.py` — `query_ref_vector(model_type, province, area_name, tif_path)`：
   从 PostGIS `s_features` + `common_user_vectors` 按 model_type + province/name + ST_Intersects
   （影像范围）过滤返回 4326 GDF；`refine_vector_to_gdf` 解析任务级精修面 GeoJSON；
@@ -104,8 +111,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM 参照矢量面精修开关，
   **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.vectorRefineEnabled`）。
 - 开关关闭 → `AiChatNode.send()` 不传 `tif_file` → 后端不触发精修，直接执行。
+- **自动启动（skill）**：开关开启 + 已上传 TIF + 模块已锁 + 参数含 `province`/`area_name` 且
+  本轮尚无 `vectorRefinement` 时，RefineNode 的 `watch` → `store.maybeAutoRefine()` 自动调
+  `/api/v1/llm/bbox_refine` 启动精修（800ms 防抖 + `refiningRefine` 去重，失败静默不阻断），
+  结果写回 `store.vectorRefinement`，节点显示「自动精修中」。无需先做对话解析。
 - 开关开启 → 节点内展示 原面→精修面 面数 + 置信度 + **影像+红面叠加预览图（orig_render/
-  refined_render 并排）**；`store.submit()` 执行前**只要本轮有
+  refined_render 并排，降级也展示）**；`store.submit()` 执行前**只要本轮有
   `vector_refinement`（无论 skipped/degraded/无变化）一律弹窗**（`RefineConfirmDialog.vue`，
   `store.askRefineDecision`/`settleRefineDecision` Promise 桥接）：
   - 展示 原面→精修面 面数 + 置信度 + bbox_check 状态 + **两张红面叠加预览图并排对比**；
@@ -120,7 +131,10 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
   原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
   预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `VECTOR_REFINE_*`。
-- 关键配置：`VECTOR_REFINE_MAX_STEPS`（默认 6，工具循环轮数上限）、
+- 关键配置：`VECTOR_REFINE_MODEL`（默认 `qwen3-vl-plus`，精修路径独立模型）、
+  `VECTOR_REFINE_FORCE_TOOL_CHOICE`（默认 `required`，每轮强制调工具 + 末轮指定 finalize 收敛）、
+  `VECTOR_REFINE_MAX_TOKENS`（默认 4096，精修独立 token 预算）、
+  `VECTOR_REFINE_MAX_STEPS`（默认 10，工具循环轮数上限）、
   `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长）、
   `VECTOR_REFINE_PREVIEW_SIDE`（1024，前端决策预览图边长）、`VECTOR_REFINE_CACHE_TTL`（3600）。
   `LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen

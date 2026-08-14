@@ -390,12 +390,23 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         ]
         tools = _vector_tools()
         finalized = False
+        last_vlm_text = ""  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
         for _ in range(max_steps):
             steps += 1
             msg = vision.vision_chat(messages, tools=tools)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                break  # 无工具调用 → 未收敛，回退原参照面
+                # 诊断：记录 VLM 纯文本返回内容（截断），避免对「未提交」原因抓瞎
+                text = (msg.get("content") or "").strip()[:200]
+                if not text:
+                    text = f"（无文本，message 键={sorted(msg.keys())}）"
+                last_vlm_text = text
+                # 兜底重试：VLM 只返回文本而未调工具时，追加提示再给机会（受 max_steps 限制）
+                messages.append({
+                    "role": "user",
+                    "content": "请直接调用 finalize_polygon 工具提交最终面集并结束流程，不要只返回文本。",
+                })
+                continue
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 name = fn.get("name") or ""
@@ -431,8 +442,9 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         orig_render = _render_preview_dataurl(tif_path, orig_polys)
         refined_render = _render_preview_dataurl(tif_path, polys)
         if not finalized:
+            detail = f"（第{steps}轮仍仅返回文本：{last_vlm_text}）" if last_vlm_text else ""
             return _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=True,
-                                  reason="VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）",
+                                  reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
                                   orig_render=orig_render, refined_render=refined_render)
         result = _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=False,
                                 orig_render=orig_render, refined_render=refined_render)

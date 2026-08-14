@@ -20,9 +20,11 @@ const confText = computed(() => {
   return { high: '置信度高', medium: '置信度中', low: '置信度低' }[c] || ''
 })
 
+// 降级也返回 ref：让「精修结果」区（面数 + 预览图 + 置信度）在降级时仍可展示对比，
+// 仅 skipped（无面/未触发精修，无渲染图）隐藏；状态标签仍由 status 指示「精修降级」
 const result = computed(() => {
   const ref = store.vectorRefinement
-  if (!store.vectorRefineEnabled || !ref || ref.skipped || ref.degraded) return null
+  if (!store.vectorRefineEnabled || !ref || ref.skipped) return null
   return ref
 })
 

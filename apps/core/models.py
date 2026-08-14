@@ -80,17 +80,11 @@ class TaskResult(models.Model):
 
                     elif path.endswith((".tif", ".tiff")):
                         if os.path.getsize(path) < 50 * 1024 * 1024:
-                            from osgeo import gdal
-                            render_png = path + ".render.png"
-                            ds = gdal.Translate(render_png, path, format="PNG", width=1024, height=0)
-                            ds = None
-                            if os.path.isfile(render_png):
-                                with open(render_png, "rb") as f:
-                                    png_data = f.read()
-                                os.remove(render_png)
-                                if png_data:
-                                    b64 = base64.b64encode(png_data).decode()
-                                    render_data[key] = f"data:image/png;base64,{b64}"
+                            from apps.core.raster import render_thumbnail
+                            jpeg = render_thumbnail(path, max_dim=1024)
+                            if jpeg:
+                                b64 = base64.b64encode(jpeg).decode()
+                                render_data[key] = f"data:image/jpeg;base64,{b64}"
 
                     elif path.endswith(".shp"):
                         for ext in (".geojson", ".json"):

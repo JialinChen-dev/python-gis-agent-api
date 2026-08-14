@@ -83,8 +83,14 @@ async function decodeTiff(file) {
   const tiff = UTIF.decode(buf)
   if (!tiff.length) throw new Error('empty tiff')
   UTIF.decodeImage(buf, tiff[0])
-  const rgba = UTIF.toRGBA8(tiff[0])
-  const { width: w, height: h } = tiff[0]
+  const ifd = tiff[0]
+  const smpls = ifd.t277?.[0] || (ifd.t258 ? ifd.t258.length : 3)
+  const photo = ifd.t262?.[0]
+  // 多波段（≥3）且未标注 RGB 存储顺序的影像（S2/L8/GF 等多光谱产品），
+  // UTIF 无法可靠还原真彩色（GF 按 B,G,R 存储），统一走服务端渲染避免偏蓝
+  if (smpls >= 3 && photo !== 2) throw new Error('multispectral band order')
+  const rgba = UTIF.toRGBA8(ifd)
+  const { width: w, height: h } = ifd
   if (!w || !h) throw new Error('bad size')
   const scale = Math.min(1, MAX_PREVIEW_PX / w, MAX_PREVIEW_PX / h)
   const canvas = document.createElement('canvas')
@@ -122,17 +128,23 @@ async function rebuildInputFrames() {
         px = 0
       }
       if (px && px <= MAX_CLIENT_PIXELS) {
+        let src = null
         try {
-          const src = await decodeTiff(raw)
+          src = await decodeTiff(raw)
+        } catch {
+          src = null
+        }
+        if (src) {
           entry = { key: `in:${i}`, name: raw.name, src, kind: 'image', group: 'input' }
           frameCache.set(raw.name, { size: raw.size, entry })
           if (frameCache.size > 40) frameCache.delete(frameCache.keys().next().value)
-          out.push(entry)
-          if (seq === rebuildSeq) inputFrames.value = [...out]
-          continue
-        } catch {
-          entry = { key: `in:${i}`, name: raw.name, kind: 'err', group: 'input', failed: true, reason: 'decode' }
+        } else {
+          // 客户端解码失败（多光谱/格式不支持）→ 回退服务端缩略图
+          entry = buildBigEntry(i, files[i], raw)
         }
+        out.push(entry)
+        if (seq === rebuildSeq) inputFrames.value = [...out]
+        continue
       } else {
         entry = buildBigEntry(i, files[i], raw)
       }

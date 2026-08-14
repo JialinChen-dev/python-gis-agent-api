@@ -3,8 +3,10 @@ import io
 import numpy as np
 import rasterio
 from PIL import Image
-from rasterio.enums import Resampling
+from rasterio.enums import ColorInterp, Resampling
 from rasterio.warp import transform_bounds
+
+from .spectral import get_spectral_bands
 
 
 def clip_tif_to_bbox_4326(src_path, out_path, bbox_4326):
@@ -65,10 +67,56 @@ def tif_bounds_wkt_4326(tif_path):
     return f"POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))"
 
 
+def _pick_rgb_band_idx(src):
+    """按 R,G,B 顺序返回要渲染的 1-based 波段号元组。
+
+    - 影像前 3 波段标注为 R,G,B（普通照片/RGB TIF）→ 保持 1,2,3 原序
+    - 多光谱影像按传感器映射取真彩色波段（S2/Landsat: 4,3,2；GF: 3,2,1），
+      避免把 B1/B2/B3（蓝系波段）当作 RGB 导致整图偏蓝
+    - 波段数不足 3 或未知 → 回退 (1,2,3)[:count]，由调用方灰度复制
+    """
+    count = src.count
+    if count < 3:
+        return tuple(range(1, count + 1))
+    try:
+        if tuple(src.colorinterp[:3]) == (ColorInterp.red, ColorInterp.green, ColorInterp.blue):
+            return (1, 2, 3)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        bands = get_spectral_bands(count)
+    except ValueError:
+        return (1, 2, 3)
+    idx = (bands.get("red"), bands.get("green"), bands.get("blue"))
+    if all(idx):
+        return tuple(idx)
+    return (1, 2, 3)
+
+
+def _percentile_stretch(data, nodata):
+    """逐波段 2%~98% 百分位拉伸为 0~1 float32；全无效/零动态返回 None。
+
+    逐波段独立拉伸保留各波段相对动态，避免跨波段合并拉伸压扁色差导致偏色。
+    """
+    if nodata is not None:
+        data = np.where(data == nodata, np.nan, data)
+    data = data.astype("float32")
+    p2 = np.nanpercentile(data, 2, axis=(1, 2), keepdims=True)
+    p98 = np.nanpercentile(data, 98, axis=(1, 2), keepdims=True)
+    if (
+        not np.isfinite(p2).all()
+        or not np.isfinite(p98).all()
+        or ((p98 - p2) < 1e-9).any()
+    ):
+        return None
+    data = np.clip((data - p2) / (p98 - p2), 0, 1)
+    return np.nan_to_num(data, nan=0.0)
+
+
 def _render_rgb_jpeg(src, max_dim):
     """从已打开的 rasterio dataset 生成 JPEG 缩略图。
 
-    窗口化降采样 + 2%~98% 百分位拉伸，内存有界（out_shape 走分块读取/overview，
+    窗口化降采样 + 逐波段 2%~98% 百分位拉伸，内存有界（out_shape 走分块读取/overview，
     不会整幅解码进内存）。失败（全无效值/编码错误）返回 None。
     """
     x, y = src.width, src.height
@@ -77,21 +125,15 @@ def _render_rgb_jpeg(src, max_dim):
     scale = min(1.0, max_dim / max(x, y))
     tw = max(1, round(x * scale))
     th = max(1, round(y * scale))
-    band_idx = (1, 2, 3)[: min(src.count, 3)]
+    band_idx = _pick_rgb_band_idx(src)
     arr = src.read(
         band_idx,
         out_shape=(len(band_idx), th, tw),
         resampling=Resampling.average,
     )
-    data = arr.astype("float32")
-    if src.nodata is not None:
-        data = np.where(data == src.nodata, np.nan, data)
-    p2 = np.nanpercentile(data, 2)
-    p98 = np.nanpercentile(data, 98)
-    if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
+    data = _percentile_stretch(arr, src.nodata)
+    if data is None:
         return None
-    data = np.clip((data - p2) / (p98 - p2), 0, 1)
-    data = np.nan_to_num(data, nan=0.0)
     rgb = (data * 255).astype("uint8")
     if rgb.shape[0] < 3:
         rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]
@@ -103,7 +145,7 @@ def _render_rgb_jpeg(src, max_dim):
 
 
 def render_thumbnail(src_path, max_dim=1200):
-    """读取影像生成 JPEG 缩略图字节流（窗口化降采样 + 2%~98% 百分位拉伸，内存有界）。
+    """读取影像生成 JPEG 缩略图字节流（窗口化降采样 + 逐波段 2%~98% 百分位拉伸，内存有界）。
 
     大图安全：rasterio 的 out_shape 降采样走分块读取/overview，不会整幅解码进内存。
     失败（无法打开/全无效值/编码错误）返回 None。
@@ -122,8 +164,6 @@ def _render_base(src_path, max_dim):
     内部实现降采样/百分位拉伸渲染管线；失败返回 None。
     """
     try:
-        import numpy as np
-
         with rasterio.open(src_path) as src:
             if src.crs is None:
                 return None
@@ -133,21 +173,15 @@ def _render_base(src_path, max_dim):
             scale = min(1.0, max_dim / max(x, y))
             tw = max(1, round(x * scale))
             th = max(1, round(y * scale))
-            band_idx = (1, 2, 3)[: min(src.count, 3)]
+            band_idx = _pick_rgb_band_idx(src)
             arr = src.read(
                 band_idx,
                 out_shape=(len(band_idx), th, tw),
                 resampling=Resampling.average,
             )
-            data = arr.astype("float32")
-            if src.nodata is not None:
-                data = np.where(data == src.nodata, np.nan, data)
-            p2 = np.nanpercentile(data, 2)
-            p98 = np.nanpercentile(data, 98)
-            if not np.isfinite(p2) or not np.isfinite(p98) or p98 - p2 < 1e-9:
+            data = _percentile_stretch(arr, src.nodata)
+            if data is None:
                 return None
-            data = np.clip((data - p2) / (p98 - p2), 0, 1)
-            data = np.nan_to_num(data, nan=0.0)
             rgb = (data * 255).astype("uint8")
             if rgb.shape[0] < 3:
                 rgb = np.repeat(rgb, 3 // rgb.shape[0] + 1, axis=0)[:3]

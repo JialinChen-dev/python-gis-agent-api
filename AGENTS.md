@@ -43,6 +43,7 @@
 - 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
 - **`ref` 用于 file_refs 免二次上传**：前端 `store.submit()` 对预览过的大文件把 `__previewRef` 放入 `file_refs` multipart 字段提交 `process`，后端 `BaseProcessSerializer.validate_file_refs` 校验路径必须在 `MEDIA_ROOT/preview/` 目录内（防任意文件读取），`_save_files` 把 ref 落盘文件**复制进任务 uploads 目录**与 `input_files` 统一生命周期（`input_files` 与 `file_refs` 至少提供其一）
 - 预览落盘文件成功保留、失败即删；未消费的过期预览文件由 `cleanup` 端点按 `TEMP_TTL_MINUTES` 统一清理
+- **渲染真彩色波段选择（防偏蓝）**：`apps/core/raster.py:_pick_rgb_band_idx` 决定渲染波段——前 3 波段 colorinterp 标注 R,G,B（普通照片/RGB TIF）→ 保持 1,2,3；多光谱影像按 `get_spectral_bands` 取 `[red, green, blue]`（S2/Landsat→4,3,2，GF→3,2,1），未知回退 1,2,3；拉伸为**逐波段独立 2%~98% 百分位**（`_percentile_stretch`，跨波段合并拉伸会压扁色差加重偏蓝）。任务结果 TIF→JPEG base64 渲染（`models.py` to_dict）与 `render_overlay_polygon` 底图共用同一管线；前端 `ResultViewer.vue:decodeTiff` 对 3/4 波段且无 RGB photometric 标注（t262≠2）的影像不做客户端解码（GF 按 B,G,R 存储会偏蓝），解码失败统一回退服务端缩略图
 
 ## API 约定
 

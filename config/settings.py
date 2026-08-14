@@ -236,7 +236,15 @@ PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
 # 算法计算前的参照矢量面（s_features/common_user_vectors）由 VLM 判断漏加/多余并
 # 增删（几何由本机 measure_feature_region 生成）；bbox 仅做本地轻量判断，不做 VLM 像素精修。
 VECTOR_REFINE_ENABLED = os.environ.get("VECTOR_REFINE_ENABLED", "true").lower() in ("1", "true", "yes")
-VECTOR_REFINE_MAX_STEPS = int(os.environ.get("VECTOR_REFINE_MAX_STEPS", "6"))
+# 精修路径独立模型：预检用 qwen3-vl-flash（便宜），精修用更强的 qwen3-vl-plus（看图+多轮工具推理更可靠）。
+# 探针结论：qwen-vl-max 会把工具调用当成文本返回（正是「未提交 finalize_polygon」病源），禁用。
+VECTOR_REFINE_MODEL = os.environ.get("VECTOR_REFINE_MODEL", "qwen3-vl-plus")
+# 强制每轮必须调工具（provider 支持 required；qwen-vl-max 除外）。仅保证"必调工具"，不保证调 finalize——
+# 末轮由 bbox_agent 用指定 finalize_polygon 的 tool_choice 兜底收敛。
+VECTOR_REFINE_FORCE_TOOL_CHOICE = os.environ.get("VECTOR_REFINE_FORCE_TOOL_CHOICE", "required")
+# 精修路径独立 token 预算（tool call 的 arguments + 每轮回灌摘要需要更多；预检不受影响）
+VECTOR_REFINE_MAX_TOKENS = int(os.environ.get("VECTOR_REFINE_MAX_TOKENS", "4096"))
+VECTOR_REFINE_MAX_STEPS = int(os.environ.get("VECTOR_REFINE_MAX_STEPS", "10"))
 VECTOR_REFINE_MAX_RENDER_SIDE = int(os.environ.get("VECTOR_REFINE_MAX_RENDER_SIDE", "2048"))
 VECTOR_REFINE_CACHE_TTL = int(os.environ.get("VECTOR_REFINE_CACHE_TTL", "3600"))
 # 前端确认弹窗/节点的 影像+红面叠加 预览图边长（orig_render/refined_render 单独渲染，

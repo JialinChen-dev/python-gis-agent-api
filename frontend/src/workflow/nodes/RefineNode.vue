@@ -1,15 +1,32 @@
 <script setup>
-import { computed } from 'vue'
-import { store, setVectorRefineEnabled } from '../../store'
+import { computed, watch } from 'vue'
+import { store, setVectorRefineEnabled, maybeAutoRefine } from '../../store'
 
 defineProps({ step: { type: Number, required: true } })
+
+// 参数（module/province/area_name）与 TIF 就绪后自动启动精修 skill（去重/防抖在 store 内）
+watch(
+  () => [
+    store.vectorRefineEnabled,
+    store.uploadReady,
+    store.moduleLocked,
+    store.vectorRefinement,
+    store.params.province,
+    store.params.area_name,
+    store.params.areaname,
+    store.params.name,
+  ],
+  () => maybeAutoRefine(),
+  { immediate: true },
+)
 
 const status = computed(() => {
   if (!store.vectorRefineEnabled) {
     return { type: 'info', text: '已关闭' }
   }
+  if (store.refiningRefine) return { type: 'info', text: '自动精修中' }
   const ref = store.vectorRefinement
-  if (!ref) return { type: 'info', text: '待 AI 解析触发' }
+  if (!ref) return { type: 'info', text: '待参数/图像就绪' }
   if (ref.skipped) return { type: 'info', text: '精修不可用' }
   if (ref.degraded) return { type: 'warning', text: '精修降级' }
   return { type: 'success', text: '精修完成' }

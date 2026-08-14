@@ -70,6 +70,16 @@ function polyCount(geojson) {
           <span class="poly-key">精修</span>
           <code class="poly-val refined">{{ polyCount(result.refined_polygons) }} 个面</code>
         </div>
+        <div class="render-row" v-if="result.orig_render || result.refined_render">
+          <div class="render-col" v-if="result.orig_render">
+            <img :src="result.orig_render" class="render-img" alt="原面叠加图" />
+            <div class="render-caption">原面 {{ polyCount(result.orig_polygons) }} 面</div>
+          </div>
+          <div class="render-col" v-if="result.refined_render">
+            <img :src="result.refined_render" class="render-img" alt="精修面叠加图" />
+            <div class="render-caption">精修 {{ polyCount(result.refined_polygons) }} 面</div>
+          </div>
+        </div>
         <div v-if="confText" class="refine-conf">{{ confText }}</div>
         <div v-if="!store.refineConfirmed" class="refine-pending">将在执行前弹窗确认精修结果</div>
         <div v-else class="refine-done">已确认精修结果，执行时将采用精修矢量面</div>
@@ -97,6 +107,17 @@ function polyCount(geojson) {
 }
 .poly-val.refined { color: var(--pine); border-color: var(--pine); }
 .refine-conf { color: var(--ink-2); font-size: 12px; }
+.render-row { display: flex; gap: 8px; margin-top: 8px; }
+.render-col { flex: 1; min-width: 0; }
+.render-img {
+  width: 100%;
+  max-height: 200px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.render-caption { font-size: 12px; color: var(--ink-2); text-align: center; margin-top: 4px; }
 .refine-pending { color: var(--ochre); font-size: 12px; }
 .refine-done { color: var(--pine); font-size: 12px; }
 :deep(.el-divider__text) { font-size: 12px; color: var(--ink-3); }

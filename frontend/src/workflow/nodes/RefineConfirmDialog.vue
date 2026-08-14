@@ -107,8 +107,18 @@ function onClose() {
             {{ polyCount(localRef.refined_polygons) }} 个面
           </code>
         </div>
+        <div class="render-row" v-if="localRef.orig_render || localRef.refined_render">
+          <div class="render-col" v-if="localRef.orig_render">
+            <img :src="localRef.orig_render" class="render-img" alt="原面叠加图" />
+            <div class="render-caption">原面 {{ polyCount(localRef.orig_polygons) }} 面</div>
+          </div>
+          <div class="render-col" v-if="localRef.refined_render">
+            <img :src="localRef.refined_render" class="render-img" alt="精修面叠加图" />
+            <div class="render-caption">精修 {{ polyCount(localRef.refined_polygons) }} 面</div>
+          </div>
+        </div>
         <div class="conf-line" v-if="confidenceText">{{ confidenceText }}</div>
-        <div class="tip-line">具体增删明细见精修区域渲染；可在下方补充指令微调</div>
+        <div class="tip-line">上方为影像+红面叠加图（红面为参照面）；可在下方补充指令微调</div>
       </div>
 
       <el-divider content-position="left">补充指令（可选）</el-divider>
@@ -163,6 +173,17 @@ function onClose() {
 .poly-val.changed { color: var(--pine); border-color: var(--pine); }
 .conf-line { margin-top: 8px; color: var(--ink-2); }
 .tip-line { color: var(--ink-3); font-size: 12px; margin-top: 6px; }
+.render-row { display: flex; gap: 8px; margin-top: 8px; }
+.render-col { flex: 1; min-width: 0; }
+.render-img {
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.render-caption { font-size: 12px; color: var(--ink-2); text-align: center; margin-top: 4px; }
 .instruct-row { display: flex; gap: 8px; margin-bottom: 16px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 :deep(.el-divider__text) { font-size: 12px; color: var(--ink-3); }

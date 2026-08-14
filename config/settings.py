@@ -217,10 +217,13 @@ LLM_TOKEN_LATIN_DIVISOR = float(os.environ.get("LLM_TOKEN_LATIN_DIVISOR", "4"))
 # 视觉 VLM（DashScope compatible-mode 多模态；方案 6.7.2 V1 档 qwen3-vl-flash）
 LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "qwen3-vl-flash")
 LLM_VISION_TIMEOUT = int(os.environ.get("LLM_VISION_TIMEOUT", "30"))
-LLM_VISION_MAX_TOKENS = int(os.environ.get("LLM_VISION_MAX_TOKENS", "512"))
+LLM_VISION_MAX_TOKENS = int(os.environ.get("LLM_VISION_MAX_TOKENS", "2048"))
 # 视觉链路独立 key/base_url（用户要求：VLM key 与 LLM 分开）；未设时回退 LLM_API_KEY/LLM_BASE_URL
 LLM_VISION_API_KEY = os.environ.get("LLM_VISION_API_KEY", "")
 LLM_VISION_BASE_URL = os.environ.get("LLM_VISION_BASE_URL", "")
+# 关闭 qwen 系列思维链：DashScope compatible-mode 支持顶层 enable_thinking=false，避免
+# reasoning_content 抢占 max_tokens 预算导致工具调用截断/未生成；非 qwen 模型不注入（见 vision.py）
+LLM_VISION_DISABLE_THINKING = os.environ.get("LLM_VISION_DISABLE_THINKING", "true").lower() in ("1", "true", "yes")
 # 预检判定阈值：云量 > 阈值 → reject + 推荐替代影像（方案 P0_A2 默认 60%）；条带评分 >= 阈值 → pass_with_flag
 PRECHECK_CLOUD_THRESHOLD = float(os.environ.get("PRECHECK_CLOUD_THRESHOLD", "60"))
 PRECHECK_STRIPE_THRESHOLD = float(os.environ.get("PRECHECK_STRIPE_THRESHOLD", "50"))
@@ -233,9 +236,12 @@ PRECHECK_MAX_IMAGE_SIDE = int(os.environ.get("PRECHECK_MAX_IMAGE_SIDE", "512"))
 # 算法计算前的参照矢量面（s_features/common_user_vectors）由 VLM 判断漏加/多余并
 # 增删（几何由本机 measure_feature_region 生成）；bbox 仅做本地轻量判断，不做 VLM 像素精修。
 VECTOR_REFINE_ENABLED = os.environ.get("VECTOR_REFINE_ENABLED", "true").lower() in ("1", "true", "yes")
-VECTOR_REFINE_MAX_STEPS = int(os.environ.get("VECTOR_REFINE_MAX_STEPS", "4"))
+VECTOR_REFINE_MAX_STEPS = int(os.environ.get("VECTOR_REFINE_MAX_STEPS", "6"))
 VECTOR_REFINE_MAX_RENDER_SIDE = int(os.environ.get("VECTOR_REFINE_MAX_RENDER_SIDE", "2048"))
 VECTOR_REFINE_CACHE_TTL = int(os.environ.get("VECTOR_REFINE_CACHE_TTL", "3600"))
+# 前端确认弹窗/节点的 影像+红面叠加 预览图边长（orig_render/refined_render 单独渲染，
+# 区别于 VLM 输入用的 MAX_RENDER_SIDE=2048，控制响应体积；越大越清晰但 base64 越大）
+VECTOR_REFINE_PREVIEW_SIDE = int(os.environ.get("VECTOR_REFINE_PREVIEW_SIDE", "1024"))
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

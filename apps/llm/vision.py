@@ -18,6 +18,20 @@ logger = logging.getLogger(__name__)
 _SYSTEM_PROMPT = "你是遥感影像质量评估专家，只输出 JSON。"
 
 
+def _should_disable_thinking(model):
+    """是否对当前视觉模型关 thinking：仅配置开启且模型名以 qwen 开头时注入 enable_thinking=false。
+
+    qwen3 系列默认可能输出 reasoning_content 抢占 max_tokens 预算，导致工具调用截断/未生成
+    （VLM 矢量面精修常见「未提交 finalize_polygon」根因）。非 qwen 模型（本地 vLLM/其它）不注入，
+    避免兼容服务因未知字段报错。
+    """
+    return bool(
+        getattr(settings, "LLM_VISION_DISABLE_THINKING", True)
+        and model
+        and str(model).lower().startswith("qwen")
+    )
+
+
 def _sanitize_tag_value(value, max_len=50) -> str:
     """清洗 TIF tag 值供 prompt 注入：去控制字符 + 截断。"""
     text = str(value)
@@ -71,6 +85,9 @@ def vision_chat(messages, *, timeout=None, temperature=0.01, max_tokens=None,
         "temperature": temperature,
         "max_tokens": max_tokens or settings.LLM_VISION_MAX_TOKENS,
     }
+    if _should_disable_thinking(payload["model"]):
+        # DashScope compatible-mode 顶层字段；避免 qwen3 思考模式耗尽输出预算不出工具调用
+        payload["enable_thinking"] = False
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice or "auto"

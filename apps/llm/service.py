@@ -660,6 +660,21 @@ def _with_vector_skipped(data, reason):
     return data
 
 
+def _persist_sanitized(data):
+    """持久化前剥离 vector_refinement 的 base64 预览图（响应保留、DB 精简）。
+
+    orig_render/refined_render 为 1024px JPEG base64，单张可达数百 KB；若随 data 落库
+    conversation_message.data（MySQL JSONField）会显著撑大库且恢复会话时全量回传。
+    返回浅拷贝，原 data 不变（HTTP 响应仍带预览）。
+    """
+    vr = data.get("vector_refinement")
+    if isinstance(vr, dict):
+        vr = {k: v for k, v in vr.items() if k not in ("orig_render", "refined_render")}
+    out = dict(data)
+    out["vector_refinement"] = vr
+    return out
+
+
 # ---------------- 主编排 ----------------
 def _classify_context(conversation_id) -> dict | None:
     """构建意图分类上下文：上一轮是否参数解析、已确认参数、最近消息。无会话返回 None。"""
@@ -766,7 +781,7 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
 
         asst_msg = ConversationMessage.objects.create(
             conversation=convo, role="assistant",
-            content=text, data=data, token_count=estimate_tokens(text),
+            content=text, data=_persist_sanitized(data), token_count=estimate_tokens(text),
         )
         if not convo.title:
             convo.title = user_content[:30]

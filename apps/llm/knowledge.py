@@ -61,6 +61,8 @@ def embed_texts(texts):
                 json={"model": settings.LLM_EMBEDDING_MODEL, "input": batch},
                 headers=headers,
                 timeout=settings.LLM_TIMEOUT,
+                # 直连 embedding API，不走系统代理（同 llm_client，见该处注释）
+                proxies={"http": None, "https": None},
             )
         except requests.RequestException as exc:
             raise EmbeddingUnavailable(f"embedding 请求失败：{exc}")

@@ -24,9 +24,9 @@ from rest_framework.exceptions import ValidationError
 
 from apps.core.ref_vector import REF_MODEL_TYPES, query_ref_vector
 
-from . import bbox_agent, classify, gazetteer, knowledge
+from . import bbox_agent, cancel, classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
-from .llm_client import chat_completion
+from .llm_client import LlmCancelled, chat_completion
 from .models import Conversation, ConversationMessage
 from .schemas import MODULES, MODULE_MAP, module_required_fields, module_schema
 
@@ -384,12 +384,13 @@ def _last_parse_result(convo):
 
 
 # ---------------- 工具循环（两种模式共用） ----------------
-def _run_tool_loop(messages, module, prev_module=None, prev_params=None):
+def _run_tool_loop(messages, module, prev_module=None, prev_params=None, cancel_check=None):
     """Function Calling 多轮循环（原 run_parse 主体）。
 
     messages 末元素约定为「当前 user 消息」；循环内追加 tool 往返。
     prev_module/prev_params：上一轮解析已确认的模块与参数，注入上下文供
     用户纠正/调整参数时继承未提及字段（增量修改，以最新一轮为准）。
+    cancel_check：可选取消回调，每轮 LLM 调用前检查，命中抛 LlmCancelled。
     返回结构化 result dict。
     """
     selected_module = module or prev_module or None
@@ -411,11 +412,13 @@ def _run_tool_loop(messages, module, prev_module=None, prev_params=None):
         messages.append(_prev_params_message(prev_module, prev_params))
 
     for _round in range(MAX_ROUNDS):
+        if cancel_check is not None and cancel_check():
+            raise LlmCancelled("用户已停止本轮对话")
         current_tools = list(tools)
         if selected_module:
             current_tools.append(_extract_params_tool(selected_module))
 
-        msg = chat_completion(messages, tools=current_tools)
+        msg = chat_completion(messages, tools=current_tools, cancel_check=cancel_check)
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
             break
@@ -617,13 +620,14 @@ def _check_bbox(result, tif_path):
     return {"valid": True, "reason": "bbox 校验通过，可按此范围裁剪", "bbox": coarse}
 
 
-def _apply_vector_refinement(result, tif_path, message):
+def _apply_vector_refinement(result, tif_path, message, cancel_check=None):
     """解析出模块+区域且带 TIF 原图时：轻量校验 bbox + VLM 精修参照矢量面。
 
     - bbox 仅做本地判断（零 VLM token），写回 data["bbox_check"]；
     - 参照矢量面（s_features/common_user_vectors）由 refine_vector 判断漏加/多余并增删，
       写回 data["vector_refinement"]（orig/refined GeoJSON + confidence）；
-    - 无模块/无参照/精修失败 → vector_refinement.skipped；绝不抛异常。
+    - 无模块/无参照/精修失败 → vector_refinement.skipped；绝不抛异常
+      （用户取消的 LlmCancelled 除外，上抛由视图转为 cancelled 响应）。
     """
     module = result.get("module")
     params = result.get("params") or {}
@@ -645,8 +649,12 @@ def _apply_vector_refinement(result, tif_path, message):
         return _with_vector_skipped(data, f"参照矢量面查询失败：{exc}")
 
     try:
-        refinement = bbox_agent.refine_vector(module, tif_path, ref_gdf, message)
+        refinement = bbox_agent.refine_vector(
+            module, tif_path, ref_gdf, message, cancel_check=cancel_check,
+        )
         data["vector_refinement"] = refinement
+    except LlmCancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
         logger.warning("vector refine 失败已跳过: %s", exc)
         data["vector_refinement"] = {
@@ -709,6 +717,8 @@ def run_parse(message: str, history=None, module=None, files=None, conversation_
     intent, classify_notice = classify.classify_intent(message, module, context=context)
     if not conversation_id:
         conversation_id = Conversation.objects.create().id
+    # 清理上一轮遗留的取消标记，避免误取消本轮请求
+    cancel.clear(conversation_id)
     return _run_parse_persistent(
         conversation_id, message, module, files, intent, classify_notice, tif_path=tif_path
     )
@@ -721,7 +731,10 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
     user 消息先落库（LLM 失败也留痕）；assistant 消息双写 content（展示文本）
     + data（结构化结果）。按意图分发 parse / kb / direct / search 四个分支，
     所有降级统一收集到 notices 随响应告知用户。
+    取消：cancel_check 轮询 Redis 取消标记（用户点击「停止」写入），命中抛
+    LlmCancelled 中断本轮（事务回滚，user 消息不落库——用户主动停止）。
     """
+    cancel_check = lambda: cancel.check(conversation_id)  # noqa: E731
     with transaction.atomic():
         convo = Conversation.objects.select_for_update().get(pk=conversation_id)
         user_content = build_user_content(message, files)
@@ -737,7 +750,7 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
                 notices.append(rag_notice)
             system_prompt = _kb_prompt(hits)
             ctx = build_context(convo, system_prompt)
-            msg = chat_completion(ctx["messages"])  # 无 tools：纯知识问答
+            msg = chat_completion(ctx["messages"], cancel_check=cancel_check)  # 无 tools：纯知识问答
             reply = msg.get("content") or "（未能生成回答）"
             data = {
                 "mode": "kb",
@@ -751,7 +764,7 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
         elif intent == "direct":
             system_prompt = _direct_prompt()
             ctx = build_context(convo, system_prompt)
-            msg = chat_completion(ctx["messages"])  # 无 tools：直接回答
+            msg = chat_completion(ctx["messages"], cancel_check=cancel_check)  # 无 tools：直接回答
             reply = msg.get("content") or "（未能生成回答）"
             data = {"mode": "direct", "reply": reply}
             text = reply
@@ -768,12 +781,17 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
             result = _run_tool_loop(
                 ctx["messages"], module,
                 prev_module=prev_module, prev_params=prev_params,
+                cancel_check=cancel_check,
             )
             data = dict(result)
             # 参照矢量面精修（VLM 判断漏加/多余）+ 轻量 bbox 判断：带 TIF 原图时触发
             if getattr(settings, "VECTOR_REFINE_ENABLED", True) and tif_path:
                 try:
-                    data.update(_apply_vector_refinement(result, tif_path, message))
+                    data.update(_apply_vector_refinement(
+                        result, tif_path, message, cancel_check=cancel_check,
+                    ))
+                except LlmCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
                     logger.warning("vector refine 失败已跳过: %s", exc)
             data["mode"] = "parse"
@@ -785,6 +803,9 @@ def _run_parse_persistent(conversation_id, message, module, files, intent="parse
         )
         if not convo.title:
             convo.title = user_content[:30]
+        # 主回复已完成但用户已点击「停止」：跳过后续自动摘要，避免白跑一次 LLM
+        if cancel_check():
+            raise LlmCancelled("用户已停止本轮对话")
         sm = maybe_auto_summarize(convo, system_prompt)
         if sm.get("failed"):
             notices.append(sm.get("error", "上下文自动压缩失败"))

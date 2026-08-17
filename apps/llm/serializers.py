@@ -125,6 +125,14 @@ class ParseRequestSerializer(serializers.Serializer):
         return value
 
 
+class CancelRequestSerializer(serializers.Serializer):
+    """停止当前对话：POST /api/v1/llm/cancel（写入 Redis 取消令牌，正在执行的 parse 链路轮询命中即中断）。"""
+
+    conversation_id = serializers.IntegerField(
+        help_text="会话 ID；正在执行 parse 的会话",
+    )
+
+
 class RefineBboxRequestSerializer(serializers.Serializer):
     """矢量面精修专用端点：上传 TIF + 模块/区域，重跑 VLM 参照矢量面精修（可带补充指令）。
 

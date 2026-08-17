@@ -35,7 +35,7 @@ from apps.core.featuremask import measure_feature_region
 from apps.core.raster import render_overlay_polygon, tif_bounds_4326
 
 from . import vision
-from .llm_client import LlmError
+from .llm_client import LlmCancelled, LlmError
 
 logger = logging.getLogger(__name__)
 
@@ -342,11 +342,14 @@ def _run_remove_feature(polys, args):
             "polygons": _polygon_summary(polys)}
 
 
-def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None):
+def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,
+                  cancel_check=None):
     """VLM 主导的参照矢量面精修。返回 dict；任何失败/超步 → 返回原参照面（熔断）。
 
     ref_gdf_4326：EPSG:4326 GeoDataFrame（参照面）。结果 `refined_polygons` 为
     GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写 params.refine_vector）。
+    cancel_check：可选取消回调（用户点击「停止」），每轮 VLM 调用前/中检查，
+    命中抛 LlmCancelled（不被熔断吞掉，由上层转为 cancelled 响应）。
     """
     from .schemas import MODULE_MAP
 
@@ -405,6 +408,9 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         force_choice = _cfg("VECTOR_REFINE_FORCE_TOOL_CHOICE", "required")
         for _ in range(max_steps):
             steps += 1
+            # 用户点击「停止」：本轮 VLM 调用前检查，命中立即中断（不被熔断吞掉）
+            if cancel_check is not None and cancel_check():
+                raise LlmCancelled("用户已停止本轮对话")
             # 强制工具：默认 required，每轮必调工具（VLM 无法再返回纯文本脱逃）；
             # 末轮（steps >= max_steps-1）改用指定 finalize_polygon 的 tool_choice 兜底收敛，
             # 解决「required 只强制调工具、不保证调 finalize」的问题。
@@ -415,14 +421,18 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
                 msg = vision.vision_chat(
                     messages, tools=tools, tool_choice=choice,
                     model=refine_model, max_tokens=refine_max_tokens,
+                    cancel_check=cancel_check,
                 )
             except LlmError as exc:
                 # provider 拒收 required/指定函数（部分兼容服务 4xx）→ 降级 auto 重试一次；
-                # 仍失败则由外层熔断回退原面（红线#2）
+                # 仍失败则由外层熔断回退原面（红线#2）；用户取消不重试直接上抛
+                if isinstance(exc, LlmCancelled):
+                    raise
                 logger.warning("refine tool_choice %r 被拒，降级 auto 重试: %s", choice, exc)
                 msg = vision.vision_chat(
                     messages, tools=tools, tool_choice="auto",
                     model=refine_model, max_tokens=refine_max_tokens,
+                    cancel_check=cancel_check,
                 )
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
@@ -485,6 +495,9 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
             cacheable = {k: v for k, v in result.items() if k not in ("orig_render", "refined_render")}
             _cache_set(_cache_key(tif_path, module, orig_geojson), cacheable, cache_ttl)
         return result
+    except LlmCancelled:
+        # 用户主动停止：不熔断回原面，上抛由视图返回 cancelled（前端展示「已停止」）
+        raise
     except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
         logger.warning("refine_vector 熔断回退原参照面: %s", exc, exc_info=True)
         return _vector_result(orig_geojson, orig_geojson, steps, actions, degraded=True,

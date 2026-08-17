@@ -7,12 +7,14 @@ import {
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
 } from '../../store'
-import { parseParams } from '../../api'
+import { parseParams, cancelParse } from '../../api'
 import { getModule } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
 const input = ref('')
 const listRef = ref(null)
+// 当前轮请求的中止控制器：aiThinking 期间非空，点击「停止」时 abort
+let currentAbort = null
 
 const quickChips = [
   '帮我分析太湖西北部叶绿素浓度',
@@ -134,6 +136,8 @@ async function send() {
   store.messages.push({ role: 'user', content: text })
   scrollBottom()
   store.aiThinking = true
+  const abort = new AbortController()
+  currentAbort = abort
   try {
     if (config.LLM_PARSE_ENABLED) {
       const files = store.uploadFiles.map((f) => {
@@ -152,6 +156,7 @@ async function send() {
         files,
         conversationId: cid,
         tifFile: store.vectorRefineEnabled ? tifRaw : null,
+        signal: abort.signal,
       })
       store.conversationId = res.conversation_id || cid
       store.contextPercent = res.context_percent ?? store.contextPercent
@@ -177,6 +182,11 @@ async function send() {
       runActions(r.actions)
     }
   } catch (e) {
+    // 用户点击「停止」：已中止请求，不降级本地规则引擎，直接提示已停止
+    if (e.name === 'AbortError') {
+      store.messages.push({ role: 'system', content: '已停止本轮思考' })
+      return
+    }
     // 后端未配置 LLM / 服务异常 → 降级本地规则引擎
     try {
       const r = await mockReply(text, { moduleKey: store.moduleKey })
@@ -189,9 +199,17 @@ async function send() {
       store.messages.push({ role: 'ai', content: `请求 AI 服务失败：${e.message}` })
     }
   } finally {
+    if (currentAbort === abort) currentAbort = null
     store.aiThinking = false
     scrollBottom()
   }
+}
+
+// 点击「停止」：断开前端请求 + 通知后端写入取消令牌（后端线程在下一检查点真正中断）
+function stopThinking() {
+  if (!store.aiThinking || !currentAbort) return
+  currentAbort.abort()
+  cancelParse({ conversationId: store.conversationId }).catch(() => {})
 }
 
 function confirmAndSubmit() {
@@ -276,7 +294,13 @@ function confirmAndSubmit() {
         :disabled="store.aiThinking"
       >
         <template #append>
-          <el-button :loading="store.aiThinking" @click="send">发送</el-button>
+          <el-button
+            v-if="store.aiThinking"
+            type="danger"
+            plain
+            @click="stopThinking"
+          >停止</el-button>
+          <el-button v-else @click="send">发送</el-button>
         </template>
       </el-input>
     </div>

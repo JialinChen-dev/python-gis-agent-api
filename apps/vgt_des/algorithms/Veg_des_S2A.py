@@ -1,4 +1,4 @@
-import os
+﻿import os
 import sys
 import uuid
 import logging
@@ -20,7 +20,7 @@ from pyproj import CRS, Transformer
 import rasterio
 from PIL import Image, ImageDraw
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 
 def getFiles(path, suffix):
@@ -1083,7 +1083,7 @@ def runtask(data):
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
         if len(data) > 9 and data[9]:
-            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            from apps.foundation.geo.ref_vector import refine_vector_to_gdf, write_ref_vector
             write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
             print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp
@@ -1246,7 +1246,7 @@ def indextask(data):
         outshp = os.path.join(result_dir, 'outdes.shp')
         create_shp(data[-3], data[-2], imglist[0], outshp)
         if len(data) > 9 and data[9]:
-            from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+            from apps.foundation.geo.ref_vector import refine_vector_to_gdf, write_ref_vector
             write_ref_vector(refine_vector_to_gdf(data[9], imglist[0]), imglist[0], outshp)
             print("已用 VLM 精修后的参照矢量面覆写草地掩膜")
         grass_mask_path = outshp

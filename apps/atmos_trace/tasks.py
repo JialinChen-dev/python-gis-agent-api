@@ -1,7 +1,7 @@
-import logging
+﻿import logging
 from celery import shared_task
-from apps.core.models import TaskResult
-from apps.core.tasks import retry_or_fail, update_stage
+from apps.foundation.models import TaskResult
+from apps.foundation.tasks.execute import retry_or_fail, update_stage
 from .algorithms.algorithm import run as run_algorithm
 
 logger = logging.getLogger(__name__)

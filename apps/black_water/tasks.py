@@ -1,12 +1,12 @@
-import logging
+﻿import logging
 import os
 import zipfile
 from pathlib import Path
 from django.conf import settings
 from django.utils import timezone
 from celery import shared_task
-from apps.core.models import TaskResult
-from apps.core.tasks import retry_or_fail, update_stage
+from apps.foundation.models import TaskResult
+from apps.foundation.tasks.execute import retry_or_fail, update_stage
 
 logger = logging.getLogger(__name__)
 

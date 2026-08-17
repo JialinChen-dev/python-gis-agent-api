@@ -1,5 +1,5 @@
-from rest_framework import serializers
-from apps.core.serializers import BaseProcessSerializer
+﻿from rest_framework import serializers
+from apps.api.v1.common.serializers import BaseProcessSerializer
 
 ALGO_CHOICES = [
     ("CHI", "叶绿素浓度反演"),

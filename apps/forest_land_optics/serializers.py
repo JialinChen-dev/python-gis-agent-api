@@ -1,5 +1,5 @@
-from rest_framework import serializers
-from apps.core.serializers import BaseProcessSerializer, MultiFileListField
+﻿from rest_framework import serializers
+from apps.api.v1.common.serializers import BaseProcessSerializer, MultiFileListField
 
 
 class ForestLandOpticsProcessSerializer(BaseProcessSerializer):

@@ -1,6 +1,6 @@
-from pathlib import Path
+﻿from pathlib import Path
 from rest_framework import serializers
-from apps.core.serializers import BaseProcessSerializer, sanitize_filename
+from apps.api.v1.common.serializers import BaseProcessSerializer, sanitize_filename
 
 
 class BlackWaterProcessSerializer(BaseProcessSerializer):

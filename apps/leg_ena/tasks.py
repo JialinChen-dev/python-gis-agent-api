@@ -1,11 +1,11 @@
-import os
+﻿import os
 import logging
 import traceback
 from celery import shared_task
 from django.utils import timezone
-from apps.core.models import TaskResult
-from apps.core.storage import FileStorage
-from apps.core.tasks import retry_or_fail, update_stage
+from apps.foundation.models import TaskResult
+from apps.foundation.storage import FileStorage
+from apps.foundation.tasks.execute import retry_or_fail, update_stage
 from .algorithms.algorithm import run as run_algorithm
 
 logger = logging.getLogger(__name__)

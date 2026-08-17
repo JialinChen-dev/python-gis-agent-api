@@ -1,4 +1,4 @@
-import datetime
+﻿import datetime
 import os
 import subprocess
 from osgeo import gdal
@@ -7,7 +7,7 @@ import shutil
 import os
 import time
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 from osgeo import gdal
 from osgeo import osr
 from osgeo import ogr

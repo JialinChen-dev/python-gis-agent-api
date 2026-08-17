@@ -1,4 +1,4 @@
-import logging
+﻿import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -10,9 +10,9 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
-from apps.core.pagination import StandardPagination
-from apps.core.serializers import sanitize_filename
-from apps.core.views import BaseViewSet
+from apps.api.v1.common.pagination import StandardPagination
+from apps.api.v1.common.serializers import sanitize_filename
+from apps.api.v1.common.views import BaseViewSet
 
 from . import bbox_agent, cancel
 from .context import run_manual_summary
@@ -168,10 +168,10 @@ class ParseViewSet(viewsets.ViewSet):
             ref_gdf = None
             ref_polygons = data.get("ref_polygons")
             if ref_polygons:
-                from apps.core.ref_vector import refine_vector_to_gdf
+                from apps.foundation.geo.ref_vector import refine_vector_to_gdf
                 ref_gdf = refine_vector_to_gdf(ref_polygons, str(dest))
             else:
-                from apps.core.ref_vector import REF_MODEL_TYPES, query_ref_vector
+                from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
                 model_type = REF_MODEL_TYPES.get(data["module"])
                 if model_type:
                     ref_gdf = query_ref_vector(

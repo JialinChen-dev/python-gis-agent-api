@@ -1,9 +1,9 @@
-from rest_framework import status
+﻿from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from apps.core.views import BaseViewSet, _init_task_stage
-from apps.core.models import TaskResult
+from apps.api.v1.common.views import BaseViewSet, _init_task_stage
+from apps.foundation.models import TaskResult
 from .serializers import ClipConnectfuncProcessSerializer
 
 

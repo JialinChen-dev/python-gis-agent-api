@@ -1,10 +1,10 @@
-import os.path
+﻿import os.path
 
 import psycopg2
 import geopandas as gpd
 from shapely.wkt import loads
 import rasterio
-from apps.core.raster import tif_bounds_wkt_4326
+from apps.foundation.geo.raster import tif_bounds_wkt_4326
 
 
 def create_shp(uniqid, tif_path, out_shp, Areaname):

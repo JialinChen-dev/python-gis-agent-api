@@ -1,4 +1,4 @@
-import logging
+﻿import logging
 import os
 
 import numpy as np
@@ -6,7 +6,7 @@ from osgeo import gdal, ogr, osr
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import savgol_filter
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 logger = logging.getLogger(__name__)
 

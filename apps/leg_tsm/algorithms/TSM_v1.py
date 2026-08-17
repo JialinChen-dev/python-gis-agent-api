@@ -1,9 +1,9 @@
-import os
+﻿import os
 import sys
 from osgeo import gdal, ogr, osr
 import numpy as np
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 def get_time():
     """获取当前时间并按照一定格式输出（这里简单使用Python的内置时间模块示例，原C++代码中用的是CTime相关类）"""

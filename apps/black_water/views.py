@@ -1,12 +1,12 @@
-from pathlib import Path
+﻿from pathlib import Path
 from django.conf import settings
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
-from apps.core.views import BaseViewSet, _init_task_stage
-from apps.core.models import TaskResult
-from apps.core.serializers import sanitize_filename
+from apps.api.v1.common.views import BaseViewSet, _init_task_stage
+from apps.foundation.models import TaskResult
+from apps.api.v1.common.serializers import sanitize_filename
 from .serializers import BlackWaterProcessSerializer
 
 

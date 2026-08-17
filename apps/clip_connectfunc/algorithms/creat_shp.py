@@ -1,4 +1,4 @@
-import os
+﻿import os
 
 from psycopg2 import extras
 import psycopg2
@@ -8,7 +8,7 @@ from shapely.wkt import loads
 import rasterio
 import urllib.parse
 from rasterio.transform import from_origin
-from apps.core.raster import tif_bounds_wkt_4326
+from apps.foundation.geo.raster import tif_bounds_wkt_4326
 
 
 def create_shp(uniqid, tif_path, out_shp, db_config=None):

@@ -1,4 +1,4 @@
-import numpy as np
+﻿import numpy as np
 from matplotlib import pyplot as plt
 from osgeo import gdal, gdal_array  # 导入读取遥感影像的库
 import cv2
@@ -7,7 +7,7 @@ from PIL import Image
 import matplotlib.pyplot as plt
 import os
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 
 def visual(ndwi):

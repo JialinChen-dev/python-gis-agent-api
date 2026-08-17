@@ -1,4 +1,4 @@
-from apps.core.views import BaseViewSet
+﻿from apps.api.v1.common.views import BaseViewSet
 from .serializers import AtmosTraceProcessSerializer
 
 

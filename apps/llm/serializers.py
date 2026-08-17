@@ -1,9 +1,9 @@
-import json
+﻿import json
 import re
 
 from rest_framework import serializers
 
-from apps.core.serializers import BaseProcessSerializer, MultiFileListField
+from apps.api.v1.common.serializers import BaseProcessSerializer, MultiFileListField
 
 from .models import Conversation, ConversationMessage
 from .schemas import MODULE_MAP

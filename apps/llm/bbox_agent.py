@@ -1,4 +1,4 @@
-"""参照矢量面精修 Skill（自包含单元，策划阶段一 A3，VLM 语义判断 + 本机几何）。
+﻿"""参照矢量面精修 Skill（自包含单元，策划阶段一 A3，VLM 语义判断 + 本机几何）。
 
 输入：module + TIF 路径 + 4326 参照面 GDF + 用户意图；输出：精修面 GeoJSON
 （refined_polygons）+ 原面/精修面叠加预览图（orig_render/refined_render）+ confidence/
@@ -16,7 +16,7 @@ VLM 看完整分辨率渲染图（红线#3 修订：完整分辨率渲染图可�
 
 工具：
 - get_extent       → 全幅范围/尺寸（复用 tif_bounds_4326）
-- view_region      → 查看区域像素测量摘要（apps.core.featuremask）
+- view_region      → 查看区域像素测量摘要（apps.foundation.geo.featuremask）
 - add_feature      → VLM 指定 bbox，本机检测目标特征面并加入面集
 - remove_feature   → 按索引移除多余面
 - finalize_polygon → 终态，提交最终面集
@@ -31,8 +31,8 @@ import os
 
 from django.conf import settings
 
-from apps.core.featuremask import measure_feature_region
-from apps.core.raster import render_overlay_polygon, tif_bounds_4326
+from apps.foundation.geo.featuremask import measure_feature_region
+from apps.foundation.geo.raster import render_overlay_polygon, tif_bounds_4326
 
 from . import vision
 from .llm_client import LlmCancelled, LlmError

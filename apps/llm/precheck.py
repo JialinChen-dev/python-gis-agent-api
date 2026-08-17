@@ -1,4 +1,4 @@
-"""阶段零主编排：数据质量预检 + 智能大气校正选型（两段式人机确认）。
+﻿"""阶段零主编排：数据质量预检 + 智能大气校正选型（两段式人机确认）。
 
 红线（方案 §5 + 用户要求）：**所有降级必须经用户同意**。
 任一降级点（VLM 失败 / 大气校正占位 / 影像目录无匹配）不静默降级，而是：
@@ -12,8 +12,8 @@ import logging
 
 from django.conf import settings
 
-from apps.core.raster import render_thumbnail
-from apps.core.tiff_meta import read_tif_metadata
+from apps.foundation.geo.raster import render_thumbnail
+from apps.foundation.geo.tiff_meta import read_tif_metadata
 
 from .atmos import run_correction
 from .recommend import available as recommend_available

@@ -1,4 +1,4 @@
-import io
+﻿import io
 import os
 import re
 import random
@@ -17,7 +17,7 @@ from osgeo import gdal, ogr, osr
 
 from django.conf import settings
 
-from apps.core.raster import clip_tif_to_bbox_4326
+from apps.foundation.geo.raster import clip_tif_to_bbox_4326
 
 MASK_SHP = getattr(settings, "FOREST_LAND_OPTICS_MASK_SHP",
                    "/mnt/srcdata/model_data/ForestLand_Optics/fzdata/Mask_Shapefile.shp")
@@ -186,7 +186,7 @@ def runtask(data):
         print("Areaname = " + Areaname)
     inputshp = create_shp(data[5], inpulist[0], os.path.dirname(__file__) + '/outmask.shp', Areaname)
     if len(data) > 9 and data[9]:
-        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        from apps.foundation.geo.ref_vector import refine_vector_to_gdf, write_ref_vector
         write_ref_vector(refine_vector_to_gdf(data[9], inpulist[0]), inpulist[0], inputshp)
         print("已用 VLM 精修后的参照矢量面覆写林地破坏掩膜")
     print(f"林地破坏范围获取成功{inputshp}")
@@ -257,7 +257,7 @@ def runtask_RL_new(data):
     print("--start--")
     inputshp = create_shp(data[5], inpulist[0], os.path.dirname(__file__) + '/outmask.shp', Areaname)
     if len(data) > 9 and data[9]:
-        from apps.core.ref_vector import refine_vector_to_gdf, write_ref_vector
+        from apps.foundation.geo.ref_vector import refine_vector_to_gdf, write_ref_vector
         write_ref_vector(refine_vector_to_gdf(data[9], inpulist[0]), inpulist[0], inputshp)
         print("已用 VLM 精修后的参照矢量面覆写林地破坏掩膜")
     print(f"林地破坏范围获取成功{inputshp}")

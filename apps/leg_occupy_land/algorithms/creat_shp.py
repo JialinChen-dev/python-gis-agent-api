@@ -1,11 +1,11 @@
-import os
+﻿import os
 import geopandas as gpd
 from shapely.geometry import Polygon
 from shapely.wkt import loads
 import rasterio
 import urllib.parse
 from rasterio.transform import from_origin
-from apps.core.raster import tif_bounds_wkt_4326
+from apps.foundation.geo.raster import tif_bounds_wkt_4326
 
 try:
     import psycopg2

@@ -1,4 +1,4 @@
-"""智能对话编排：意图路由（parse / kb / direct / search）→ 全持久化单路径。
+﻿"""智能对话编排：意图路由（parse / kb / direct / search）→ 全持久化单路径。
 
 流程（对应策划方案阶段一 B1）：
   ① 先做四类意图分类（classify_intent）：参数检测 / 项目知识问答 / 直接回答 / 联网搜索；
@@ -22,7 +22,7 @@ from django.db import transaction
 from rest_framework import serializers as drf_serializers
 from rest_framework.exceptions import ValidationError
 
-from apps.core.ref_vector import REF_MODEL_TYPES, query_ref_vector
+from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
 
 from . import bbox_agent, cancel, classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
@@ -611,7 +611,7 @@ def _check_bbox(result, tif_path):
         return {"valid": False, "reason": "bbox 范围倒置（min>=max）", "bbox": coarse}
     # 与影像范围相交校验（可选，影像无 CRS 时跳过）
     try:
-        from apps.core.raster import tif_bounds_4326
+        from apps.foundation.geo.raster import tif_bounds_4326
         tb = tif_bounds_4326(str(tif_path))
         if tb and not (w < tb[2] and e > tb[0] and s < tb[3] and n > tb[1]):
             return {"valid": False, "reason": "bbox 与影像范围不相交", "bbox": coarse}

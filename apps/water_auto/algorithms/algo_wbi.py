@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 
 import datetime
 import random
@@ -438,10 +438,10 @@ def runtask(arrInputs,outDir,outName,coord_list,province=None,name=None,refine_v
     # 水华真实值改从 spatial 库参照矢量提取（不再依赖 WATER_AUTO_HAB_SHP_PATH 文件）；
     # 任务带 VLM 精修面（refine_vector）时用精修面写 shp 覆写
     from .pg_ref import HAB_MODEL_TYPE, write_hab_shp
-    from apps.core.raster import tif_bounds_wkt_4326
+    from apps.foundation.geo.raster import tif_bounds_wkt_4326
     hab_shp = os.path.join(result_dir, "hab_from_pg.shp")
     if refine_vector:
-        from apps.core.ref_vector import refine_vector_to_gdf
+        from apps.foundation.geo.ref_vector import refine_vector_to_gdf
         # 精修面为 4326，重投影到 TIF CRS 再写 shp（与 write_hab_shp 一致，避免下游错位）
         gdf = refine_vector_to_gdf(refine_vector, inpulist[0]).to_crs(crs)
         gdf.to_file(hab_shp, encoding="utf-8")

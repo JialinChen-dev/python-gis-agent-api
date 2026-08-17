@@ -1,9 +1,9 @@
-import os
+﻿import os
 import sys
 from osgeo import gdal, ogr, osr
 import numpy as np
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 def get_time():
     import time

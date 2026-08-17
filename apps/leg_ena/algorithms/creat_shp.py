@@ -1,11 +1,11 @@
-import os
+﻿import os
 
 import psycopg2
 import geopandas as gpd
 from django.conf import settings
 from shapely.wkt import loads
 import rasterio
-from apps.core.raster import tif_bounds_wkt_4326
+from apps.foundation.geo.raster import tif_bounds_wkt_4326
 
 
 def create_shp(uniqid, Areaname,tif_path,out_shp):

@@ -1,4 +1,4 @@
-"""serializer → JSON Schema 生成器。
+﻿"""serializer → JSON Schema 生成器。
 
 把各算法模块的 DRF serializer 字段定义转成 Function Calling 用的 JSON Schema，
 让大模型提取自然语言参数时遵守结构化输出（比自由文本 JSON 更可靠、更便宜、可即时更新）。
@@ -10,7 +10,7 @@ from importlib import import_module
 
 from rest_framework import serializers
 
-from apps.core.serializers import BaseProcessSerializer
+from apps.api.v1.common.serializers import BaseProcessSerializer
 
 # 11 个算法模块的元数据（供 select_module 工具与系统提示词使用）
 MODULES = [

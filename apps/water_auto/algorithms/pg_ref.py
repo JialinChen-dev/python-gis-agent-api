@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """water_auto 模块外部参照：从 spatial 库 s_features / common_user_vectors 提取矢量参照。
 
 与其它 6 个 PG 参照模块（leg_ena 等）共用同一套表结构与查询约定：
@@ -16,7 +16,7 @@ from django.conf import settings
 from shapely.wkt import loads as wkt_loads
 import rasterio
 from rasterio import features as rio_features
-from apps.core.raster import tif_bounds_wkt_4326
+from apps.foundation.geo.raster import tif_bounds_wkt_4326
 
 
 # water_auto 使用的参照 model_type（导入命令：manage.py insert_pg_data geojson --model-type <值> ...）
@@ -130,7 +130,7 @@ def rasterize_refine_vector(refine_vector, ref_tif_path, out_mask_tif, all_touch
     与 rasterize_mask_to_tif 同网格/同参数，保证 `结果数组 * 掩膜数组` 逐元素对齐；
     精修面覆盖的是漏加/多余面，本机几何由 VLM 精修链路生成。
     """
-    from apps.core.ref_vector import refine_vector_to_gdf
+    from apps.foundation.geo.ref_vector import refine_vector_to_gdf
     import rasterio.features as rio_features
 
     gdf = refine_vector_to_gdf(refine_vector, ref_tif_path)  # EPSG:4326

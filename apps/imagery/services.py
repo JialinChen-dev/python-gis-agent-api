@@ -1,4 +1,4 @@
-"""影像目录服务：检索（search_catalog）与派发（dispatch_to_workflow）。
+﻿"""影像目录服务：检索（search_catalog）与派发（dispatch_to_workflow）。
 
 供 precheck 的替代影像推荐与 LLM 工具（search_catalog / dispatch_image）共用。
 注意：本模块不依赖 apps.llm（避免与 llm.service 形成循环导入），
@@ -60,9 +60,9 @@ def dispatch_to_workflow(image_id, module, params):
         return {"error": f"影像目录中不存在可用的 image_id={image_id}"}
 
     # 延迟导入避免与 apps.llm.service 循环导入（调用方是 LLM 工具时 service 已加载）
-    from apps.core.models import TaskResult
-    from apps.core.tasks import execute_algorithm
-    from apps.core.views import _init_task_stage
+    from apps.foundation.models import TaskResult
+    from apps.foundation.tasks.execute import execute_algorithm
+    from apps.api.v1.common.views import _init_task_stage
     from apps.llm.service import validate_params
 
     try:

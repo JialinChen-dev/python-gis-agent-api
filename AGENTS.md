@@ -109,6 +109,39 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api
 - **响应**：取消后视图捕获 `LlmCancelled` → 200 `{"cancelled": true, "message": "已停止"}`
   （非错误码）；被取消轮次事务回滚，user 消息不落库（用户主动停止）。
 
+## LLM 扩展：参照候选字典（三层防线）
+
+`province`/`area_name` 等参照参数必须取自 PostGIS 参照库（`common_user_vectors`/`s_features`）
+**实际存在的值**，且字段名（JSON key）与模块 schema **逐字一致**。三层防线，DB 不可用时全部
+优雅降级（空候选/透传/普通 string），绝不阻断主链路：
+
+- **L1 schema 枚举注入**（`apps/agent/schemas.py`）：`field_to_json_schema` 增加 `module_key`
+  参数，`_ref_enum` 对 `REF_MODEL_TYPES` 中模块的省份/区域字段（按 `REF_FIELD_NAMES` 判定，
+  规避 `name` 通用字段歧义）注入 DB 候选枚举；超 `REF_DICT_MAX_ENUM`（默认 30）截断并提示
+  用 `lookup_ref_region` 检索；description 追加「字段名逐字一致 + 值必须来自候选，不得编造」；
+  候选为空（DB 不可用）降级普通 string。
+- **L2 归一化兜底**（`apps/agent/service.py:normalize_ref_params`，`validate_params` 前置）：
+  ① 字段名方言修正——LLM 串字段（vgt_des 收到 `area_name`、water_auto 收到 `areaname` 等）
+  重写到本模块正确字段名并删错键（**与候选无关始终执行**，按 `REF_FIELD_NAMES`）；
+  ② 值改写——`apps/foundation/geo/ref_vector.py:normalize_ref_value`（精确 → 去行政区后缀
+  "省/市/自治区/特别行政区"等/全角转半角/去空白 → 子串包含），命中改写为库中精确值，
+  未命中 errors 带候选列表（走 `LLM_RETRY` 回灌）；候选空/`REF_DICT_ENABLED=False` 透传。
+- **L3 `lookup_ref_region` 工具**（service.py）：`lookup_ref_region(module, keyword)` 返回
+  匹配候选（DB 不可用返回空 + notice），补枚举截断场景；`_system_prompt` 规则 3 已声明
+  「参照参数字段名逐字一致 + 值必须来自枚举/检索结果」。
+- **候选端点**：`GET /api/v1/llm/ref_candidates?module=<module>`（module 可选=全量，返回
+  `{"provinces", "names", "pairs", "source"}`，DB 异常 200 空列表 + `source=empty`）；
+  `bbox_refine` 查参照前同样过 `normalize_ref_value` 改写（补充精修路径一致）。
+- **前端下拉**（`frontend/src/`）：`modules.js` 参照字段改 `type:'select'`+`ref` 标记
+  （`province`/`name`，字段 key 不变）；`api.js:fetchRefCandidates(module)`；
+  `AlgorithmNode.vue` 按 `refOptions(p)` 渲染候选（省份全量、区域按已选省份对 `pairs`
+  级联过滤）+ `filterable`+`allow-create`（LLM 回填值不在候选不丢），拉取失败/空候选
+  静默回退 el-input。
+- 配置（`config/settings.py`）：`REF_DICT_ENABLED`（默认 true）、`REF_DICT_CACHE_TTL`
+  （默认 3600，模块级内存缓存，参照数据变更最长该时长生效）、`REF_DICT_MAX_ENUM`（默认 30）。
+- 数据来源：`apps/services/leg_ena/management/commands/insert_pg_data.py` 导入参照数据；
+  `apps/llm/service.py` 为未注册遗留死代码（INSTALLED_APPS 用 `apps.agent.apps.LlmConfig`），勿修改。
+
 ## LLM 扩展：VLM 参照矢量面精修（阶段一 A3）
 
 以视觉 VLM（qwen3-vl-flash）为底层、Function Calling 工具循环驱动的**参照矢量面精修**，

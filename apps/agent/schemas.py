@@ -40,8 +40,8 @@ SEMANTIC_REQUIRED = {
 
 
 def get_module_serializer_class(module_key: str):
-    """从 apps.services.<module>.serializers 中找出唯一的 BaseProcessSerializer 子类。"""
-    mod = import_module(f"apps.services.{module_key}.serializers")
+    """从 apps.api.v1.modules.<module>.serializers 中找出唯一的 BaseProcessSerializer 子类。"""
+    mod = import_module(f"apps.api.v1.modules.{module_key}.serializers")
     for attr in vars(mod).values():
         if isinstance(attr, type) and attr is not BaseProcessSerializer and issubclass(attr, BaseProcessSerializer):
             return attr

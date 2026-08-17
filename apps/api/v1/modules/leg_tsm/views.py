@@ -4,12 +4,12 @@ from rest_framework.response import Response
 
 from apps.api.v1.common.views import BaseViewSet
 from apps.foundation.models import TaskResult
-from .serializers import LegOccupyLandProcessSerializer
+from .serializers import LegTsmProcessSerializer
 
 
-class LegOccupyLandViewSet(BaseViewSet):
-    serializer_class = LegOccupyLandProcessSerializer
-    module_name = "leg_occupy_land"
+class LegTsmViewSet(BaseViewSet):
+    serializer_class = LegTsmProcessSerializer
+    module_name = "leg_tsm"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
@@ -33,8 +33,8 @@ class LegOccupyLandViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import leg_occupy_land_task
-            leg_occupy_land_task.delay(
+            from apps.services.leg_tsm.tasks import leg_tsm_task
+            leg_tsm_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

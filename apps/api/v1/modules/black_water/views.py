@@ -52,7 +52,7 @@ class BlackWaterViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import black_water_task
+            from apps.services.black_water.tasks import black_water_task
             black_water_task.delay(
                 task_id=task.id,
                 input_files=saved_files,

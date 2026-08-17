@@ -2,14 +2,14 @@
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from apps.api.v1.common.views import BaseViewSet
+from apps.api.v1.common.views import BaseViewSet, _init_task_stage
 from apps.foundation.models import TaskResult
-from .serializers import LegTsmProcessSerializer
+from .serializers import WaterAutoProcessSerializer
 
 
-class LegTsmViewSet(BaseViewSet):
-    serializer_class = LegTsmProcessSerializer
-    module_name = "leg_tsm"
+class WaterAutoViewSet(BaseViewSet):
+    serializer_class = WaterAutoProcessSerializer
+    module_name = "water_auto"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
@@ -21,6 +21,8 @@ class LegTsmViewSet(BaseViewSet):
             status=TaskResult.Status.PENDING,
             params={k: v for k, v in serializer.validated_data.items() if k not in ("input_files", "file_refs")},
         )
+        _init_task_stage(task)
+        task.save(update_fields=["stage", "progress", "stage_log"])
 
         saved_files = self._save_files(
             serializer.validated_data.get("input_files") or [],
@@ -33,8 +35,8 @@ class LegTsmViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import leg_tsm_task
-            leg_tsm_task.delay(
+            from apps.services.water_auto.tasks import water_auto_task
+            water_auto_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

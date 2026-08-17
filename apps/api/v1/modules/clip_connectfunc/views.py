@@ -4,12 +4,12 @@ from rest_framework.response import Response
 
 from apps.api.v1.common.views import BaseViewSet, _init_task_stage
 from apps.foundation.models import TaskResult
-from .serializers import WaterAutoProcessSerializer
+from .serializers import ClipConnectfuncProcessSerializer
 
 
-class WaterAutoViewSet(BaseViewSet):
-    serializer_class = WaterAutoProcessSerializer
-    module_name = "water_auto"
+class ClipConnectfuncViewSet(BaseViewSet):
+    serializer_class = ClipConnectfuncProcessSerializer
+    module_name = "clip_connectfunc"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
@@ -35,8 +35,8 @@ class WaterAutoViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import water_auto_task
-            water_auto_task.delay(
+            from apps.services.clip_connectfunc.tasks import clip_connectfunc_task
+            clip_connectfunc_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

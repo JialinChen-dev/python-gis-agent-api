@@ -4,12 +4,12 @@ from rest_framework.response import Response
 
 from apps.api.v1.common.views import BaseViewSet
 from apps.foundation.models import TaskResult
-from .serializers import SeaEaProcessSerializer
+from .serializers import LegOccupyLandProcessSerializer
 
 
-class SeaEaViewSet(BaseViewSet):
-    serializer_class = SeaEaProcessSerializer
-    module_name = "sea_ea"
+class LegOccupyLandViewSet(BaseViewSet):
+    serializer_class = LegOccupyLandProcessSerializer
+    module_name = "leg_occupy_land"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
@@ -33,8 +33,8 @@ class SeaEaViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import sea_ea_task
-            sea_ea_task.delay(
+            from apps.services.leg_occupy_land.tasks import leg_occupy_land_task
+            leg_occupy_land_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

@@ -4,12 +4,12 @@ from rest_framework.response import Response
 
 from apps.api.v1.common.views import BaseViewSet
 from apps.foundation.models import TaskResult
-from .serializers import VgtDesProcessSerializer
+from .serializers import SeaEaProcessSerializer
 
 
-class VgtDesViewSet(BaseViewSet):
-    serializer_class = VgtDesProcessSerializer
-    module_name = "vgt_des"
+class SeaEaViewSet(BaseViewSet):
+    serializer_class = SeaEaProcessSerializer
+    module_name = "sea_ea"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
@@ -33,8 +33,8 @@ class VgtDesViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import vgt_des_task
-            vgt_des_task.delay(
+            from apps.services.sea_ea.tasks import sea_ea_task
+            sea_ea_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

@@ -4,22 +4,15 @@ from rest_framework.response import Response
 
 from apps.api.v1.common.views import BaseViewSet
 from apps.foundation.models import TaskResult
-from .serializers import ForestLandOpticsProcessSerializer
+from .serializers import LegEnaProcessSerializer
 
 
-class ForestLandOpticsViewSet(BaseViewSet):
-    serializer_class = ForestLandOpticsProcessSerializer
-    module_name = "forest_land_optics"
+class LegEnaViewSet(BaseViewSet):
+    serializer_class = LegEnaProcessSerializer
+    module_name = "leg_ena"
 
     @action(detail=False, methods=["post"])
     def process(self, request):
-        import logging
-        logger = logging.getLogger(__name__)
-        logger.info(
-            "process FILES=%s POST=%s",
-            {k: [getattr(f, "name", None) for f in v] for k, v in request.FILES.lists()},
-            {k: str(v)[:100] for k, v in request.POST.items()},
-        )
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -40,8 +33,8 @@ class ForestLandOpticsViewSet(BaseViewSet):
         task = self._resolve_effective_bbox(task, saved_files)
 
         try:
-            from .tasks import forest_land_optics_task
-            forest_land_optics_task.delay(
+            from apps.services.leg_ena.tasks import leg_ena_task
+            leg_ena_task.delay(
                 task_id=task.id,
                 input_files=saved_files,
                 params=task.params,

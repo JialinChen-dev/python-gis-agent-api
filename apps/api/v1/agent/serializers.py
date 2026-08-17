@@ -5,8 +5,8 @@ from rest_framework import serializers
 
 from apps.api.v1.common.serializers import BaseProcessSerializer, MultiFileListField
 
-from .models import Conversation, ConversationMessage
-from .schemas import MODULE_MAP
+from apps.agent.models import Conversation, ConversationMessage
+from apps.agent.schemas import MODULE_MAP
 
 
 class JsonListField(serializers.ListField):

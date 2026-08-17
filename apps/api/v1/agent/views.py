@@ -14,11 +14,11 @@ from apps.api.v1.common.pagination import StandardPagination
 from apps.api.v1.common.serializers import sanitize_filename
 from apps.api.v1.common.views import BaseViewSet
 
-from . import bbox_agent, cancel
-from .context import run_manual_summary
-from .llm_client import LlmCancelled, LlmError, LlmUnconfigured
-from .models import Conversation
-from .precheck import run_precheck
+from apps.agent import bbox_agent, cancel
+from apps.agent.context import run_manual_summary
+from apps.agent.llm_client import LlmCancelled, LlmError, LlmUnconfigured
+from apps.agent.models import Conversation
+from apps.agent.precheck import run_precheck
 from .serializers import (
     CancelRequestSerializer,
     ConversationDetailSerializer,
@@ -27,7 +27,7 @@ from .serializers import (
     PrecheckSerializer,
     RefineBboxRequestSerializer,
 )
-from .service import _system_prompt, run_parse
+from apps.agent.service import _system_prompt, run_parse
 
 logger = logging.getLogger(__name__)
 

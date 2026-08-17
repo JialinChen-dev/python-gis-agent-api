@@ -1,12 +1,55 @@
 <script setup>
-import { computed, watch } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { MODULES, getModule } from '../../modules'
 import { store, setModule, onParamsFilled } from '../../store'
+import { fetchRefCandidates } from '../../api'
 
 defineProps({ step: { type: Number, required: true } })
 
 const current = computed(() => store.currentModule)
+
+// 参照候选字典：moduleKey -> { provinces, names, pairs }；拉取失败缓存为空（静默回退输入框）
+const refCandidates = reactive({})
+
+async function loadCandidates(moduleKey) {
+  if (!moduleKey || refCandidates[moduleKey]) return
+  try {
+    const data = await fetchRefCandidates(moduleKey)
+    refCandidates[moduleKey] = {
+      provinces: data.provinces || [],
+      names: data.names || [],
+      pairs: data.pairs || [],
+    }
+  } catch (e) {
+    refCandidates[moduleKey] = { provinces: [], names: [], pairs: [] }
+  }
+}
+
+watch(() => store.moduleKey, (k) => { loadCandidates(k) }, { immediate: true })
+
+// 参照字段下拉选项：province → 省份候选；name → 按已选省份级联过滤区域候选
+function refOptions(p) {
+  if (!p.ref) return (p.options || []).map((o) => ({ value: o.value, label: o.label }))
+  const cands = refCandidates[store.moduleKey]
+  if (!cands) return []
+  if (p.ref === 'province') return cands.provinces.map((v) => ({ value: v, label: v }))
+  if (p.ref === 'name') {
+    const prov = store.params.province
+    if (prov) {
+      const names = cands.pairs.filter(([p2]) => p2 === prov).map(([, n]) => n)
+      if (names.length) return names.map((v) => ({ value: v, label: v }))
+    }
+    return cands.names.map((v) => ({ value: v, label: v }))
+  }
+  return []
+}
+
+function canSelect(p) {
+  if (p.type !== 'select') return false
+  if (p.ref) return refOptions(p).length > 0
+  return true
+}
 
 const filled = computed(() => {
   const m = store.currentModule
@@ -91,13 +134,17 @@ const statusTone = computed(() => {
         :label="`${p.label}${p.required ? ' *' : ''}`"
       >
         <el-select
-          v-if="p.type === 'select'"
+          v-if="canSelect(p)"
           v-model="store.params[p.key]"
           :placeholder="`选择${p.label}`"
+          :filterable="!!p.ref"
+          :allow-create="!!p.ref"
           style="width: 100%"
         >
-          <el-option v-for="o in p.options" :key="o.value" :value="o.value" :label="o.label" />
+          <el-option v-for="o in refOptions(p)" :key="o.value" :value="o.value" :label="o.label" />
         </el-select>
+
+        <el-input v-else-if="p.type === 'string'" v-model="store.params[p.key]" :placeholder="p.placeholder || p.label" />
 
         <el-switch v-else-if="p.type === 'boolean'" v-model="store.params[p.key]" />
 

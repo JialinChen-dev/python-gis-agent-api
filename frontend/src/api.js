@@ -42,6 +42,13 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
+// 参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选，空则全量）
+// 返回数据库参照库实际存在的省份/区域候选 {provinces, names, pairs}，供表单下拉级联
+export function fetchRefCandidates(module) {
+  const qs = module ? `?module=${encodeURIComponent(module)}` : ''
+  return request(`/api/v1/llm/ref_candidates${qs}`)
+}
+
 // VLM 参照矢量面精修专用端点：上传 TIF + 模块/区域 + 可选补充指令，重跑精修
 // 执行前确认弹窗"补充指令重新精修"调用此端点，返回 refine_vector 完整结果
 export function refineVector({ module, tifFile, province, areaName, refPolygons, instruction }) {

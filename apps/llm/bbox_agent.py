@@ -204,6 +204,43 @@ def _polygon_summary(polys):
     return summary
 
 
+def _geojson_to_polys(geojson_str):
+    """GeoJSON FeatureCollection 字符串 → shapely 多边形列表；失败返回 []。"""
+    if not geojson_str:
+        return []
+    try:
+        from shapely.geometry import shape as _shape
+        data = json.loads(geojson_str)
+        out = []
+        for f in data.get("features", []):
+            g = f.get("geometry")
+            if g:
+                try:
+                    p = _shape(g)
+                    if not p.is_empty:
+                        out.append(p)
+                except Exception:  # noqa: BLE001
+                    continue
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _render_preview_dataurl(tif_path, polygons, max_dim=None):
+    """渲染 影像+红面叠加 图 → base64 data URL（供前端确认弹窗/节点决策展示）。
+
+    无面/渲染失败返回 None（前端回退纯文本）。尺寸用 VECTOR_REFINE_PREVIEW_SIDE
+    （默认 1024），区别于 VLM 输入用的 VECTOR_REFINE_MAX_RENDER_SIDE，控制响应体积。
+    """
+    if not polygons:
+        return None
+    max_dim = max_dim or _cfg("VECTOR_REFINE_PREVIEW_SIDE", 1024)
+    jpeg = render_overlay_polygon(str(tif_path), list(polygons), max_dim=max_dim)
+    if not jpeg:
+        return None
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+
+
 def _vector_tools():
     return [
         _tool("get_extent", "获取影像全幅范围（EPSG:4326）与像素尺寸"),
@@ -310,6 +347,7 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
 
     polys = list(ref_gdf_4326.geometry) if ref_gdf_4326 is not None else []
     orig_geojson = _polygons_geojson(polys)
+    orig_polys = list(polys)  # 原面集快照：add/remove 只改列表成员，浅拷贝即可
     if not polys:
         return _vector_result(orig_geojson, orig_geojson, 0, [], degraded=True, reason="无参照面可精修")
 
@@ -318,6 +356,12 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         # 缓存 key 需基于面集几何摘要（数量 + 原面 GeoJSON），不能传 int
         cached = _cache_get(_cache_key(tif_path, module, orig_geojson))
         if cached:
+            # 缓存只存 polygon 结果；预览图返回前现渲染，避免缓存带过期图/大 base64
+            cached = dict(cached)
+            cached["orig_render"] = _render_preview_dataurl(
+                tif_path, _geojson_to_polys(cached.get("orig_polygons")))
+            cached["refined_render"] = _render_preview_dataurl(
+                tif_path, _geojson_to_polys(cached.get("refined_polygons")))
             return cached
 
     max_steps = max_steps or _cfg("VECTOR_REFINE_MAX_STEPS", 4)
@@ -346,12 +390,23 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         ]
         tools = _vector_tools()
         finalized = False
+        last_vlm_text = ""  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
         for _ in range(max_steps):
             steps += 1
             msg = vision.vision_chat(messages, tools=tools)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                break  # 无工具调用 → 未收敛，回退原参照面
+                # 诊断：记录 VLM 纯文本返回内容（截断），避免对「未提交」原因抓瞎
+                text = (msg.get("content") or "").strip()[:200]
+                if not text:
+                    text = f"（无文本，message 键={sorted(msg.keys())}）"
+                last_vlm_text = text
+                # 兜底重试：VLM 只返回文本而未调工具时，追加提示再给机会（受 max_steps 限制）
+                messages.append({
+                    "role": "user",
+                    "content": "请直接调用 finalize_polygon 工具提交最终面集并结束流程，不要只返回文本。",
+                })
+                continue
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 name = fn.get("name") or ""
@@ -383,14 +438,22 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
                 break
 
         refined_geojson = _polygons_geojson(polys)
+        # 前端决策预览图：原面/精修面各渲染一张 1024px 影像+红面叠加图（本地渲染，非付费推理）
+        orig_render = _render_preview_dataurl(tif_path, orig_polys)
+        refined_render = _render_preview_dataurl(tif_path, polys)
         if not finalized:
+            detail = f"（第{steps}轮仍仅返回文本：{last_vlm_text}）" if last_vlm_text else ""
             return _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=True,
-                                  reason="VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）")
-        result = _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=False)
+                                  reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
+                                  orig_render=orig_render, refined_render=refined_render)
+        result = _vector_result(orig_geojson, refined_geojson, steps, actions, degraded=False,
+                                orig_render=orig_render, refined_render=refined_render)
         if cache_ttl > 0:
             # 写 key 必须与读 key 一致（原面集 GeoJSON）——此前误用 len(polys)（整数且循环后可变）
             # 导致缓存永不命中，红线#3b 重复付费推理防护失效
-            _cache_set(_cache_key(tif_path, module, orig_geojson), result, cache_ttl)
+            # 缓存剥离 base64 预览（只存 polygon 结果），命中路径返回前现渲染
+            cacheable = {k: v for k, v in result.items() if k not in ("orig_render", "refined_render")}
+            _cache_set(_cache_key(tif_path, module, orig_geojson), cacheable, cache_ttl)
         return result
     except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
         logger.warning("refine_vector 熔断回退原参照面: %s", exc, exc_info=True)
@@ -398,8 +461,13 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
                               reason=f"VLM 调用失败：{exc}")
 
 
-def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=False, reason=None):
-    """矢量面精修结果：多边形用 GeoJSON FeatureCollection 字符串表示。"""
+def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=False, reason=None,
+                   orig_render=None, refined_render=None):
+    """矢量面精修结果：多边形用 GeoJSON FeatureCollection 字符串表示。
+
+    orig_render/refined_render：影像+红面叠加 base64 data URL（前端确认弹窗/节点
+    并排展示用）；无面/渲染失败为 None，前端回退文本。
+    """
     confidence = "low" if degraded else "medium"
     if not degraded:
         for a in actions:
@@ -416,4 +484,6 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
         "actions": actions,
         "degraded": degraded,
         "reason": reason,
+        "orig_render": orig_render,
+        "refined_render": refined_render,
     }

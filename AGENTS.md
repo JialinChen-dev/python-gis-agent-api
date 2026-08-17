@@ -117,7 +117,10 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `REF_MODEL_TYPES` 模块→model_type 映射。`apps/core/raster.py:render_overlay_polygon` 画多边形叠加。
 - 触发：`POST /api/v1/llm/parse` 带可选 `tif_file`（multipart）→ 先本地判断 bbox（响应
   `bbox_check`，零 VLM token），再查参照面触发 `refine_vector`，响应含 `vector_refinement`
-  （orig_polygons/refined_polygons/confidence/actions，GeoJSON FeatureCollection 字符串）。
+  （orig_polygons/refined_polygons/confidence/steps/actions/degraded/reason，GeoJSON FeatureCollection
+  字符串）**+ `orig_render`/`refined_render`**（1024px 影像+红面叠加 base64 data URL，供前端
+  确认弹窗/节点并排展示决策；无面/渲染失败为 None）。**缓存只存 polygon 结果，预览图返回前
+  现渲染**；`conversation_message.data` 持久化时经 `_persist_sanitized` 剥离预览（`service.py`）。
 - **补充指令重精修端点**：`POST /api/v1/llm/bbox_refine`（`ParseViewSet.bbox_refine`，
   `RefineBboxRequestSerializer`：`tif_file`/`module`/`province`/`area_name`/`bbox`/可选
   `ref_polygons`/`instruction`）→ 直接调 `refine_vector` 重跑。确认弹窗"补充指令重新精修"调用它。
@@ -126,10 +129,11 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 流水线第 4 节点（AiDetectNode 之后、ResultNode 之前），内置 VLM 参照矢量面精修开关，
   **默认开启**，偏好经 `localStorage('bbox_refine_enabled')` 持久化（`store.vectorRefineEnabled`）。
 - 开关关闭 → `AiChatNode.send()` 不传 `tif_file` → 后端不触发精修，直接执行。
-- 开关开启 → 节点内展示 原面→精修面 面数 + 置信度；`store.submit()` 执行前**只要本轮有
+- 开关开启 → 节点内展示 原面→精修面 面数 + 置信度 + **影像+红面叠加预览图（orig_render/
+  refined_render 并排）**；`store.submit()` 执行前**只要本轮有
   `vector_refinement`（无论 skipped/degraded/无变化）一律弹窗**（`RefineConfirmDialog.vue`，
   `store.askRefineDecision`/`settleRefineDecision` Promise 桥接）：
-  - 展示 原面→精修面 面数 + 置信度 + bbox_check 状态；
+  - 展示 原面→精修面 面数 + 置信度 + bbox_check 状态 + **两张红面叠加预览图并排对比**；
   - 三按钮：**确认使用精修面** / **放弃精修，用原面** / **取消执行**；
   - 弹窗下方**补充指令输入框** + "重新精修" → 调 `/api/v1/llm/bbox_refine` 重跑，刷新展示后再决定。
   - **绝不静默降为原面**：无变化/降级/跳过也展示并询问，由用户决定。
@@ -141,6 +145,11 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 红线#3 修订（用户确认）：本路径允许将**完整分辨率渲染图**上传公网 VLM API；
   原始 TIF 二进制因接口格式限制（image_url 仅收 jpeg/png）仍不直接外发，渲染后发送。
   预检路径 `PRECHECK_MAX_IMAGE_SIDE=512` 不受影响。配置见 settings `VECTOR_REFINE_*`。
+- 关键配置：`VECTOR_REFINE_MAX_STEPS`（默认 6，工具循环轮数上限）、
+  `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长）、
+  `VECTOR_REFINE_PREVIEW_SIDE`（1024，前端决策预览图边长）、`VECTOR_REFINE_CACHE_TTL`（3600）。
+  `LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen
+  系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）。
 - `POST /api/v1/{module}/preview`（`BaseViewSet.upload_preview`）：上传单个 TIF → 降采样
   JPEG data URL + 4326 bounds + 宽高 + ref，供前端把 bbox/精修面叠加到影像上。
 

@@ -191,6 +191,15 @@ LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
 # 本地地名参照表开关（查表优先，避免模型猜地名）
 LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() == "true"
 
+# === 阶段一扩展：参照字典候选（apps.foundation.geo.ref_vector）===
+# LLM 传参 province/area_name 必须取自 PostGIS 参照库（common_user_vectors）实际存在的值，
+# 三层防线：schema 枚举注入 → validate 归一化兜底 → lookup_ref_region 工具；DB 不可用时全部优雅降级
+REF_DICT_ENABLED = os.environ.get("REF_DICT_ENABLED", "true").lower() == "true"
+# 候选查询结果缓存 TTL（秒）；参照数据变更后最长该时长生效
+REF_DICT_CACHE_TTL = int(os.environ.get("REF_DICT_CACHE_TTL", "3600"))
+# schema 枚举条数上限（防 prompt 膨胀）；超出截断并提示用 lookup_ref_region 检索
+REF_DICT_MAX_ENUM = int(os.environ.get("REF_DICT_MAX_ENUM", "30"))
+
 # === 阶段一扩展：RAG 知识库问答（apps.llm.knowledge / classify）===
 # 非参数检测类问题（项目内容/流程节点/当前进度）走知识库向量检索回答；
 # embedding API 不可用时降级关键词检索，降级一律随响应告知用户（notices），绝不静默

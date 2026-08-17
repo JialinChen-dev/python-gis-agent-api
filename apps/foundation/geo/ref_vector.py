@@ -13,6 +13,7 @@ leg_occupy_land / leg_tsm / vgt_des）+ water_auto 的参照矢量面全部来�
 """
 
 import logging
+import time
 
 import geopandas as gpd
 import psycopg2
@@ -36,6 +37,133 @@ REF_MODEL_TYPES = {
     "water_auto": "水体掩膜",
     "black_water": None,  # 无 PG 参照，走 NDWI 自动提取
 }
+
+# 模块 → 区域参数字段名（各模块 serializer 实际字段名：leg_ena/forest_land_optics/
+# leg_occupy_land/leg_tsm → area_name；vgt_des → areaname；water_auto/clip_connectfunc → name）。
+# LLM 传参的 JSON key 必须与之一字不差，归一化层按本表把串字段重写（见 normalize_ref_params）。
+REF_FIELD_NAMES = {
+    "vgt_des": "areaname",
+    "water_auto": "name",
+    "clip_connectfunc": "name",
+}
+
+# 行政区后缀剥离表（归一化模糊匹配用，从长到短，避免「特别行政区」被「区」截断）
+_STRIP_SUFFIXES = (
+    "维吾尔自治区", "特别行政区", "壮族自治区", "回族自治区",
+    "自治区", "自治州", "自治县", "自治旗", "林区", "特区",
+    "地区", "盟", "省", "市", "县", "区",
+)
+
+
+def ref_field_names(module_key):
+    """返回 (省份字段名, 区域字段名)；非参照模块返回 (None, None)。"""
+    if module_key not in REF_MODEL_TYPES or not REF_MODEL_TYPES.get(module_key):
+        return None, None
+    return "province", REF_FIELD_NAMES.get(module_key, "area_name")
+
+
+def _normalize(text):
+    """候选/输入值归一化：全角→半角、去空白、去行政区后缀（仅用于模糊匹配，不改写原值）。"""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:
+            out.append(chr(code - 0xFEE0))
+        else:
+            out.append(ch)
+    s = "".join(out).strip()
+    for suffix in _STRIP_SUFFIXES:
+        if s.endswith(suffix):
+            s = s[: -len(suffix)].rstrip()
+    return s
+
+
+_REF_CACHE = {}
+
+
+def query_ref_candidates(model_type=None, keyword=None):
+    """查询数据库参照候选（省份/区域名），供 schema 枚举注入、LLM 检索与前端下拉使用。
+
+    返回 {"provinces": [...], "names": [...], "pairs": [[prov, name], ...]}；
+    数据库不可用/无数据时返回全空结构（调用方降级，绝不抛异常）。
+    结果按模块级 TTL 内存缓存（settings.REF_DICT_CACHE_TTL）。
+    """
+    if not getattr(settings, "REF_DICT_ENABLED", True):
+        return {"provinces": [], "names": [], "pairs": []}
+    cache_key = f"{model_type or ''}|{keyword or ''}"
+    now = time.monotonic()
+    cached = _REF_CACHE.get(cache_key)
+    if cached and now - cached[0] < getattr(settings, "REF_DICT_CACHE_TTL", 3600):
+        return cached[1]
+
+    sql = (
+        "SELECT DISTINCT cv.province, cv.name FROM common_user_vectors cv "
+        "INNER JOIN s_features sf ON sf.uniqid = cv.uniqid "
+    )
+    params = []
+    conds = []
+    if model_type:
+        conds.append("sf.model_type = %s")
+        params.append(model_type)
+    if keyword:
+        conds.append("(cv.province LIKE %s OR cv.name LIKE %s)")
+        params.extend([f"%{keyword}%", f"%{keyword}%"])
+    if conds:
+        sql += "WHERE " + " AND ".join(conds) + " "
+    sql += "ORDER BY cv.province, cv.name"
+
+    try:
+        conn = _db_connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 —— DB 不可用一律降级为空候选，不阻断主链路
+        logger.warning("ref_vector: 参照候选查询失败（数据库不可用？），降级为空候选", exc_info=True)
+        data = {"provinces": [], "names": [], "pairs": []}
+        _REF_CACHE[cache_key] = (now, data)
+        return data
+
+    seen_p, seen_n, pairs = [], [], []
+    for prov, name in rows:
+        prov = (prov or "").strip()
+        name = (name or "").strip()
+        if prov and prov not in seen_p:
+            seen_p.append(prov)
+        if name and name not in seen_n:
+            seen_n.append(name)
+        if prov and name:
+            pairs.append([prov, name])
+    data = {"provinces": seen_p, "names": seen_n, "pairs": pairs}
+    _REF_CACHE[cache_key] = (now, data)
+    return data
+
+
+def normalize_ref_value(value, candidates):
+    """把用户/LLM 提供的区域值改写为候选库中的精确值（未命中返回 None）。
+
+    匹配策略：精确 → 归一化后精确（全角/空白/行政区后缀）→ 包含匹配。
+    candidates 为空（DB 不可用/空库）或 value 为空时透传原值，由调用方决定是否放行。
+    """
+    if value is None or value == "":
+        return value
+    if not candidates:
+        return value
+    if value in candidates:
+        return value
+    nv = _normalize(value)
+    if not nv:
+        return None
+    for cand in candidates:
+        if _normalize(cand) == nv:
+            return cand
+    for cand in candidates:
+        nc = _normalize(cand)
+        if nc and (nc in nv or nv in nc):
+            return cand
+    return None
 
 
 def _db_connect():

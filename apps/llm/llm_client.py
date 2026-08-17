@@ -19,6 +19,10 @@ class LlmUnconfigured(LlmError):
     """未配置 LLM 服务地址。"""
 
 
+class LlmCancelled(LlmError):
+    """用户点击「停止」取消本轮对话（cancel_check 命中）。"""
+
+
 def _endpoint(base_url=None) -> str:
     base = (base_url or settings.LLM_BASE_URL or "").rstrip("/")
     if not base:
@@ -34,11 +38,14 @@ def _endpoint(base_url=None) -> str:
     return f"{base}/v1/chat/completions"
 
 
-def _chat(payload, *, timeout=None, api_key=None, base_url=None):
+def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=None):
     """底层请求发送：构造 headers + POST + 状态码检查 + choices[0].message 解析。
 
     供文本 chat_completion 与视觉 vision_chat 复用。timeout 缺省用 settings.LLM_TIMEOUT；
     api_key/base_url 缺省用文本链路配置，视觉链路可传入独立的 LLM_VISION_*。
+    cancel_check：可选回调（如用户点击「停止」后置位的取消令牌），传入时改为
+    stream=True 读取响应体、边读边轮询（每次迭代检查），命中抛 LlmCancelled，
+    让取消在响应到达前生效而非等完整个 LLM 超时。
     任何失败抛 LlmError / LlmUnconfigured，不静默吞掉。
     """
     headers = {"Content-Type": "application/json"}
@@ -46,28 +53,60 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None):
     if key:
         headers["Authorization"] = f"Bearer {key}"
 
+    if cancel_check is not None:
+        try:
+            if cancel_check():
+                raise LlmCancelled("用户已停止本轮对话")
+        except LlmCancelled:
+            raise
+
     try:
+        post_kwargs = {
+            "timeout": timeout or settings.LLM_TIMEOUT,
+            # 直连 LLM 服务，不走系统代理：部分机器系统代理（如本地抓包/加速
+            # 软件）会返回自身证书导致 SSL 验证失败（unable to get local issuer）
+            "proxies": {"http": None, "https": None},
+        }
+        if cancel_check is not None:
+            # 需要取消轮询时才启用流式读取（边读边检查），保持无取消场景行为不变
+            post_kwargs["stream"] = True
         resp = requests.post(
-            _endpoint(base_url), json=payload, headers=headers,
-            timeout=timeout or settings.LLM_TIMEOUT,
+            _endpoint(base_url), json=payload, headers=headers, **post_kwargs,
         )
     except requests.RequestException as exc:
         raise LlmError(f"请求 LLM 失败：{exc}")
 
-    if resp.status_code >= 400:
-        raise LlmError(f"LLM 接口返回 {resp.status_code}：{resp.text[:300]}")
+    try:
+        if cancel_check is not None:
+            chunks = []
+            for chunk in resp.iter_content(chunk_size=8192):
+                if cancel_check():
+                    raise LlmCancelled("用户已停止本轮对话")
+                chunks.append(chunk)
+            # 循环结束后再查一次：单块/末块响应在最后一块落地后、解析前仍需可取消
+            if cancel_check():
+                raise LlmCancelled("用户已停止本轮对话")
+            resp._content = b"".join(chunks)
 
-    data = resp.json()
+        if resp.status_code >= 400:
+            raise LlmError(f"LLM 接口返回 {resp.status_code}：{resp.text[:300]}")
+
+        data = resp.json()
+    finally:
+        resp.close()
+
     try:
         return data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
         raise LlmError(f"LLM 响应缺少 choices：{str(data)[:300]}")
 
 
-def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, max_tokens=None):
+def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, max_tokens=None,
+                    cancel_check=None):
     """调用 chat/completions，返回 choices[0].message（dict）。
 
     tools 存在时以 Function Calling 方式请求；模型可能返回 tool_calls。
+    cancel_check：可选取消回调（详见 _chat）。
     """
     payload = {
         "model": settings.LLM_MODEL,
@@ -78,4 +117,4 @@ def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, 
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice or "auto"
-    return _chat(payload)
+    return _chat(payload, cancel_check=cancel_check)

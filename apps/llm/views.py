@@ -14,12 +14,13 @@ from apps.core.pagination import StandardPagination
 from apps.core.serializers import sanitize_filename
 from apps.core.views import BaseViewSet
 
-from . import bbox_agent
+from . import bbox_agent, cancel
 from .context import run_manual_summary
-from .llm_client import LlmError, LlmUnconfigured
+from .llm_client import LlmCancelled, LlmError, LlmUnconfigured
 from .models import Conversation
 from .precheck import run_precheck
 from .serializers import (
+    CancelRequestSerializer,
     ConversationDetailSerializer,
     ConversationSerializer,
     ParseRequestSerializer,
@@ -115,6 +116,9 @@ class ParseViewSet(viewsets.ViewSet):
                 {"error": str(exc), "status_code": status.HTTP_400_BAD_REQUEST},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        except LlmCancelled:
+            # 用户点击「停止」：非错误，返回 200 cancelled 供前端展示「已停止」
+            return Response({"cancelled": True, "message": "已停止"})
         except LlmError as exc:
             logger.exception("LLM parse 调用失败")
             return Response(
@@ -125,6 +129,22 @@ class ParseViewSet(viewsets.ViewSet):
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
         return Response(result)
+
+    @action(detail=False, methods=["post"])
+    def cancel(self, request):
+        """停止当前对话：写入 Redis 取消令牌，正在执行的 parse 链路在下一检查点中断。
+
+        前端点击「停止」时调用（先 abort fetch，再调本端点让后端线程真正停）；
+        幂等：无执行中的请求时只是写入一个会过期（60s）的标记，无副作用。
+        """
+        serializer = CancelRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if cancel.mark(serializer.validated_data["conversation_id"]):
+            return Response({"cancelled": True})
+        return Response(
+            {"cancelled": False, "error": "取消信号写入失败（Redis 不可用，仅断开前端连接）"},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
 
     @action(detail=False, methods=["post"])
     def bbox_refine(self, request):

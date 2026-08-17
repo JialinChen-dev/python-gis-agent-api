@@ -57,7 +57,8 @@ export function refineVector({ module, tifFile, province, areaName, refPolygons,
 
 // 阶段一：大模型智能参数提取（apps.llm.parse）
 // multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
-export function parseParams({ module, message, history, files, conversationId, tifFile }) {
+// signal：AbortController.signal，用于点击「停止」时中止请求
+export function parseParams({ module, message, history, files, conversationId, tifFile, signal }) {
   const form = new FormData()
   if (module) form.append('module', module)
   form.append('message', message)
@@ -65,7 +66,16 @@ export function parseParams({ module, message, history, files, conversationId, t
   if (files?.length) form.append('files', JSON.stringify(files))
   if (conversationId != null) form.append('conversation_id', String(conversationId))
   if (tifFile) form.append('tif_file', tifFile)
-  return request('/api/v1/llm/parse', { method: 'POST', body: form })
+  return request('/api/v1/llm/parse', { method: 'POST', body: form, signal })
+}
+
+// 停止当前对话：写入后端 Redis 取消令牌，正在执行的 parse 链路轮询命中即中断
+export function cancelParse({ conversationId }) {
+  return request('/api/v1/llm/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: conversationId }),
+  })
 }
 
 // ---- 对话记忆（长期记忆：会话 CRUD / 手动摘要）----

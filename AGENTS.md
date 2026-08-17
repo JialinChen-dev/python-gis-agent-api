@@ -64,6 +64,10 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api
 
 `apps/llm/service.py` + `apps/llm/classify.py` 的提示词与编排策略：
 
+- **LLM 请求直连（不走系统代理）**：`apps/llm/llm_client.py:_chat` 与 `apps/llm/knowledge.py:embed_texts` 的所有 requests 调用显式传
+  `proxies={"http": None, "https": None}`。原因：部分机器启用了系统代理（如本地抓包/加速软件），代理返回自身证书导致
+  SSL 验证失败（`unable to get local issuer certificate`）。LLM/VLM/Embedding 均为公网 API，应直连；此设置不影响
+  其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。
 - **多轮增量参数修改**：`_run_tool_loop(messages, module, prev_module, prev_params)` 从最近一条
   `mode=parse` 的 assistant 消息 `data` 取出上轮 `(module, params)`（`_last_parse_result`），
   以 system 消息「上一轮已确认的参数」注入（`_prev_params_message`）。规则：**以最新一轮对话为准**
@@ -238,3 +242,4 @@ docker compose up -d --build
 - 临时文件 TTL：`TEMP_TTL_MINUTES`（默认 1440 分钟 = 24 小时）
 - Dockerfile 中引用的 `scripts/entrypoint.sh` 仓库中尚不存在
 - 无 CI 配置、无 pre-commit、无 Makefile、无 pyproject.toml
+- 每当上下文窗口超过40%后自动触发/compact，需选择合适的时机，不需要人工同意

@@ -84,6 +84,7 @@ docker compose exec django python manage.py <command>
 ```
 /api/v1/llm/
   POST parse              → 阶段一：大模型参数解析（Function Calling，含 search_catalog/dispatch_image 工具；可选 multipart `tif_file` 触发 VLM bbox 精修，见下）
+  POST cancel             → 停止当前对话（body `conversation_id`）：写入 Redis 取消令牌（`apps/llm/cancel.py`），执行中的 parse/精修链路轮询命中即抛 `LlmCancelled` → 返回 200 `{"cancelled":true}`（前端「停止」按钮：`AbortController` + cancel 端点，详见 AGENTS.md「LLM 扩展：对话停止」）
   POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）
   GET/POST/DELETE conversations → 对话记忆（短期滑动窗口 + 长期 MySQL 会话）
 ```
@@ -124,5 +125,6 @@ docker compose exec django python manage.py <command>
 ## 设置与部署
 
 - `manage.py` 通过 `python-dotenv` 加载 `.env`；`config/settings_local.py` 覆盖（不提交，Windows 本地含 GDAL/PROJ 路径兜底）。
+- **LLM/VLM/Embedding 请求直连不走系统代理**：`apps/llm/llm_client.py:_chat` 与 `apps/llm/knowledge.py:embed_texts` 的 requests 调用显式传 `proxies={"http": None, "https": None}`（系统代理如本地抓包/加速软件会返回自身证书导致 `unable to get local issuer certificate` SSL 验证失败）。
 - 阶段零视觉 VLM 配置：`LLM_VISION_MODEL`（默认 `qwen3-vl-flash`）、`LLM_VISION_API_KEY` / `LLM_VISION_BASE_URL`（独立于文本 LLM key，未设回退 `LLM_API_KEY`/`LLM_BASE_URL`）；`LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen 系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）；预检阈值 `PRECHECK_CLOUD_THRESHOLD`（60）/ `PRECHECK_STRIPE_THRESHOLD`（50）。**替代影像推荐走影像目录数据库（`apps.imagery`，PostGIS），无外部检索 API**。
 - Docker：7 个服务 django（gunicorn+uvicorn :8000）、celery_worker、celery_beat、redis、mysql、postgis、nginx（:80）。细节见 `deploy.md`。

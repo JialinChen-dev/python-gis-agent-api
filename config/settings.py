@@ -1,4 +1,4 @@
-import os
+﻿import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -18,20 +18,20 @@ INSTALLED_APPS = [
     "rest_framework",
 
     "corsheaders",
-    "apps.core.apps.CoreConfig",
-    "apps.atmos_trace.apps.AtmosTraceConfig",
-    "apps.black_water.apps.BlackWaterConfig",
-    "apps.clip_connectfunc.apps.ClipConnectfuncConfig",
-    "apps.est_ph.apps.EstPhConfig",
-    "apps.forest_land_optics.apps.ForestLandOpticsConfig",
-    "apps.leg_ena.apps.LegEnaConfig",
-    "apps.leg_occupy_land.apps.LegOccupyLandConfig",
-    "apps.leg_tsm.apps.LegTsmConfig",
-    "apps.sea_ea.apps.SeaEaConfig",
-    "apps.vgt_des.apps.VgtDesConfig",
-    "apps.water_auto.apps.WaterAutoConfig",
-    "apps.llm.apps.LlmConfig",
-    "apps.imagery.apps.ImageryConfig",
+    "apps.foundation.apps.CoreConfig",
+    "apps.services.atmos_trace.apps.AtmosTraceConfig",
+    "apps.services.black_water.apps.BlackWaterConfig",
+    "apps.services.clip_connectfunc.apps.ClipConnectfuncConfig",
+    "apps.services.est_ph.apps.EstPhConfig",
+    "apps.services.forest_land_optics.apps.ForestLandOpticsConfig",
+    "apps.services.leg_ena.apps.LegEnaConfig",
+    "apps.services.leg_occupy_land.apps.LegOccupyLandConfig",
+    "apps.services.leg_tsm.apps.LegTsmConfig",
+    "apps.services.sea_ea.apps.SeaEaConfig",
+    "apps.services.vgt_des.apps.VgtDesConfig",
+    "apps.services.water_auto.apps.WaterAutoConfig",
+    "apps.agent.apps.LlmConfig",
+    "apps.services.catalog.apps.ImageryConfig",
 ]
 
 MIDDLEWARE = [
@@ -121,9 +121,9 @@ REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
     ],
-    "EXCEPTION_HANDLER": "apps.core.exceptions.core_exception_handler",
+    "EXCEPTION_HANDLER": "apps.api.v1.common.exceptions.core_exception_handler",
     "UNAUTHENTICATED_USER": None,
-    "DEFAULT_PAGINATION_CLASS": "apps.core.pagination.StandardPagination",
+    "DEFAULT_PAGINATION_CLASS": "apps.api.v1.common.pagination.StandardPagination",
     "PAGE_SIZE": 20,
 }
 

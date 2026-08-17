@@ -4,6 +4,7 @@ import {
   submitTask, fetchTask,
   listConversations, createConversation, getConversation,
   deleteConversation as deleteConversationApi, summarizeConversation,
+  refineVector,
 } from './api'
 import { MODULES, getModule } from './modules'
 import config from './config'
@@ -69,6 +70,8 @@ export const store = reactive({
   vectorRefineEnabled: loadBboxRefinePref(),  // 沿用 localStorage 键 bbox_refine_enabled
   // 最近一次 parse 的 vector_refinement（skipped 也存，便于节点展示）
   vectorRefinement: null,
+  // 自动精修进行中（参数+图像就绪后自动启动，去重/防抖）
+  refiningRefine: false,
   // bbox 轻量校验结果（parse 响应 bbox_check）
   bboxCheck: null,
   // 本次精修是否已确认/放弃（已确认则执行不再弹框）
@@ -304,6 +307,46 @@ export function onParamsFilled(valid) {
 }
 
 // ---------------- 任务提交与轮询 ----------------
+// ---- 算法区域精修：自动启动（skill）----
+// 参数（module/province/area_name）与 TIF 图像就绪后自动调 /bbox_refine 启动精修，
+// 结果写入 store.vectorRefinement 走既有弹窗确认链路。去重/防抖：
+// - 仅当尚无 vectorRefinement（parse 未产出）时触发，避免与对话解析双跑；
+// - 800ms 防抖吸收参数编辑连发；refiningRefine 防并发；
+// - 失败静默（节点空态即可，不阻断流程）。
+let _refineDebounce = null
+let _refineSeq = 0
+
+export function maybeAutoRefine() {
+  if (!store.vectorRefineEnabled) return
+  if (!store.uploadReady) return
+  if (!store.moduleLocked) return
+  const province = store.params.province || store.params.areaname || store.params.name
+  const areaName = store.params.area_name || store.params.areaname
+  if (!province || !areaName) return
+  if (store.vectorRefinement || store.refiningRefine) return
+
+  const seq = ++_refineSeq
+  if (_refineDebounce) clearTimeout(_refineDebounce)
+  _refineDebounce = setTimeout(async () => {
+    if (seq !== _refineSeq) return
+    const tifFile = store.uploadFiles[0]?.raw || store.uploadFiles[0] || null
+    if (!tifFile) return
+    store.refiningRefine = true
+    try {
+      const fresh = await refineVector({ module: store.moduleKey, tifFile, province, areaName })
+      if (fresh && !fresh.error) {
+        store.vectorRefinement = fresh
+        if (fresh.bbox_check) store.bboxCheck = fresh.bbox_check
+        store.nodeStatus.refine = 'ready'
+      }
+    } catch (e) {
+      console.warn('自动精修失败（静默）:', e)
+    } finally {
+      store.refiningRefine = false
+    }
+  }, 800)
+}
+
 // ---- 算法区域精修：执行前一律弹窗（由 RefineConfirmDialog.vue 渲染）----
 // askRefineDecision：设置待确认状态并返回 Promise；对话框 settleRefineDecision 回传决策。
 // 只要启用精修且本轮有 vector_refinement（无论 skipped/degraded/无变化），都必须弹窗展示并由用户决定，绝不静默。

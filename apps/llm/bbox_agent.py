@@ -1,7 +1,15 @@
-"""参照矢量面精修 Agent（策划阶段一 A3，VLM 语义判断 + 本机几何）。
+"""参照矢量面精修 Skill（自包含单元，策划阶段一 A3，VLM 语义判断 + 本机几何）。
 
-以视觉 VLM（qwen3-vl-flash）为底层，通过 Function Calling 工具循环判断参照矢量面
-（s_features/common_user_vectors 命中的目标特征面）是否**漏加/多余**并增删修改。
+输入：module + TIF 路径 + 4326 参照面 GDF + 用户意图；输出：精修面 GeoJSON
+（refined_polygons）+ 原面/精修面叠加预览图（orig_render/refined_render）+ confidence/
+actions/degraded/reason。全配置化（VECTOR_REFINE_*、VECTOR_REFINE_MODEL），熔断红线#2。
+
+精修模型用 VECTOR_REFINE_MODEL（默认 qwen3-vl-plus，比预检的 qwen3-vl-flash 更适合
+看图 + 多轮工具推理）。**强制工具**：tool_choice=VECTOR_REFINE_FORCE_TOOL_CHOICE
+（默认 required），每轮必调工具；末轮改用指定 finalize_polygon 的 tool_choice 兜底收敛，
+循环直到模型调 finalize_polygon 或耗尽 VECTOR_REFINE_MAX_STEPS。provider 拒收
+required/指定函数时降级 auto 重试一次。
+
 VLM 看完整分辨率渲染图（红线#3 修订：完整分辨率渲染图可出本机，原始 TIF 二进制
 仍不外发），面集由本机维护（几何由 measure_feature_region 像素检测生成，VLM 只回传
 工具调用、绝不回显坐标，避免撑爆上下文）。bbox 裁剪不再做 VLM 像素精修（仅本地判断）。
@@ -27,6 +35,7 @@ from apps.core.featuremask import measure_feature_region
 from apps.core.raster import render_overlay_polygon, tif_bounds_4326
 
 from . import vision
+from .llm_client import LlmError
 
 logger = logging.getLogger(__name__)
 
@@ -391,9 +400,30 @@ def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None
         tools = _vector_tools()
         finalized = False
         last_vlm_text = ""  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
+        refine_model = _cfg("VECTOR_REFINE_MODEL", "qwen3-vl-plus")
+        refine_max_tokens = _cfg("VECTOR_REFINE_MAX_TOKENS", 4096)
+        force_choice = _cfg("VECTOR_REFINE_FORCE_TOOL_CHOICE", "required")
         for _ in range(max_steps):
             steps += 1
-            msg = vision.vision_chat(messages, tools=tools)
+            # 强制工具：默认 required，每轮必调工具（VLM 无法再返回纯文本脱逃）；
+            # 末轮（steps >= max_steps-1）改用指定 finalize_polygon 的 tool_choice 兜底收敛，
+            # 解决「required 只强制调工具、不保证调 finalize」的问题。
+            choice = force_choice
+            if steps >= max_steps - 1:
+                choice = {"type": "function", "function": {"name": "finalize_polygon"}}
+            try:
+                msg = vision.vision_chat(
+                    messages, tools=tools, tool_choice=choice,
+                    model=refine_model, max_tokens=refine_max_tokens,
+                )
+            except LlmError as exc:
+                # provider 拒收 required/指定函数（部分兼容服务 4xx）→ 降级 auto 重试一次；
+                # 仍失败则由外层熔断回退原面（红线#2）
+                logger.warning("refine tool_choice %r 被拒，降级 auto 重试: %s", choice, exc)
+                msg = vision.vision_chat(
+                    messages, tools=tools, tool_choice="auto",
+                    model=refine_model, max_tokens=refine_max_tokens,
+                )
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 # 诊断：记录 VLM 纯文本返回内容（截断），避免对「未提交」原因抓瞎

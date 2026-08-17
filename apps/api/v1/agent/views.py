@@ -146,6 +146,26 @@ class ParseViewSet(viewsets.ViewSet):
             status=status.HTTP_502_BAD_GATEWAY,
         )
 
+    @action(detail=False, methods=["get"])
+    def ref_candidates(self, request):
+        """参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选）。
+
+        返回数据库参照库（common_user_vectors/s_features）实际存在的省份/区域候选，
+        供前端下拉级联与 LLM 检索复用；数据库不可用时返回空列表（200，前端静默回退输入框）。
+        """
+        from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_candidates
+
+        module = request.query_params.get("module")
+        if module and (module not in REF_MODEL_TYPES or not REF_MODEL_TYPES.get(module)):
+            return Response(
+                {"error": f"未知模块 {module}", "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        model_type = REF_MODEL_TYPES.get(module) if module else None
+        data = query_ref_candidates(model_type=model_type)
+        data["source"] = "pg" if (data.get("provinces") or data.get("names")) else "empty"
+        return Response(data)
+
     @action(detail=False, methods=["post"])
     def bbox_refine(self, request):
         """矢量面精修专用端点：上传 TIF + 模块/区域，重跑 VLM 参照矢量面精修。
@@ -171,13 +191,25 @@ class ParseViewSet(viewsets.ViewSet):
                 from apps.foundation.geo.ref_vector import refine_vector_to_gdf
                 ref_gdf = refine_vector_to_gdf(ref_polygons, str(dest))
             else:
-                from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
+                from apps.foundation.geo.ref_vector import (
+                    REF_MODEL_TYPES,
+                    normalize_ref_value,
+                    query_ref_candidates,
+                    query_ref_vector,
+                )
                 model_type = REF_MODEL_TYPES.get(data["module"])
                 if model_type:
+                    cands = query_ref_candidates(model_type=model_type)
+                    province = normalize_ref_value(
+                        data.get("province") or None, cands.get("provinces") or []
+                    )
+                    area_name = normalize_ref_value(
+                        data.get("area_name") or None, cands.get("names") or []
+                    )
                     ref_gdf = query_ref_vector(
                         model_type,
-                        data.get("province") or None,
-                        data.get("area_name") or None,
+                        province,
+                        area_name,
                         str(dest),
                     )
                 else:

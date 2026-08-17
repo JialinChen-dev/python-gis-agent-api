@@ -22,7 +22,14 @@ from django.db import transaction
 from rest_framework import serializers as drf_serializers
 from rest_framework.exceptions import ValidationError
 
-from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
+from apps.foundation.geo.ref_vector import (
+    REF_FIELD_NAMES,
+    REF_MODEL_TYPES,
+    normalize_ref_value,
+    query_ref_candidates,
+    query_ref_vector,
+    ref_field_names,
+)
 
 from . import bbox_agent, cancel, classify, gazetteer, knowledge
 from .context import build_context, estimate_tokens, maybe_auto_summarize
@@ -50,7 +57,10 @@ def _system_prompt() -> str:
         "2. 地名/范围不确定时，先调用 lookup_region 查询行政区划或湖泊的近似 bbox，"
         "再据此推断 bbox 参数；\n"
         "3. 调用 extract_params 输出参数对象，字段必须符合其 JSON Schema，"
-        "只输出用户需求相关且能确定的字段，不要猜测用户没有提到的字段；\n"
+        "只输出用户需求相关且能确定的字段，不要猜测用户没有提到的字段；"
+        "省份/区域等参照参数（province/area_name 等）的字段名必须与 schema 属性名逐字一致，"
+        "值必须取自 schema 枚举或 lookup_ref_region 检索结果（数据库实际存在的精确值，一字不差），"
+        "用户描述的区域不在枚举中时先调用 lookup_ref_region 检索，检索不到不得编造；\n"
         "4. bbox 形如 \"minlon,minlat,maxlon,maxlat\"（EPSG:4326，逗号分隔），"
         "例如太湖西北部近似取 \"119.90,30.90,120.30,31.30\"，缺省可留空表示全幅；\n"
         "5. 若无法确定某必填参数，先给出最合理的猜测值；工具返回的 errors 会提示缺失项，"
@@ -131,6 +141,52 @@ def _lookup_region_tool():
             },
         },
     }
+
+
+def _lookup_ref_region_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "lookup_ref_region",
+            "description": (
+                "检索数据库参照矢量库中实际存在的省份/区域名称候选。"
+                "province/area_name 等参照参数必须取自此工具的返回结果（一字不差），"
+                "当用户描述的区域不在 extract_params 的枚举中时必须先调用本工具检索"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "module": {
+                        "type": "string",
+                        "enum": [k for k in REF_MODEL_TYPES if REF_MODEL_TYPES.get(k)],
+                        "description": "模块 key",
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "区域名称关键词，如 鄱阳湖、江西；留空返回全部候选",
+                    },
+                },
+                "required": ["module"],
+            },
+        },
+    }
+
+
+def _run_lookup_ref_region(args):
+    """lookup_ref_region 工具执行：返回数据库参照候选（DB 不可用返回空候选+提示）。"""
+    module = args.get("module")
+    if module not in REF_MODEL_TYPES or not REF_MODEL_TYPES.get(module):
+        return {"error": f"模块 {module} 无数据库参照"}
+    cands = query_ref_candidates(
+        model_type=REF_MODEL_TYPES[module],
+        keyword=args.get("keyword") or None,
+    )
+    if not cands.get("pairs"):
+        return {
+            **cands,
+            "notice": "数据库参照候选为空（参照数据未导入或数据库不可用），请如实告知用户无法确认该区域是否存在参照数据",
+        }
+    return cands
 
 
 def _extract_params_tool(module_key: str):
@@ -263,13 +319,60 @@ def _run_dispatch_image(args):
 
 
 # ---------------- 参数预校验 ----------------
+def normalize_ref_params(module_key: str, params: dict) -> dict:
+    """参照候选对齐（第二层防线，validate_params 前置）：
+
+    1. 字段名方言修正：LLM 把区域字段串成别名（如 vgt_des 收到 area_name、water_auto
+       收到 areaname）时，重写到本模块正确字段名并删除错键 —— 「字段名一字不差」的本地
+       代码兜底，不依赖 LLM 忠实遵循提示词；
+    2. 值改写：省份/区域值对照数据库候选，精确/归一化/包含匹配命中后原地改写为库中
+       精确值，未命中返回 {字段: [错误]}（带候选列表，走 LLM_RETRY 回灌）。
+
+    DB 不可用/无候选时只做字段名修正、值透传（不报错）；返回错误 dict（可为空）。
+    """
+    if module_key not in REF_MODEL_TYPES or not REF_MODEL_TYPES.get(module_key):
+        return {}
+    _, name_field = ref_field_names(module_key)
+    field_aliases = ("area_name", "areaname", "name")
+    for key in list(params.keys()):
+        if key in field_aliases and key != name_field:
+            if params.get(key) not in (None, "", []):
+                params.setdefault(name_field, params[key])
+            params.pop(key, None)
+
+    if not getattr(settings, "REF_DICT_ENABLED", True):
+        return {}
+    cands = query_ref_candidates(model_type=REF_MODEL_TYPES[module_key])
+    if not cands.get("provinces") and not cands.get("names"):
+        return {}
+
+    errors = {}
+    prov_field, name_field = ref_field_names(module_key)
+    for field, values in (
+        (prov_field, cands.get("provinces", [])),
+        (name_field, cands.get("names", [])),
+    ):
+        raw = params.get(field)
+        if raw in (None, ""):
+            continue
+        exact = normalize_ref_value(raw, values)
+        if exact is None:
+            sample = "、".join(values[:10]) + ("…" if len(values) > 10 else "")
+            errors[field] = [
+                f"数据库参照候选中不存在该值，请从候选中选择：{sample}（也可用 lookup_ref_region 检索）"
+            ]
+        else:
+            params[field] = exact
+    return errors
+
+
 def validate_params(module_key: str, params: dict) -> dict:
     """用模块 serializer 校验 LLM 提取的参数（文件相关字段跳过），返回 {字段: [错误]}。"""
     from .schemas import get_module_serializer_class
 
     serializer_class = get_module_serializer_class(module_key)
     s = serializer_class()
-    errors = {}
+    errors = normalize_ref_params(module_key, params)
 
     for name in module_required_fields(module_key):
         if params.get(name) in (None, "", []):
@@ -405,6 +508,8 @@ def _run_tool_loop(messages, module, prev_module=None, prev_params=None, cancel_
         tools.append(_lookup_region_tool())
     if not selected_module:
         tools.append(_select_module_tool())
+    if getattr(settings, "REF_DICT_ENABLED", True):
+        tools.append(_lookup_ref_region_tool())
     tools.append(_search_catalog_tool())
     tools.append(_dispatch_image_tool())
 
@@ -443,6 +548,10 @@ def _run_tool_loop(messages, module, prev_module=None, prev_params=None, cancel_
                     seen_regions[hit["name"]] = hit
                 messages.append(_assistant(tc))
                 messages.append(_tool_result(tc, json.dumps(hits, ensure_ascii=False)))
+            elif name == "lookup_ref_region":
+                result = _run_lookup_ref_region(args)
+                messages.append(_assistant(tc))
+                messages.append(_tool_result(tc, json.dumps(result, ensure_ascii=False)))
             elif name == "search_catalog":
                 result = _run_search_catalog(args)
                 actions.append({"action": "search_catalog", **result})

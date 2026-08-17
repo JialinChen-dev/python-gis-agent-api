@@ -8,9 +8,11 @@ LLM 只负责产出参数片段（bbox / output_name / 模块专属字段），�
 """
 from importlib import import_module
 
+from django.conf import settings
 from rest_framework import serializers
 
 from apps.api.v1.common.serializers import BaseProcessSerializer
+from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_candidates, ref_field_names
 
 # 11 个算法模块的元数据（供 select_module 工具与系统提示词使用）
 MODULES = [
@@ -48,7 +50,29 @@ def get_module_serializer_class(module_key: str):
     raise KeyError(f"模块 {module_key} 未找到进程序列化器")
 
 
-def field_to_json_schema(field, name):
+def _ref_enum(module_key, field_name):
+    """取参照模块省份/区域字段的候选枚举；非参照模块/DB 不可用返回 None（降级普通 string）。
+
+    仅对 REF_MODEL_TYPES 中模块的省份字段与区域字段（按 REF_FIELD_NAMES 判定，规避
+    `name` 等通用字段名的歧义）注入枚举；超过 REF_DICT_MAX_ENUM 截断。
+    """
+    if not getattr(settings, "REF_DICT_ENABLED", True):
+        return None
+    if module_key not in REF_MODEL_TYPES or not REF_MODEL_TYPES.get(module_key):
+        return None
+    prov_field, name_field = ref_field_names(module_key)
+    if field_name not in (prov_field, name_field):
+        return None
+    cands = query_ref_candidates(model_type=REF_MODEL_TYPES[module_key])
+    values = cands.get("provinces", []) if field_name == prov_field else cands.get("names", [])
+    if not values:
+        return None
+    if len(values) > getattr(settings, "REF_DICT_MAX_ENUM", 30):
+        values = values[: getattr(settings, "REF_DICT_MAX_ENUM", 30)]
+    return values
+
+
+def field_to_json_schema(field, name, module_key=None):
     """单个 DRF 字段 → JSON Schema 片段；文件类字段返回 None（跳过）。"""
     if isinstance(field, (serializers.FileField, serializers.ListField)):
         return None
@@ -93,17 +117,34 @@ def field_to_json_schema(field, name):
             "缺省按全幅处理。请基于用户描述的地理区域推断近似坐标，可先调用 lookup_region 查地名范围。"
         )
 
+    if module_key and name in ("province", "area_name", "areaname", "name"):
+        enum_values = _ref_enum(module_key, name)
+        if enum_values:
+            schema["enum"] = enum_values
+            schema["description"] = (
+                (schema.get("description") or "")
+                + f" 该值必须取自数据库参照库中的精确值，一字不差，不得编造；"
+                "若所需值不在以上枚举中，请先调用 lookup_ref_region 检索后再填写。"
+            )
+        elif module_key in REF_MODEL_TYPES and REF_MODEL_TYPES.get(module_key):
+            _, name_field = ref_field_names(module_key)
+            schema["description"] = (
+                (schema.get("description") or "")
+                + f" 字段名（JSON key）必须与 schema 属性名逐字一致（本模块区域字段为「{name_field}」），"
+                "值应取自数据库参照库。"
+            )
+
     return schema
 
 
-def serializer_to_json_schema(serializer_class):
+def serializer_to_json_schema(serializer_class, module_key=None):
     """生成模块参数 JSON Schema（不含文件字段），供 extract_params 工具使用。"""
     properties = {}
     required = []
     for name, field in serializer_class().fields.items():
         if name == "input_files":
             continue
-        sub = field_to_json_schema(field, name)
+        sub = field_to_json_schema(field, name, module_key=module_key)
         if sub is None:
             continue
         properties[name] = sub
@@ -119,7 +160,7 @@ def serializer_to_json_schema(serializer_class):
 
 def module_schema(module_key: str) -> dict:
     """按模块 key 生成参数 schema。"""
-    return serializer_to_json_schema(get_module_serializer_class(module_key))
+    return serializer_to_json_schema(get_module_serializer_class(module_key), module_key=module_key)
 
 
 def module_required_fields(module_key: str) -> list:

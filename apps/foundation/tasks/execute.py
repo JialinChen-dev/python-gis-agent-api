@@ -59,7 +59,7 @@ def execute_algorithm(self, module_name, task_id, input_files, params):
     update_stage(task_id, "algorithm", 10, "算法执行开始")
 
     try:
-        mod = import_module(f"apps.{module_name}.algorithms.algorithm")
+        mod = import_module(f"apps.services.{module_name}.algorithms.algorithm")
         work_dir = Path(settings.MEDIA_ROOT) / "work" / str(task_id)
         work_dir.mkdir(parents=True, exist_ok=True)
         run_params = inspect.signature(mod.run).parameters

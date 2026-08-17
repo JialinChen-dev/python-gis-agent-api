@@ -13,7 +13,7 @@ for app_config in apps.get_app_configs():
         __import__(f"{app_config.name}.urls", fromlist=["urlpatterns"])
     except (ImportError, ModuleNotFoundError):
         continue
-    module_name = app_config.name.split(".")[-1]
+    module_name = app_config.label
     urlpatterns.append(
         path(f"api/v1/{module_name}/", include(f"{app_config.name}.urls"))
     )

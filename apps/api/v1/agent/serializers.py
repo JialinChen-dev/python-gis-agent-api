@@ -5,8 +5,9 @@ from rest_framework import serializers
 
 from apps.api.v1.common.serializers import BaseProcessSerializer, MultiFileListField
 
+from apps.agent.agents import AGENT_CHOICES
+from apps.agent.agents.llm_param.schemas import MODULE_MAP
 from apps.agent.models import Conversation, ConversationMessage
-from apps.agent.schemas import MODULE_MAP
 
 
 class JsonListField(serializers.ListField):
@@ -126,10 +127,18 @@ class ParseRequestSerializer(serializers.Serializer):
 
 
 class CancelRequestSerializer(serializers.Serializer):
-    """停止当前对话：POST /api/v1/llm/cancel（写入 Redis 取消令牌，正在执行的 parse 链路轮询命中即中断）。"""
+    """停止当前对话：POST /api/v1/llm/cancel（写入 Redis 取消令牌，正在执行的 parse 链路轮询命中即中断）。
+
+    body 可选 `agent`（默认 llm_param，前端无感）：取消令牌 Redis key 带 agent 前缀，
+    防跨 agent 误取消（多智能体分离后 param/vector 会话各自独立取消）。
+    """
 
     conversation_id = serializers.IntegerField(
         help_text="会话 ID；正在执行 parse 的会话",
+    )
+    agent = serializers.ChoiceField(
+        choices=AGENT_CHOICES, required=False, default="llm_param",
+        help_text="所属智能体（默认 llm_param）",
     )
 
 
@@ -159,7 +168,11 @@ class RefineBboxRequestSerializer(serializers.Serializer):
     )
     ref_polygons = serializers.CharField(
         required=False, allow_blank=True, allow_null=True,
-        help_text="原始参照面 GeoJSON FeatureCollection 字符串（可选，不传则查 PG）",
+        help_text="原始参照面 GeoJSON FeatureCollection 字符串（可选，不传则查 PG 或从会话恢复）",
+    )
+    conversation_id = serializers.IntegerField(
+        required=False, allow_null=True,
+        help_text="会话 ID（agent=vlm_vector）；带会话时从会话恢复上轮精修面作为本轮参照面",
     )
     instruction = serializers.CharField(
         required=False, allow_blank=True, allow_null=True,
@@ -215,11 +228,11 @@ class ConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Conversation
         fields = [
-            "id", "title", "status", "context_percent", "summary",
+            "id", "agent", "title", "status", "context_percent", "summary",
             "message_count", "created_at", "updated_at",
         ]
         read_only_fields = [
-            "id", "status", "context_percent", "summary",
+            "id", "agent", "status", "context_percent", "summary",
             "message_count", "created_at", "updated_at",
         ]
 

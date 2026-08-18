@@ -59,11 +59,11 @@ def dispatch_to_workflow(image_id, module, params):
     except ImageRecord.DoesNotExist:
         return {"error": f"影像目录中不存在可用的 image_id={image_id}"}
 
-    # 延迟导入避免与 apps.agent.service 循环导入（调用方是 LLM 工具时 service 已加载）
+    # 延迟导入避免与 apps.agent 循环导入（调用方是 LLM 工具时 agent 已加载）
     from apps.foundation.models import TaskResult
     from apps.foundation.tasks.execute import execute_algorithm
     from apps.api.v1.common.views import _init_task_stage
-    from apps.agent.service import validate_params
+    from apps.agent.agents.llm_param.validate import validate_params
 
     try:
         errors = validate_params(module, params or {})

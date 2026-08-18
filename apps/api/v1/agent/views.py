@@ -1,4 +1,4 @@
-﻿import logging
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -14,11 +14,16 @@ from apps.api.v1.common.pagination import StandardPagination
 from apps.api.v1.common.serializers import sanitize_filename
 from apps.api.v1.common.views import BaseViewSet
 
-from apps.agent import bbox_agent, cancel
-from apps.agent.context import run_manual_summary
-from apps.agent.llm_client import LlmCancelled, LlmError, LlmUnconfigured
+from apps.agent.agents import get_agent
+from apps.agent.agents.llm_param.agent import run_parse
+from apps.agent.agents.llm_param.prompts import _system_prompt
+from apps.agent.agents.vlm_vector.agent import persist_vector_result, vector_conversation
 from apps.agent.models import Conversation
-from apps.agent.precheck import run_precheck
+from apps.agent.util import cancel
+from apps.agent.util.context import run_manual_summary
+from apps.agent.util.llm_client import LlmCancelled, LlmError, LlmUnconfigured
+from apps.agent.util.precheck import run_precheck
+
 from .serializers import (
     CancelRequestSerializer,
     ConversationDetailSerializer,
@@ -27,7 +32,6 @@ from .serializers import (
     PrecheckSerializer,
     RefineBboxRequestSerializer,
 )
-from apps.agent.service import _system_prompt, run_parse
 
 logger = logging.getLogger(__name__)
 
@@ -136,10 +140,12 @@ class ParseViewSet(viewsets.ViewSet):
 
         前端点击「停止」时调用（先 abort fetch，再调本端点让后端线程真正停）；
         幂等：无执行中的请求时只是写入一个会过期（60s）的标记，无副作用。
+        body 可选 `agent`（默认 llm_param；Redis key 带 agent 前缀，防跨 agent 误取消）。
         """
         serializer = CancelRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        if cancel.mark(serializer.validated_data["conversation_id"]):
+        agent = serializer.validated_data.get("agent") or "llm_param"
+        if cancel.mark(serializer.validated_data["conversation_id"], agent=agent):
             return Response({"cancelled": True})
         return Response(
             {"cancelled": False, "error": "取消信号写入失败（Redis 不可用，仅断开前端连接）"},
@@ -172,10 +178,20 @@ class ParseViewSet(viewsets.ViewSet):
 
         前端执行前确认弹窗的"补充指令重新精修"调用此端点；返回 refine_vector 完整结果
         （orig_polygons/refined_polygons/confidence/steps/actions/degraded/reason）。
+        会话（plan §6）：无 conversation_id 自动创建 agent="vlm_vector" 会话并落库；
+        带 conversation_id 从会话恢复上轮 refined_polygons 作为本轮参照面；响应返回
+        conversation_id（带会话时为原会话，否则为新创建的 vector 会话）。
         """
         serializer = RefineBboxRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        convo, restored_polygons = vector_conversation(data.get("conversation_id"))
+        if convo is None:
+            return Response(
+                {"error": "会话不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         tmp_dir = Path(settings.MEDIA_ROOT) / "bbox_refine" / uuid.uuid4().hex
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -190,6 +206,10 @@ class ParseViewSet(viewsets.ViewSet):
             if ref_polygons:
                 from apps.foundation.geo.ref_vector import refine_vector_to_gdf
                 ref_gdf = refine_vector_to_gdf(ref_polygons, str(dest))
+            elif restored_polygons:
+                # 会话恢复：以上轮精修面（GeoJSON）作为本轮参照面，增量精修
+                from apps.foundation.geo.ref_vector import refine_vector_to_gdf
+                ref_gdf = refine_vector_to_gdf(restored_polygons, str(dest))
             else:
                 from apps.foundation.geo.ref_vector import (
                     REF_MODEL_TYPES,
@@ -215,12 +235,20 @@ class ParseViewSet(viewsets.ViewSet):
                 else:
                     ref_gdf = None
 
-            result = bbox_agent.refine_vector(
+            vector_agent = get_agent("vlm_vector")
+            if vector_agent is None:
+                return Response(
+                    {"error": "vlm_vector agent 未注册", "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            result = vector_agent.run(
                 module=data["module"],
                 tif_path=str(dest),
                 ref_gdf_4326=ref_gdf,
                 intent_text=data.get("instruction") or "",
             )
+            persist_vector_result(convo, result)
+            result["conversation_id"] = convo.id
         except LlmUnconfigured as exc:
             return Response(
                 {"error": str(exc), "status_code": status.HTTP_400_BAD_REQUEST},
@@ -245,13 +273,22 @@ class ParseViewSet(viewsets.ViewSet):
 
 
 class ConversationViewSet(viewsets.ModelViewSet):
-    """长期记忆：会话 CRUD 与手动摘要。GET/POST /api/v1/llm/conversations"""
+    """长期记忆：会话 CRUD 与手动摘要。GET/POST /api/v1/llm/conversations
 
-    queryset = (
-        Conversation.objects.annotate(message_count=Count("messages")).order_by("-updated_at")
-    )
+    `?agent=` 查询过滤（缺省 llm_param 兼容现状）：param 会话只查 agent="llm_param"；
+    vector 会话由 bbox_refine 内部创建/复用，不暴露独立列表端点，但可显式 ?agent=vlm_vector 查看。
+    """
+
     http_method_names = ["get", "post", "delete"]
     pagination_class = StandardPagination
+
+    def get_queryset(self):
+        agent = self.request.query_params.get("agent") or "llm_param"
+        return (
+            Conversation.objects.filter(agent=agent)
+            .annotate(message_count=Count("messages"))
+            .order_by("-updated_at")
+        )
 
     def get_serializer_class(self):
         if self.action == "retrieve":

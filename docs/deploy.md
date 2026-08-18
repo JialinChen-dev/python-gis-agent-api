@@ -162,7 +162,7 @@ command: >
 ### 7.2 调整 Celery Worker 并发
 
 ```yaml
-command: celery -A apps.core.celery worker -l info -c 4 --max-tasks-per-child 50
+command: celery -A apps.foundation.tasks.celery:app worker -l info -c 4 --max-tasks-per-child 50
 ```
 
 `-c 4` 表示 4 个并发进程，建议不超过 CPU 核心数的 2 倍。
@@ -218,8 +218,8 @@ docker compose logs celery_worker
 
 # 手动发送测试任务
 docker compose exec django python -c "
-from apps.core.celery import app
-r = app.send_task('apps.core.tasks.test_task', args=['hello'])
+from apps.foundation.tasks.celery import app
+r = app.send_task('apps.foundation.tasks.execute.execute_algorithm', args=['hello'])
 print(r.id)
 "
 ```

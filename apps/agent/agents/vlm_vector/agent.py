@@ -354,8 +354,11 @@ class VlmVectorAgent(BaseAgent):
             raise
         except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
             logger.warning("refine_vector 熔断回退原参照面: %s", exc, exc_info=True)
+            # 熔断也渲染原面预览图（本地渲染不依赖 VLM），保证前端弹窗始终有图可对比
+            orig_render = _render_preview_dataurl(tif_path, orig_polys)
             return _vector_result(orig_geojson, orig_geojson, steps[0], state["actions"], degraded=True,
-                                  reason=f"VLM 调用失败：{exc}")
+                                  reason=f"VLM 调用失败：{exc}",
+                                  orig_render=orig_render, refined_render=orig_render)
 
 
 def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,

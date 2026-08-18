@@ -5,7 +5,7 @@ import time
 from scipy.signal import savgol_filter
 from scipy.ndimage import gaussian_filter1d
 
-from apps.core.spectral import get_spectral_bands
+from apps.foundation.geo.spectral import get_spectral_bands
 
 
 def calculate_histogram_and_find_inflection(data, band_num=1, bins=10, smooth=False):

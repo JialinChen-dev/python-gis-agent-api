@@ -1,11 +1,21 @@
-﻿"""阶段零主编排：数据质量预检 + 智能大气校正选型（两段式人机确认）。
+"""阶段零预检（多智能体共用，合并原 precheck/recommend/rules/atmos 四模块）。
 
-红线（方案 §5 + 用户要求）：**所有降级必须经用户同意**。
-任一降级点（VLM 失败 / 大气校正占位 / 影像目录无匹配）不静默降级，而是：
-  第一段  → 返回 need_decision 待确认列表 + provisional（假设全部同意的预览结果）
-  第二段  → 带 decisions=[{decision_id, consent}] 重跑；同意→应用降级并记 degradations；
-           拒绝→抛 DecisionAborted → 返回 verdict="aborted" 中断进程；
-           未提供→该降级点重回 need_decision。
+构成：
+- 主编排（原 precheck.py）：数据质量预检 + 智能大气校正选型（两段式人机确认）。
+  红线（方案 §5 + 用户要求）：**所有降级必须经用户同意**。
+  任一降级点（VLM 失败 / 大气校正占位 / 影像目录无匹配）不静默降级，而是：
+    第一段  → 返回 need_decision 待确认列表 + provisional（假设全部同意的预览结果）
+    第二段  → 带 decisions=[{decision_id, consent}] 重跑；同意→应用降级并记 degradations；
+             拒绝→抛 DecisionAborted → 返回 verdict="aborted" 中断进程；
+             未提供→该降级点重回 need_decision。
+- 替代影像推荐（原 recommend.py）：从影像目录数据库（PostGIS）检索，不做在线检索 API。
+  空目录/无匹配/异常 → degraded 空列表（不报错），由主编排转「询问用户是否降级」。
+- L0 规则引擎（原 rules.py）：智能大气校正选型（阶段零 P0_A3，纯规则零 LLM 调用），
+  只负责「选型决策」，实际执行走下方可插拔执行器注册表（当前占位）。
+- 可插拔大气校正执行器注册表（原 atmos.py）：6S / FLAASH / ACOLITE 三个执行器均为占位
+  （enabled=False），run_correction 对未接入执行器返回 not_configured，绝不抛错。
+
+本模块为纯通用层，不依赖 agents/tools；视觉调用（util.vision）与 TIF 元数据（foundation）。
 """
 import base64
 import logging
@@ -15,10 +25,6 @@ from django.conf import settings
 from apps.foundation.geo.raster import render_thumbnail
 from apps.foundation.geo.tiff_meta import read_tif_metadata
 
-from .atmos import run_correction
-from .recommend import available as recommend_available
-from .recommend import recommend_alternative
-from .rules import select_atm_corrector
 from .vision import decide_verdict, run_precheck_vision
 
 logger = logging.getLogger(__name__)
@@ -28,6 +34,7 @@ _ATMOS_QUESTION = "大气校正执行器（6S/FLAASH/ACOLITE）未接入，是�
 _RECOMMEND_QUESTION = "影像目录中未检索到同区域可用影像，是否跳过替代影像推荐？"
 
 
+# ---------------- 降级决策收集器（主编排） ----------------
 class DecisionAborted(Exception):
     """用户拒绝降级，进程中断。"""
 
@@ -85,6 +92,7 @@ class _DecisionCollector:
         return False
 
 
+# ---------------- 主编排 ----------------
 def run_precheck(tif_path, *, location=None, bbox=None, include_thumbnail=True,
                  with_recommend=False, decisions=None) -> dict:
     """阶段零主编排（同步两段式）。tif_path 为已落盘的临时文件。
@@ -244,3 +252,192 @@ def _build_actions(verdict, quality, exec_result, recs) -> list:
     elif status == "skipped_by_user":
         actions.append("大气校正未实际执行（用户同意跳过），仅返回选型参数")
     return actions
+
+
+# ---------------- 替代影像推荐（原 recommend.py） ----------------
+def available() -> bool:
+    """影像目录为本地库，无外部 key 依赖，恒可用。"""
+    return True
+
+
+def recommend_alternative(bbox_4326, *, cloud_threshold=None, limit=5) -> dict:
+    """按 bbox 从影像目录检索替代影像。任何失败降级为空列表（degraded=True + note），绝不抛。
+
+    返回 {provider:"catalog", configured, degraded, note, items:[image 记录 dict]}。
+    items 含 image_id / bounds_4326 / footprint，供 LLM/前端选定后 dispatch_image 派发。
+    """
+    from apps.services.catalog.services import search_catalog
+
+    if not bbox_4326 or len(bbox_4326) != 4:
+        return _empty("缺少地理范围，无法检索替代影像")
+    try:
+        items = search_catalog(bbox_4326, cloud_max=cloud_threshold, limit=limit)
+    except Exception:  # noqa: BLE001 —— 异常仅记日志，note 用固定文案避免泄露内部细节
+        logger.exception("影像目录检索异常")
+        return _empty("影像目录检索调用失败，已降级")
+    return {
+        "provider": "catalog",
+        "configured": True,
+        "degraded": not items,  # 无匹配 → 降级（由 precheck 转 recommend_unavailable 询问用户）
+        "note": "" if items else "影像目录中未检索到同区域可用影像",
+        "items": items,
+    }
+
+
+def _empty(note: str, *, degraded: bool = True) -> dict:
+    return {"provider": "catalog", "configured": True, "degraded": degraded, "note": note, "items": []}
+
+
+# ---------------- L0 规则引擎：大气校正选型（原 rules.py） ----------------
+def select_atm_corrector(meta: dict, location=None) -> dict:
+    """根据元数据与地理提示输出大气校正选型。
+
+    location: {"name", "water_type": "inland"|"coastal", "bbox": [..]} 或 None。
+    返回 {corrector, executed:False, reason, confidence, params, notes}。
+    """
+    corrector, reason, confidence = _choose_corrector(meta, location)
+    params = _derive_params(meta, location)
+    notes = []
+    solar_zenith = params.get("solar_zenith")
+    if solar_zenith is None:
+        notes.append("TIF 元数据缺少 Solar_Zenith，执行器需自行补读或使用默认值")
+    elif solar_zenith > 60:
+        notes.append("低太阳高度角，校正置信度降低，建议复核")
+    elif solar_zenith < 20:
+        notes.append("高太阳高度角，校正条件良好")
+    return {
+        "corrector": corrector,
+        "executed": False,
+        "reason": reason,
+        "confidence": confidence,
+        "params": params,
+        "notes": notes,
+    }
+
+
+def _choose_corrector(meta: dict, location):
+    """L0 规则矩阵（优先级从高到低）：高光谱 → FLAASH；内陆水体 → ACOLITE；默认 → 6S。"""
+    count = meta.get("count") or 0
+    water_type = (location or {}).get("water_type") if isinstance(location, dict) else None
+    if count >= 30:
+        return "FLAASH", "高光谱传感器（波段数≥30），选 FLAASH（高光谱专用）", "high"
+    if water_type == "inland":
+        return "ACOLITE", "内陆水体场景，选 ACOLITE（内陆水体专用）", "high"
+    return "6S", "默认：非内陆水体/非高光谱，选 6S（通用辐射传输）", "medium"
+
+
+def _derive_params(meta: dict, location) -> dict:
+    """从元数据/地理提示推导校正参数（初值，未来执行器可覆盖）。"""
+    solar_zenith = meta.get("solar_zenith")
+    lat = _center_latitude(meta, location)
+    return {
+        "solar_zenith": solar_zenith,
+        "atmospheric_model": _atmospheric_model(lat),
+        "aerosol_model": "continental",
+        "aerosol_optical_depth": 0.2,
+        "water_vapor": 1.5,
+        "ozone": 0.30,
+        "visibility": 23.0,
+        "surface_elevation": 0,
+        "water_type": (
+            (location or {}).get("water_type") or "general"
+        ) if isinstance(location, dict) else "general",
+    }
+
+
+def _center_latitude(meta: dict, location):
+    """取中心纬度：优先 location.bbox，其次 meta.bounds_4326；不可得返回 None。"""
+    if isinstance(location, dict):
+        bbox = location.get("bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                return (float(bbox[1]) + float(bbox[3])) / 2
+            except (TypeError, ValueError):
+                pass
+    b = meta.get("bounds_4326")
+    if b and len(b) == 4:
+        try:
+            return (float(b[1]) + float(b[3])) / 2
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _atmospheric_model(latitude):
+    """按纬度选择 6S 大气模型；纬度不可得用中纬度夏季默认。"""
+    if latitude is None:
+        return "midlatitude_summer"
+    lat = abs(float(latitude))
+    if lat < 23.5:
+        return "tropical"
+    if lat < 45:
+        return "midlatitude_summer"
+    if lat < 60:
+        return "midlatitude_winter"
+    return "subarctic"
+
+
+# ---------------- 可插拔大气校正执行器注册表（原 atmos.py） ----------------
+_REGISTRY = {}
+
+
+def register_executor(name, run, *, enabled=False, label=""):
+    """注册执行器。run(meta, params) -> dict；enabled 控制是否真正执行。"""
+    _REGISTRY[str(name).upper()] = {
+        "run": run,
+        "enabled": bool(enabled),
+        "label": label or str(name),
+    }
+
+
+def _noop_runner(label):
+    """占位执行器：正常路径不会调用（enabled=False），仅兜底防御。"""
+    def _run(meta, params):
+        raise NotImplementedError(f"{label} 执行器未接入")
+    return _run
+
+
+# 模块加载即注册三个占位执行器
+register_executor("6S", _noop_runner("6S"), enabled=False, label="6S")
+register_executor("FLAASH", _noop_runner("FLAASH"), enabled=False, label="FLAASH")
+register_executor("ACOLITE", _noop_runner("ACOLITE"), enabled=False, label="ACOLITE")
+
+
+def run_correction(corrector, meta, params) -> dict:
+    """执行（或说明未接入）大气校正。任何情况不抛异常。
+
+    返回 {corrector, executed, status, message, params, output}。
+    status: not_configured（占位）/ ok（成功）/ error（执行器异常）。
+    """
+    key = str(corrector).upper()
+    entry = _REGISTRY.get(key)
+    if entry is None or not entry["enabled"]:
+        label = entry["label"] if entry else str(corrector)
+        return {
+            "corrector": str(corrector),
+            "executed": False,
+            "status": "not_configured",
+            "message": f"大气校正执行器（{label}）未接入，返回决策参数，不执行校正（待接入执行器）",
+            "params": params,
+            "output": None,
+        }
+    try:
+        output = entry["run"](meta, params)
+        return {
+            "corrector": str(corrector),
+            "executed": True,
+            "status": "ok",
+            "message": "大气校正执行完成",
+            "params": params,
+            "output": output,
+        }
+    except Exception as exc:  # noqa: BLE001 —— 执行器故障不外抛，转询问用户
+        logger.exception("大气校正执行器 %s 运行失败", corrector)
+        return {
+            "corrector": str(corrector),
+            "executed": False,
+            "status": "error",
+            "message": f"大气校正执行失败：{exc}",
+            "params": params,
+            "output": None,
+        }

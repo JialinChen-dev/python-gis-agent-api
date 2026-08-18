@@ -5,12 +5,14 @@
 以便识别省略主语的参数修正句（如「bbox 改成 xx」），并避免把闲聊/提问误判为参数检测。
 任何失败 → 上下文感知兜底（有参数解析上下文回退 parse，否则本地关键词规则），
 并携带 notice 告知文本，由上层随响应展示给用户，绝不静默降级。
+
+位置：`apps.agent.agents.llm_param`（param agent 专属分类，LLM 调用走 util.llm_client）。
 """
 import logging
 import re
 
-from .llm_client import chat_completion
-from .vision import _extract_json
+from apps.agent.util.llm_client import chat_completion
+from apps.agent.util.vision import _extract_json
 
 logger = logging.getLogger(__name__)
 

@@ -4,8 +4,13 @@
 parse/精修链路通过 cancel_check 回调轮询该标记，命中即抛 LlmCancelled
 中断当前 LLM 请求，避免「前端断开连接、后端线程继续跑完整个工具循环」。
 
+Redis key 带 agent 前缀（`llm:cancel:{agent}:{id}`），防跨 agent 误取消
+（多智能体分离后 param/vector 会话各自独立取消）。
+
 Redis 不可用时全部优雅降级（check 恒 False），绝不阻断主链路
 （test_settings 无 Redis 时测试同样不受影响）。
+
+位置：`apps.agent.util`（通用状态令牌基础设施，多 agent 共用）。
 """
 import logging
 
@@ -14,6 +19,7 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 _CANCEL_TTL_SECONDS = 60
+_DEFAULT_AGENT = "llm_param"
 
 
 def _redis():
@@ -25,18 +31,18 @@ def _redis():
     )
 
 
-def _key(conversation_id) -> str:
-    return f"llm:cancel:{conversation_id}"
+def _key(conversation_id, agent=_DEFAULT_AGENT) -> str:
+    return f"llm:cancel:{agent}:{conversation_id}"
 
 
-def mark(conversation_id) -> bool:
+def mark(conversation_id, agent=_DEFAULT_AGENT) -> bool:
     """写入取消标记，返回是否成功（Redis 不可用时 False）。"""
     if conversation_id is None:
         return False
     try:
         r = _redis()
         try:
-            r.setex(_key(conversation_id), _CANCEL_TTL_SECONDS, "1")
+            r.setex(_key(conversation_id, agent), _CANCEL_TTL_SECONDS, "1")
             return True
         finally:
             r.close()
@@ -45,28 +51,28 @@ def mark(conversation_id) -> bool:
         return False
 
 
-def check(conversation_id) -> bool:
+def check(conversation_id, agent=_DEFAULT_AGENT) -> bool:
     """查询取消标记；Redis 不可用 / 无标记返回 False。"""
     if conversation_id is None:
         return False
     try:
         r = _redis()
         try:
-            return r.get(_key(conversation_id)) is not None
+            return r.get(_key(conversation_id, agent)) is not None
         finally:
             r.close()
     except Exception:  # noqa: BLE001 —— 取消查询失败视为未取消
         return False
 
 
-def clear(conversation_id):
+def clear(conversation_id, agent=_DEFAULT_AGENT):
     """请求开始前清理历史标记，避免上一轮遗留影响本轮。"""
     if conversation_id is None:
         return
     try:
         r = _redis()
         try:
-            r.delete(_key(conversation_id))
+            r.delete(_key(conversation_id, agent))
         finally:
             r.close()
     except Exception:  # noqa: BLE001

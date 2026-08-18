@@ -1,11 +1,18 @@
 ﻿"""对话记忆模型：长期记忆（保留全部会话与消息）+ 短期记忆（滑动窗口/摘要水位线）。
 
 记忆分层（对应策划方案 6.5.1）：
-- 短期记忆：`summary_text` / `summary_upto_id` 滑动窗口注入，由 apps.agent.context 管理；
+- 短期记忆：`summary_text` / `summary_upto_id` 滑动窗口注入，由 apps.agent.util.context 管理；
 - 长期记忆：本文件两表持久化全部会话与消息，前端可列表/恢复历史会话。
+
+多智能体隔离（plan §3）：同一数据库、同一张表，通过 `Conversation.agent` 字段隔离
+各子 agent 的会话与上下文（param 会话只查 agent="llm_param"，vector 只查
+"vlm_vector"）。choices 由 AGENTS 注册表派生（AGENT_CHOICES，见 agents/__init__.py）——
+新增 agent 时同步 AGENT_CHOICES，AppConfig.ready() 启动 fail-fast 校验一致性。
 """
 from django.db import models
 from django.utils import timezone
+
+from .agents import AGENT_CHOICES
 
 
 class Conversation(models.Model):
@@ -16,6 +23,10 @@ class Conversation(models.Model):
         CLOSED = "closed", "已关闭"
 
     id = models.BigAutoField(primary_key=True)
+    agent = models.CharField(
+        max_length=32, choices=AGENT_CHOICES, default="llm_param",
+        help_text="所属智能体，上下文按此字段隔离（AGENT_CHOICES 由 AGENTS 注册表派生）",
+    )
     title = models.CharField(
         max_length=200, blank=True, default="",
         help_text="会话标题，默认取首条用户消息前 30 字",

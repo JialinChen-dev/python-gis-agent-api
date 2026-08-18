@@ -13,8 +13,8 @@ class ConversationMessageInline(admin.TabularInline):
 
 @admin.register(Conversation)
 class ConversationAdmin(admin.ModelAdmin):
-    list_display = ["id", "title", "status", "context_percent", "updated_at"]
-    list_filter = ["status"]
+    list_display = ["id", "agent", "title", "status", "context_percent", "updated_at"]
+    list_filter = ["status", "agent"]
     search_fields = ["title", "summary_text"]
     readonly_fields = ["context_percent", "created_at", "updated_at"]
     inlines = [ConversationMessageInline]

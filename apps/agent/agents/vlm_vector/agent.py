@@ -1,0 +1,404 @@
+"""参照矢量面精修 Skill（vlm_vector agent，自包含单元，策划阶段一 A3）。
+
+输入：module + TIF 路径 + 4326 参照面 GDF + 用户意图；输出：精修面 GeoJSON
+（refined_polygons）+ 原面/精修面叠加预览图（orig_render/refined_render）+ confidence/
+actions/degraded/reason。全配置化（VECTOR_REFINE_*、VECTOR_REFINE_MODEL），熔断红线#2。
+
+精修模型用 VECTOR_REFINE_MODEL（默认 qwen3-vl-plus，比预检的 qwen3-vl-flash 更适合
+看图 + 多轮工具推理）。**强制工具**：tool_choice=VECTOR_REFINE_FORCE_TOOL_CHOICE
+（默认 required），每轮必调工具；末轮改用指定 finalize_polygon 的 tool_choice 兜底收敛，
+循环直到模型调 finalize_polygon 或耗尽 VECTOR_REFINE_MAX_STEPS。provider 拒收
+required/指定函数时降级 auto 重试一次（chat_func 钩子内实现）。
+
+VLM 看完整分辨率渲染图（红线#3 修订：完整分辨率渲染图可出本机，原始 TIF 二进制
+仍不外发），面集由本机维护（几何由 measure_feature_region 像素检测生成，VLM 只回传
+工具调用、绝不回显坐标，避免撑爆上下文）。bbox 裁剪不再做 VLM 像素精修（仅本地判断）。
+
+熔断（红线#2）：任何异常/超时/超步 → 返回原参照面，绝不中断主链路；
+用户取消的 LlmCancelled 不被熔断吞掉（基类 run_tool_loop 模式）。
+
+工具执行实现随工具文件（`tools/vector_tools.py`），本文件只做编排。
+"""
+import base64
+import hashlib
+import json
+import logging
+import os
+
+from django.conf import settings
+
+from apps.foundation.geo.raster import render_overlay_polygon
+
+from .. import get_agent
+from ...models import Conversation, ConversationMessage
+from ...util import vision
+from ...util.context import estimate_tokens
+from ...util.llm_client import LlmCancelled, LlmError
+from ..base import BaseAgent
+from .prompts import _vector_system_prompt, _vector_user_prompt
+
+logger = logging.getLogger(__name__)
+
+_AGENT = "vlm_vector"
+
+
+def _cfg(name, default):
+    return getattr(settings, name, default)
+
+
+# ---------------- 推理缓存（红线#3b：影像+面集 hash，禁止重复付费推理） ----------------
+def _cache_key(tif_path, module, coarse):
+    try:
+        st = os.stat(str(tif_path))
+        ident = f"{tif_path}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        ident = str(tif_path)
+    raw = f"{module}|{ident}|{coarse}"
+    return "vector:refine:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_get(key):
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL, protocol=2,
+            socket_connect_timeout=1, socket_timeout=1, health_check_interval=0,
+        )
+        try:
+            raw = r.get(key)
+            return json.loads(raw) if raw else None
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001 —— 缓存失败不阻断精修
+        return None
+
+
+def _cache_set(key, value, ttl):
+    try:
+        import redis as redis_lib
+
+        r = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL, protocol=2,
+            socket_connect_timeout=1, socket_timeout=1, health_check_interval=0,
+        )
+        try:
+            r.setex(key, ttl, json.dumps(value, ensure_ascii=False))
+        finally:
+            r.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------- 几何 / 渲染 ----------------
+def _polygons_geojson(polys):
+    """shapely 多边形列表 → GeoJSON FeatureCollection 字符串（供结果与覆写）。"""
+    import json as _json
+
+    try:
+        from shapely.geometry import mapping
+    except Exception:  # noqa: BLE001
+        return "{}"
+    feats = []
+    for p in list(polys) if polys is not None else []:
+        if p is None or p.is_empty:
+            continue
+        try:
+            feats.append({"type": "Feature", "geometry": mapping(p), "properties": {}})
+        except Exception:  # noqa: BLE001
+            continue
+    return _json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False)
+
+
+def _geojson_to_polys(geojson_str):
+    """GeoJSON FeatureCollection 字符串 → shapely 多边形列表；失败返回 []。"""
+    if not geojson_str:
+        return []
+    try:
+        from shapely.geometry import shape as _shape
+        data = json.loads(geojson_str)
+        out = []
+        for f in data.get("features", []):
+            g = f.get("geometry")
+            if g:
+                try:
+                    p = _shape(g)
+                    if not p.is_empty:
+                        out.append(p)
+                except Exception:  # noqa: BLE001
+                    continue
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _render_preview_dataurl(tif_path, polygons, max_dim=None):
+    """渲染 影像+红面叠加 图 → base64 data URL（供前端确认弹窗/节点决策展示）。
+
+    无面/渲染失败返回 None（前端回退纯文本）。尺寸用 VECTOR_REFINE_PREVIEW_SIDE
+    （默认 1024），区别于 VLM 输入用的 VECTOR_REFINE_MAX_RENDER_SIDE，控制响应体积。
+    """
+    if not polygons:
+        return None
+    max_dim = max_dim or _cfg("VECTOR_REFINE_PREVIEW_SIDE", 1024)
+    jpeg = render_overlay_polygon(str(tif_path), list(polygons), max_dim=max_dim)
+    if not jpeg:
+        return None
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+
+
+def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=False, reason=None,
+                   orig_render=None, refined_render=None):
+    """矢量面精修结果：多边形用 GeoJSON FeatureCollection 字符串表示。
+
+    orig_render/refined_render：影像+红面叠加 base64 data URL（前端确认弹窗/节点
+    并排展示用）；无面/渲染失败为 None，前端回退文本。
+    """
+    confidence = "low" if degraded else "medium"
+    if not degraded:
+        for a in actions:
+            res = a.get("result") or {}
+            if a.get("action") in ("add_feature", "view_region") and isinstance(res.get("confidence"), (int, float)):
+                if res["confidence"] >= 0.8:
+                    confidence = "high"
+                    break
+    return {
+        "orig_polygons": orig_geojson,
+        "refined_polygons": refined_geojson,
+        "confidence": confidence,
+        "steps": steps,
+        "actions": actions,
+        "degraded": degraded,
+        "reason": reason,
+        "orig_render": orig_render,
+        "refined_render": refined_render,
+    }
+
+
+# ---------------- 矢量面精修 Agent ----------------
+class VlmVectorAgent(BaseAgent):
+    name = "vlm_vector"
+    description = "VLM 参照矢量面精修"
+    tool_names = ("get_extent", "view_region", "add_feature", "remove_feature", "finalize_polygon")
+
+    @property
+    def model(self):
+        return getattr(settings, "VECTOR_REFINE_MODEL", "qwen3-vl-plus")
+
+    def run(self, *, module, tif_path, ref_gdf_4326, intent_text, max_steps=None, cancel_check=None):
+        """VLM 主导的参照矢量面精修。返回 dict；任何失败/超步 → 返回原参照面（熔断）。
+
+        ref_gdf_4326：EPSG:4326 GeoDataFrame（参照面）。结果 `refined_polygons` 为
+        GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写 params.refine_vector）。
+        cancel_check：可选取消回调（用户点击「停止」），每轮 VLM 调用前/中检查，
+        命中抛 LlmCancelled（不被熔断吞掉，由上层转为 cancelled 响应）。
+        """
+        # MODULE_MAP 为模块目录域数据（label/desc 供提示词），经 llm_param.schemas 复用；
+        # 延迟 import 避免与 llm_param 装配时序耦合（agent 间协作经注册表，数据可共享）
+        from ..llm_param.schemas import MODULE_MAP
+
+        meta = MODULE_MAP.get(module, {})
+        label = meta.get("label", module)
+        desc = meta.get("desc", "")
+
+        polys = list(ref_gdf_4326.geometry) if ref_gdf_4326 is not None else []
+        orig_geojson = _polygons_geojson(polys)
+        orig_polys = list(polys)  # 原面集快照：add/remove 只改列表成员，浅拷贝即可
+        if not polys:
+            return _vector_result(orig_geojson, orig_geojson, 0, [], degraded=True, reason="无参照面可精修")
+
+        cache_ttl = _cfg("VECTOR_REFINE_CACHE_TTL", 3600)
+        if cache_ttl > 0:
+            # 缓存 key 需基于面集几何摘要（原面 GeoJSON 字符串），不能传 int
+            cached = _cache_get(_cache_key(tif_path, module, orig_geojson))
+            if cached:
+                # 缓存只存 polygon 结果；预览图返回前现渲染，避免缓存带过期图/大 base64
+                cached = dict(cached)
+                cached["orig_render"] = _render_preview_dataurl(
+                    tif_path, _geojson_to_polys(cached.get("orig_polygons")))
+                cached["refined_render"] = _render_preview_dataurl(
+                    tif_path, _geojson_to_polys(cached.get("refined_polygons")))
+                return cached
+
+        max_steps = max_steps or _cfg("VECTOR_REFINE_MAX_STEPS", 4)
+        refine_model = _cfg("VECTOR_REFINE_MODEL", "qwen3-vl-plus")
+        refine_max_tokens = _cfg("VECTOR_REFINE_MAX_TOKENS", 4096)
+        force_choice = _cfg("VECTOR_REFINE_FORCE_TOOL_CHOICE", "required")
+        steps = [0]  # 实际轮数（chat_func 每轮更新，供熔断路径与结果统计）
+        state = {"tif_path": tif_path, "module": module, "polys": polys,
+                 "actions": [], "finalized": False}
+        by_name = {t.name: t for t in self._tools}
+        last_vlm_text = [""]  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
+
+        def chat_func(msgs, tools_, choice, step):
+            steps[0] = step
+            try:
+                return vision.vision_chat(
+                    msgs, tools=tools_, tool_choice=choice,
+                    model=refine_model, max_tokens=refine_max_tokens, cancel_check=cancel_check,
+                )
+            except LlmError as exc:
+                # provider 拒收 required/指定函数（部分兼容服务 4xx）→ 降级 auto 重试一次；
+                # 仍失败则由外层熔断回退原面（红线#2）；用户取消不重试直接上抛
+                if isinstance(exc, LlmCancelled):
+                    raise
+                logger.warning("refine tool_choice %r 被拒，降级 auto 重试: %s", choice, exc)
+                return vision.vision_chat(
+                    msgs, tools=tools_, tool_choice="auto",
+                    model=refine_model, max_tokens=refine_max_tokens, cancel_check=cancel_check,
+                )
+
+        def build_tools(step):
+            return [t.spec(state) for t in self._tools]
+
+        def choose_tool_choice(step):
+            # 强制工具：默认 required，每轮必调工具（VLM 无法再返回纯文本脱逃）；
+            # 末轮（step >= max_steps-1）改用指定 finalize_polygon 的 tool_choice 兜底收敛，
+            # 解决「required 只强制调工具、不保证调 finalize」的问题。
+            if step >= max_steps - 1:
+                return {"type": "function", "function": {"name": "finalize_polygon"}}
+            return force_choice
+
+        def handle_tool_calls(tool_calls, messages, step):
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                if name == "finalize_polygon":
+                    state["actions"].append({"action": "finalize_polygon", "note": args.get("note"),
+                                             "polygon_count": len(polys)})
+                    messages.append(self._assistant(tc))
+                    messages.append(self._tool_result(tc, json.dumps({"ok": True}, ensure_ascii=False)))
+                    state["finalized"] = True
+                    return True
+                tool = by_name.get(name)
+                if tool is None:
+                    result = {"error": f"未知工具 {name}"}
+                elif not tool.check_model(self.model):
+                    result = {"error": f"该工具仅允许模型 {tool.allowed_models} 调用"}
+                else:
+                    result = tool.run(args, state)
+                state["actions"].append({"action": name, "args": args, "result": result})
+                messages.append(self._assistant(tc))
+                messages.append(self._tool_result(tc, json.dumps(result, ensure_ascii=False)))
+            return False
+
+        def on_no_tool_calls(msg, messages, step):
+            # 诊断：记录 VLM 纯文本返回内容（截断），避免对「未提交」原因抓瞎
+            text = (msg.get("content") or "").strip()[:200]
+            if not text:
+                text = f"（无文本，message 键={sorted(msg.keys())}）"
+            last_vlm_text[0] = text
+            # 兜底重试：VLM 只返回文本而未调工具时，追加提示再给机会（受 max_steps 限制）
+            messages.append({
+                "role": "user",
+                "content": "请直接调用 finalize_polygon 工具提交最终面集并结束流程，不要只返回文本。",
+            })
+            return False
+
+        try:
+            thumb = render_overlay_polygon(
+                str(tif_path), polys, max_dim=_cfg("VECTOR_REFINE_MAX_RENDER_SIDE", 2048)
+            )
+            if not thumb:
+                return _vector_result(orig_geojson, orig_geojson, 0, state["actions"], degraded=True,
+                                      reason="渲染初始视图失败")
+
+            messages = [
+                {"role": "system", "content": _vector_system_prompt(label, desc)},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": _vector_user_prompt(label, intent_text, len(polys))},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(thumb).decode()}"},
+                        },
+                    ],
+                },
+            ]
+            self.run_tool_loop(
+                messages,
+                chat_func=chat_func,
+                build_tools=build_tools,
+                handle_tool_calls=handle_tool_calls,
+                on_no_tool_calls=on_no_tool_calls,
+                choose_tool_choice=choose_tool_choice,
+                max_steps=max_steps,
+                cancel_check=cancel_check,
+            )
+
+            refined_geojson = _polygons_geojson(polys)
+            # 前端决策预览图：原面/精修面各渲染一张 1024px 影像+红面叠加图（本地渲染，非付费推理）
+            orig_render = _render_preview_dataurl(tif_path, orig_polys)
+            refined_render = _render_preview_dataurl(tif_path, polys)
+            if not state["finalized"]:
+                detail = f"（第{steps[0]}轮仍仅返回文本：{last_vlm_text[0]}）" if last_vlm_text[0] else ""
+                return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=True,
+                                      reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
+                                      orig_render=orig_render, refined_render=refined_render)
+            result = _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=False,
+                                    orig_render=orig_render, refined_render=refined_render)
+            if cache_ttl > 0:
+                # 写 key 必须与读 key 一致（原面集 GeoJSON）——此前误用 len(polys)（整数且循环后可变）
+                # 导致缓存永不命中，红线#3b 重复付费推理防护失效
+                # 缓存剥离 base64 预览（只存 polygon 结果），命中路径返回前现渲染
+                cacheable = {k: v for k, v in result.items() if k not in ("orig_render", "refined_render")}
+                _cache_set(_cache_key(tif_path, module, orig_geojson), cacheable, cache_ttl)
+            return result
+        except LlmCancelled:
+            # 用户主动停止：不熔断回原面，上抛由视图返回 cancelled（前端展示「已停止」）
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 熔断红线：视觉失败绝不中断主链路
+            logger.warning("refine_vector 熔断回退原参照面: %s", exc, exc_info=True)
+            return _vector_result(orig_geojson, orig_geojson, steps[0], state["actions"], degraded=True,
+                                  reason=f"VLM 调用失败：{exc}")
+
+
+def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,
+                  cancel_check=None):
+    """对外精修入口（模块级，兼容旧调用）：委派给 vlm_vector agent 单例。"""
+    return get_agent(_AGENT).run(
+        module=module, tif_path=tif_path, ref_gdf_4326=ref_gdf_4326,
+        intent_text=intent_text, max_steps=max_steps, cancel_check=cancel_check,
+    )
+
+
+# ---------------- 会话支持（plan §6：向量会话落库） ----------------
+def vector_conversation(conversation_id=None, title="矢量面精修"):
+    """取或建 vlm_vector 会话；返回 (convo, restored_ref_polygons)。
+
+    - 无 conversation_id → 自动创建 agent="vlm_vector" 会话（向量会话落库）；
+    - 带 conversation_id → 从会话恢复上轮 refined_polygons 作为本轮参照面；
+      会话不存在或非 vector 会话 → 返回 (None, None)，调用方转 404。
+    """
+    if conversation_id is not None:
+        convo = Conversation.objects.filter(pk=conversation_id, agent=_AGENT).first()
+        if convo is None:
+            return None, None
+    else:
+        convo = Conversation.objects.create(agent=_AGENT, title=title)
+    return convo, _last_refined_polygons(convo)
+
+
+def _last_refined_polygons(convo):
+    """取最近一条 vector_refine 结果的 refined_polygons（GeoJSON FeatureCollection 字符串）。"""
+    for m in convo.messages.filter(role="assistant").exclude(data__isnull=True).order_by("-id")[:5]:
+        d = m.data if isinstance(m.data, dict) else {}
+        if d.get("mode") == "vector_refine" and d.get("refined_polygons"):
+            return d["refined_polygons"]
+    return None
+
+
+def persist_vector_result(convo, result):
+    """持久化 vlm_vector 会话结果（data 剥离 base64 预览图，同 _persist_sanitized 模式）。"""
+    data = {k: v for k, v in result.items() if k not in ("orig_render", "refined_render")}
+    data["mode"] = "vector_refine"
+    text = "矢量面精修完成" if not result.get("degraded") else f"矢量面精修降级：{result.get('reason') or ''}"
+    ConversationMessage.objects.create(
+        conversation=convo, role="assistant",
+        content=text, data=data, token_count=estimate_tokens(text),
+    )

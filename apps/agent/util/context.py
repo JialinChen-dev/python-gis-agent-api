@@ -7,13 +7,16 @@
 
 水位线约定：conversation.summary_upto_id 是只读标记，id <= 该值的 (user/assistant)
 消息已折叠进 summary_text，build_context 只注入 id > 水位线的消息。
+
+位置：`apps.agent.util`（多智能体共用，模型无关——面向会话对象编程，agent 字段隔离在上层）。
 """
 import logging
 
 from django.conf import settings
 
+from apps.agent.models import ConversationMessage
+
 from .llm_client import LlmError
-from .models import ConversationMessage
 from .summarize import _summary_reminder_text, summarize_messages
 
 logger = logging.getLogger(__name__)

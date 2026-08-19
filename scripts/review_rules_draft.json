@@ -1,0 +1,118 @@
+{
+  "generated_by": "scripts/extract_physical_clamps.py",
+  "note": "人工确认后，把 serializer_bounds（确定性）增补进 apps/agent/agents/review/rules.py 的 MODULE_PHYSICAL_RANGES；algorithm_hints 仅作线索，需结合算法代码语义人工核对。",
+  "serializer_bounds": {
+    "atmos_trace": {
+      "concavity": [
+        0,
+        20
+      ]
+    }
+  },
+  "algorithm_hints": {
+    "atmos_trace": {
+      "area": [
+        {
+          "file": "Atmos_Trace.py",
+          "line": 93,
+          "value": 80.0,
+          "snippet": "t_pollution_regions(aod, transform, min_area=80, percentile=90, con"
+        },
+        {
+          "file": "Atmos_Trace.py",
+          "line": 150,
+          "value": 80.0,
+          "snippet": "h, output_folder, output_name=None, min_area=80, percentile=90, con"
+        }
+      ]
+    },
+    "forest_land_optics": {
+      "area": [
+        {
+          "file": "lingdi_v2.py",
+          "line": 612,
+          "value": 200.0,
+          "snippet": "th, roi_path, mask_path, resultif1, min_area=200):     \"\"\"     Main "
+        },
+        {
+          "file": "OcForest_RL_NEW.py",
+          "line": 347,
+          "value": 0.0,
+          "snippet": "small_polygons(shp_file, result_shp,min_area=0):     # 创建结果矢量文件 re"
+        }
+      ]
+    },
+    "leg_ena": {
+      "area": [
+        {
+          "file": "OcWater_RL_NEW.py",
+          "line": 373,
+          "value": 0.0,
+          "snippet": "small_polygons(shp_file,result_shp, min_area=0):     # 创建结果矢量文件 re"
+        }
+      ]
+    },
+    "sea_ea": {
+      "threshold": [
+        {
+          "file": "Four_to_three.py",
+          "line": 24,
+          "value": 10.0,
+          "snippet": "L import Image   def is_black_image(img,threshold =10):     pixels = img "
+        },
+        {
+          "file": "water.py",
+          "line": 187,
+          "value": 0.02,
+          "snippet": "r_extract_NDWI(inputtif, NDWI_path)     threshold = 0.02     # threshold = 0"
+        },
+        {
+          "file": "water.py",
+          "line": 188,
+          "value": 1e-06,
+          "snippet": ", NDWI_path)     threshold = 0.02     # threshold = 0.000001     # 生成掩膜二值图——采用gd"
+        }
+      ]
+    },
+    "vgt_des": {
+      "threshold": [
+        {
+          "file": "Veg_des_S2A.py",
+          "line": 192,
+          "value": 0.3,
+          "snippet": "tif_path, geojson_path, mask_path=None, threshold=0.30,                   "
+        },
+        {
+          "file": "Veg_des_S2A.py",
+          "line": 1310,
+          "value": 0.3,
+          "snippet": "result_json, mask_path=grass_mask_path, threshold=0.30)         print(\"[re"
+        }
+      ]
+    },
+    "water_auto": {
+      "min_polygon": [
+        {
+          "file": "anomaly.py",
+          "line": 56,
+          "value": 500.0,
+          "snippet": "ormal_geojson(result_tif, geojson_path, min_polygon=500,                   "
+        }
+      ],
+      "threshold": [
+        {
+          "file": "water.py",
+          "line": 187,
+          "value": 0.02,
+          "snippet": "r_extract_NDWI(inputtif, NDWI_path)     threshold = 0.02     # threshold = 0"
+        },
+        {
+          "file": "water.py",
+          "line": 188,
+          "value": 1e-06,
+          "snippet": ", NDWI_path)     threshold = 0.02     # threshold = 0.000001     # 生成掩膜二值图——采用gd"
+        }
+      ]
+    }
+  }
+}

@@ -348,6 +348,17 @@ def delegate_to_agent_executor(args, ctx):
             "elapsed": elapsed,
             "summary": _extract_summary(agent_name, result),
         })
+        # UX3 降级聚合：子 agent 结果带 degraded/skipped 标记 → 记入 ctx["degradations"]
+        # （由 _run_parallel_delegation 汇入外层 ctx，随 parse/done 响应下发前端展示）
+        if isinstance(result, dict) and (result.get("degraded") or result.get("skipped")):
+            ctx.setdefault("degradations", []).append({
+                "agent": agent_name,
+                "task": task,
+                "reason": str(
+                    result.get("reason") or result.get("error") or "降级/跳过"
+                )[:300],
+                "impact": "该步骤结果不可作为最终依据（降级路径）",
+            })
         return {"ok": True, "result": result}
     except LlmCancelled:
         trace_entry.update({"status": "cancelled", "elapsed": round(time.time() - started, 2)})
@@ -481,6 +492,10 @@ def _run_parallel_delegation(steps, ctx, *, cancel_check=None, event_sink=None,
                 {"agent": a, "task": task, "inputs": step.get("inputs") or {}},
                 step_ctx,
             )
+            # UX3：每步 ctx 的降级记录并入外层 ctx（SSE/同步路径响应统一下发）
+            step_degs = step_ctx.get("degradations")
+            if step_degs:
+                ctx.setdefault("degradations", []).extend(step_degs)
             trace = step_ctx.get("agent_trace", [])
             entry = trace[-1] if trace else {"status": "degraded", "error": "无委派 trace"}
             local.append((idx, entry))
@@ -533,7 +548,9 @@ def execute_plan(plan_steps, ctx, cancel_check=None):
     ctx: 编排上下文（conversation_id/tif_path/module/params/region 等）。
     返回 {"agent_trace": [...], "results": {agent: task}}。
     """
-    return _run_parallel_delegation(plan_steps or [], (ctx or {}), cancel_check=cancel_check)
+    out = _run_parallel_delegation(plan_steps or [], (ctx or {}), cancel_check=cancel_check)
+    out["degradations"] = (ctx or {}).get("degradations") or []
+    return out
 
 
 def generate_unified_reply(agent_trace, conversation, cancel_check=None):

@@ -31,6 +31,7 @@ from .serializers import (
     ParseRequestSerializer,
     PrecheckSerializer,
     RefineBboxRequestSerializer,
+    ReviewTriggerSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -272,6 +273,27 @@ class ParseViewSet(viewsets.ViewSet):
             # 同步端点：请求结束即清理临时 TIF，不留残留
             shutil.rmtree(tmp_dir, ignore_errors=True)
         return Response(result)
+
+    @action(detail=False, methods=["post"])
+    def review(self, request):
+        """手动重审（plan §10.9）：POST /api/v1/llm/review，body {task_id}。
+
+        同步跑一次审核并落 review_data/状态迁移（auto_rerun=False，不自动重跑——
+        失败置 PENDING_REVIEW，由人工复核端点/弹窗接管后续决策）。供测试与「重新审核」。
+        """
+        from apps.foundation.models import TaskResult
+        from apps.agent.tasks.review import run_task_review_impl
+
+        serializer = ReviewTriggerSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        task_id = serializer.validated_data["task_id"]
+        task, _review = run_task_review_impl(task_id, auto_rerun=False)
+        if task is None:
+            return Response(
+                {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(task.to_dict(request=request))
 
 
 class ConversationViewSet(viewsets.ModelViewSet):

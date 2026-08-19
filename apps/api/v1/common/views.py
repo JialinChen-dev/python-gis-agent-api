@@ -158,6 +158,101 @@ class BaseViewSet(viewsets.GenericViewSet):
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
 
+    @action(detail=False, methods=["post"], url_path=r"tasks/(?P<task_id>\d+)/review")
+    def task_review(self, request, task_id=None):
+        """人工复核（plan §10.9）：POST /api/v1/{module}/tasks/{id}/review。
+
+        decision=approve → REVIEWED（接受结果）；decision=reject → REJECTED，
+        附 corrected_params（修正参数，过模块 schema 校验）→ 创建修正值重跑子任务。
+        """
+        from .serializers import TaskHumanReviewSerializer
+
+        task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
+        if task.status not in (
+            TaskResult.Status.PENDING_REVIEW,
+            TaskResult.Status.SUCCESS,
+            TaskResult.Status.REVIEWED,
+        ):
+            return Response(
+                {"error": f"任务状态 {task.status} 不可人工复核",
+                 "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        serializer = TaskHumanReviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        decision = data["decision"]
+        feedback = data.get("feedback") or ""
+        review_data = dict(task.review_data or {})
+        review_data["human_decision"] = {"decision": decision, "feedback": feedback}
+
+        if decision == "approve":
+            task.status = TaskResult.Status.REVIEWED
+            task.review_data = review_data
+            task.add_stage_event(
+                "review", "人工复核通过" + (f"：{feedback}" if feedback else ""), agent="review",
+            )
+            return Response(task.to_dict(request=request))
+
+        # reject：驳回（可附修正参数重跑）
+        task.status = TaskResult.Status.REJECTED
+        task.review_data = review_data
+        task.add_stage_event(
+            "review", "人工复核驳回" + (f"：{feedback}" if feedback else ""), agent="review",
+        )
+        child_id = None
+        corrected = data.get("corrected_params")
+        if corrected:
+            from apps.agent.tasks.review import human_rerun
+
+            child, errors = human_rerun(task, corrected)
+            if child is not None:
+                child_id = child.id
+                task.review_data["rerun_child_id"] = child_id
+                task.add_stage_event(
+                    "review", f"已按修正参数创建重跑子任务 #{child_id}", agent="review",
+                )
+            else:
+                task.review_data["rerun_error"] = errors
+                task.add_stage_event("review", f"修正值重跑失败：{errors}", agent="review")
+            task.save(update_fields=["review_data"])
+        result = task.to_dict(request=request)
+        if child_id:
+            result["rerun_task_id"] = child_id
+        return Response(result)
+
+    @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)/review_evidence")
+    def review_evidence(self, request, task_id=None):
+        """审核证据图（UX7）：原图 + 结果面叠加渲染（现渲染不落库），人工复核弹窗展示。"""
+        import base64 as _b64
+
+        task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
+        from apps.agent.tools.review_tools import _first_tif, _load_result_polygons
+        from apps.foundation.geo.raster import render_overlay_polygon, render_thumbnail
+
+        tif = _first_tif(task.input_files)
+        if not tif:
+            return Response(
+                {"error": "任务无输入影像，无法生成证据图", "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        max_side = getattr(settings, "REVIEW_VLM_MAX_SIDE", 1024)
+        jpeg = None
+        try:
+            polys = _load_result_polygons(task.result_files)
+            if polys:
+                jpeg = render_overlay_polygon(tif, polys, max_dim=max_side)
+            else:
+                jpeg = render_thumbnail(tif, max_dim=max_side)
+        except Exception:  # noqa: BLE001 —— 渲染失败返回 400，不阻断
+            jpeg = None
+        if not jpeg:
+            return Response(
+                {"error": "无法生成证据图", "status_code": status.HTTP_400_BAD_REQUEST},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response({"image": f"data:image/jpeg;base64,{_b64.b64encode(jpeg).decode()}"})
+
     @action(detail=False, methods=["post"])
     def cleanup(self, request):
         cutoff = timezone.now() - timezone.timedelta(minutes=settings.TEMP_TTL_MINUTES)

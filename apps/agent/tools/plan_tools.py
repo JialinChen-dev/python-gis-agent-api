@@ -109,7 +109,13 @@ class CalcHistogramTool(Tool):
 
 
 class ListHistoricalTasksTool(Tool):
-    """查同模块历史任务参数（TaskResult，MySQL），供规则/LLM 推断参数分布。"""
+    """查同模块历史任务参数（TaskResult，MySQL），供规则/LLM 推断参数分布。
+
+    **质量过滤（P2，plan §11.1）**：只统计 REVIEWED/SUCCESS 且审核通过的任务参数
+    （review_data.verdict 非 rejected/not_meet/pending_review）；FAILED/REJECTED/
+    PENDING_REVIEW 排除——坏结果不污染规划（垃圾进垃圾出）。可选按区域细分
+    （province/area_name，不同区域水文差异大，跨区域众数无意义）。
+    """
 
     name = "list_historical_tasks"
     allowed_agents = ("planner",)
@@ -118,8 +124,9 @@ class ListHistoricalTasksTool(Tool):
         super().__init__(
             name=self.name,
             description=(
-                "查询本模块最近的历史任务参数（含 min_polygon/algo 等可规划字段），"
-                "用于统计常见取值（众数）作为参数规划参考。返回最近 N 条任务的参数列表。"
+                "查询本模块最近的历史任务参数（仅审核通过/成功的任务，坏结果已剔除），"
+                "含 min_polygon/algo 等可规划字段，用于统计常见取值（众数）作为参数规划"
+                "参考。返回最近 N 条任务的参数列表。"
             ),
             parameters={
                 "type": "object",
@@ -132,6 +139,14 @@ class ListHistoricalTasksTool(Tool):
                         "type": "integer",
                         "description": "返回条数，默认 10，最大 50",
                     },
+                    "province": {
+                        "type": "string",
+                        "description": "可选：按省份过滤（区域细分，跨区域众数无意义）",
+                    },
+                    "area_name": {
+                        "type": "string",
+                        "description": "可选：按区域名过滤",
+                    },
                 },
                 "required": [],
             },
@@ -139,6 +154,8 @@ class ListHistoricalTasksTool(Tool):
         )
 
     def run(self, args, ctx):
+        from apps.foundation.models import TaskResult
+
         module = args.get("module") or _ctx_module(ctx)
         if not module:
             return {"error": "未指定模块，无法查询历史任务"}
@@ -147,23 +164,35 @@ class ListHistoricalTasksTool(Tool):
             limit = max(1, min(int(limit), 50))
         except (TypeError, ValueError):
             limit = 10
-        from apps.foundation.models import TaskResult
 
         try:
-            recent = list(
-                TaskResult.objects.filter(module=module)
-                .order_by("-id")[:limit]
-                .values_list("params", flat=True)
-            )
+            qs = TaskResult.objects.filter(
+                module=module,
+                status__in=[TaskResult.Status.SUCCESS, TaskResult.Status.REVIEWED],
+            ).order_by("-id")
+            # 区域细分（P2）：按省份过滤（区域字段名模块各异，v1 仅省份，JSON 查询
+            # 不受支持时忽略该过滤，绝不阻断）
+            province = (args.get("province") or ctx.get("province") or "").strip() or None
+            if province:
+                try:
+                    qs = qs.filter(params__province=province)
+                except Exception:  # noqa: BLE001
+                    pass
+            # 抓取多取 4 倍再在 Python 侧做审核质量过滤（DB 无关、健壮）
+            rows = list(qs[: limit * 4].values("params", "review_data"))
+            bad_verdicts = {"rejected", "not_meet", "pending_review"}
+            recent = [
+                r["params"] for r in rows
+                if isinstance(r["params"], dict)
+                and (r["review_data"] or {}).get("verdict") not in bad_verdicts
+            ][:limit]
         except Exception:  # noqa: BLE001 —— 历史查询失败不阻断规划
             logger.warning("list_historical_tasks 查询失败（模块 %s）", module, exc_info=True)
             return {"error": "历史任务查询失败（数据库暂不可用）"}
         return {
             "module": module,
             "count": len(recent),
-            "recent_params": [
-                p if isinstance(p, dict) else {} for p in recent
-            ],
+            "recent_params": recent,
         }
 
 

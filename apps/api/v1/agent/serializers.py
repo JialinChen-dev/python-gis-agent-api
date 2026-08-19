@@ -1,4 +1,4 @@
-﻿import json
+import json
 import re
 
 from rest_framework import serializers
@@ -290,6 +290,16 @@ class ConfirmRequestSerializer(serializers.Serializer):
         required=False, allow_blank=True, allow_null=True,
         help_text="修改建议（approved=false 时必填说明原因，可空）",
     )
+
+
+class ReviewTriggerSerializer(serializers.Serializer):
+    """手动重审：POST /api/v1/llm/review（plan §10.9）。
+
+    body {task_id}：同步跑一次审核并落 review_data/状态（不自动重跑，
+    auto_rerun=False，由人工复核端点接管后续决策）。
+    """
+
+    task_id = serializers.IntegerField(help_text="待重审任务 ID")
 
 
 class ConversationMessageSerializer(serializers.ModelSerializer):

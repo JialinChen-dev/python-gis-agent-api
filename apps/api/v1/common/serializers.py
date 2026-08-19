@@ -5,6 +5,34 @@ from django.conf import settings
 from rest_framework import serializers
 
 
+class TaskHumanReviewSerializer(serializers.Serializer):
+    """人工复核请求：POST /api/v1/{module}/tasks/{id}/review（plan §10.9）。
+
+    decision=approve → REVIEWED（接受结果）；decision=reject → REJECTED；
+    reject 附带 corrected_params（修正参数）→ 校验后创建修正值重跑子任务（round+1）。
+    """
+
+    decision = serializers.ChoiceField(
+        choices=[("approve", "approve"), ("reject", "reject")],
+        help_text="approve=通过（REVIEWED）；reject=驳回（REJECTED，可附修正参数重跑）",
+    )
+    corrected_params = serializers.JSONField(
+        required=False, allow_null=True,
+        help_text="修正后的算法参数（reject 时可选；过模块 JSON Schema 校验，P6）",
+    )
+    feedback = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="复核意见（记录进 review_data.human_decision）",
+    )
+
+    def validate(self, attrs):
+        if attrs.get("decision") == "reject":
+            cp = attrs.get("corrected_params")
+            if cp is not None and not isinstance(cp, dict):
+                raise serializers.ValidationError({"corrected_params": "必须是 JSON 对象"})
+        return attrs
+
+
 def sanitize_filename(name: str) -> str:
     """净化文件名：去除路径、空字节、危险字符，限制长度。"""
     name = Path(name).name

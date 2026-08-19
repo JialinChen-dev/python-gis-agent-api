@@ -593,8 +593,11 @@ def param_gate(module, params, message, *, conversation_id=None, tif_path=None,
 
     errs_final = validate_params(current_module, current_params) if current_module else \
         {"_module": ["未选择模块"]}
+    # L1 记录以 verdict 记录结论（ok/None=接受，revise/reject=不通过）；
+    # "apply-" 记录以 ok 记录被采纳的 LLM 修正。任一接受路径落地且最终参数合法 → resolved。
     resolved = not bool(errs_final) and any(
-        a.get("stage", "").startswith("L1") and a.get("ok")
+        (a.get("stage", "").startswith("L1") and a.get("verdict") in ("ok", None))
+        or (a.get("stage", "").startswith("apply") and a.get("ok"))
         for a in audit
     ) if audit else True
 
@@ -859,10 +862,134 @@ def _converge(round_no, perceived, cancel_check=None):
     return {"precise": True, "reason": "审核无异常证据，判定完成"}
 
 
+# ================= WorkflowTool executors（docs/WorkflowTool工作流工具方案.md §6）=================
+def _workflow_ctx(args, ctx):
+    """workflow 工具统一 ctx：conversation_id 缺省建 lead 会话（Lead 唯一对话出口）。"""
+    from ...models import Conversation
+
+    conversation_id = ctx.get("conversation_id")
+    if not conversation_id:
+        conversation_id = Conversation.objects.create(agent="lead").id
+        ctx["conversation_id"] = conversation_id
+    return conversation_id
+
+
+def start_workflow_executor(args, ctx):
+    """start_workflow executor：注册表白名单 + input_schema 校验 → journal 登记排队。
+
+    轻量不阻塞（不执行任何子 agent）；返回 {run_id, workflow_id, conversation_id,
+    status:"queued"}。前端识别 run_id → 调 /stream 接续执行。
+    """
+    from apps.agent.workflow import get_workflow, journal
+    from apps.agent.workflow.compiler import validate_inputs
+
+    workflow_id = args.get("workflow_id")
+    spec = get_workflow(workflow_id) if workflow_id else None
+    if spec is None:
+        return {"error": f"未知工作流「{workflow_id}」（可选：{list_workflow_ids()}）"}
+    inputs = args.get("inputs") or {}
+    err = validate_inputs(spec.get("input_schema"), inputs)
+    if err:
+        return {"error": f"工作流输入校验失败：{err}"}
+
+    conversation_id = _workflow_ctx(args, ctx)
+    run_id = journal.new_run_id()
+    journal.create_journal(run_id, workflow_id, conversation_id, inputs)
+    journal.append_event(run_id, {"event": "started", "workflow_id": workflow_id})
+    return {
+        "run_id": run_id,
+        "workflow_id": workflow_id,
+        "conversation_id": conversation_id,
+        "status": "queued",
+        "message": "工作流已排队，前端将自动接续执行（SSE 进度可查）",
+    }
+
+
+def query_workflow_executor(args, ctx):
+    """query_workflow executor：读 journal/execstate 状态摘要（Lead 感知阶段用）。"""
+    from apps.agent.util import execstate
+    from apps.agent.workflow import journal
+
+    run_id = args.get("run_id")
+    state = journal.read_state(run_id)
+    if state is None:
+        return {"error": f"工作流运行「{run_id}」不存在或已过期"}
+    steps = state.get("steps") or []
+    done = sum(1 for s in steps if s.get("status") in ("done", "ok", "skipped"))
+    cache_hits = sum(1 for s in steps if s.get("cache_hit"))
+    # 步骤总数取 workflow 节点数（排队期 journal 尚无步骤记录）
+    total = 0
+    from apps.agent.workflow import get_workflow
+
+    wf_spec = get_workflow(state.get("workflow_id"))
+    if wf_spec is not None:
+        total = len(wf_spec.get("nodes") or [])
+    ex = None
+    if state.get("conversation_id"):
+        ex = execstate.get_exec(state["conversation_id"], "lead")
+    return {
+        "run_id": run_id,
+        "workflow_id": state.get("workflow_id"),
+        "status": state.get("status"),
+        "conversation_id": state.get("conversation_id"),
+        "steps_done": done,
+        "steps_total": total,
+        "cache_hits": cache_hits,
+        "pending_confirm": state.get("pending_confirm"),
+        "exec_status": (ex or {}).get("status") if ex else None,
+        "summary": state.get("summary"),
+    }
+
+
+def resume_workflow_executor(args, ctx):
+    """resume_workflow executor：journal 恢复 + inputs 覆写 + 排队登记（缓存判定在 runtime）。"""
+    from apps.agent.workflow import journal, states
+    from apps.agent.workflow.compiler import validate_inputs
+    from apps.agent.workflow.resume import mark_queued
+
+    run_id = args.get("run_id")
+    state = journal.read_state(run_id)
+    if state is None:
+        return {"error": f"工作流运行「{run_id}」不存在或已过期"}
+    conversation_id = _workflow_ctx(args, ctx)
+    if state.get("conversation_id") and state["conversation_id"] != conversation_id:
+        return {"error": "会话不一致，无法恢复该工作流运行"}
+
+    inputs_override = args.get("inputs_override")
+    if inputs_override:
+        from apps.agent.workflow import get_workflow
+
+        spec = get_workflow(state.get("workflow_id"))
+        if spec is None:
+            return {"error": f"工作流「{state.get('workflow_id')}」已下线，无法恢复"}
+        err = validate_inputs(spec.get("input_schema"), inputs_override)
+        if err:
+            return {"error": f"工作流输入校验失败：{err}"}
+    if not mark_queued(run_id, conversation_id, inputs_override):
+        return {"error": "工作流恢复失败（journal 不可写）"}
+    journal.append_event(run_id, {"event": "resumed"})
+    return {
+        "run_id": run_id,
+        "workflow_id": state.get("workflow_id"),
+        "conversation_id": conversation_id,
+        "status": "queued",
+        "message": "工作流已恢复排队，未改动的步骤将按缓存复用",
+    }
+
+
+def list_workflow_ids() -> list:
+    """已注册流水线 id 列表（错误提示/目录用）。"""
+    from apps.agent.workflow import workflow_catalog
+
+    return [w["id"] for w in workflow_catalog()]
+
+
 __all__ = [
     "build_agents_catalog", "_orchestrator_model", "_orchestrator_chat",
     "generate_plan", "lead_decide", "delegate_to_agent_executor",
     "execute_plan", "_run_parallel_delegation", "generate_unified_reply",
     "param_gate", "run_main_loop", "_resolve_ref_gdf", "_SUB_AGENT_NAMES",
     "_parse_decision_response",
+    "start_workflow_executor", "query_workflow_executor", "resume_workflow_executor",
+    "list_workflow_ids",
 ]

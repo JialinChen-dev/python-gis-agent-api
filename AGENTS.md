@@ -349,6 +349,59 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - **配置（§9.8）**：`PLANNER_ENABLED`（默认 true，总开关）、`PLANNER_MODEL`（默认回退
   `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）。
 
+## LLM 扩展：WorkflowTool 工作流工具（tool-based workflow，Lead 直属）
+
+**WorkflowTool（`docs/WorkflowTool工作流工具方案.md`，已实施）**：业界 tool-based workflow
+模式（Anthropic Agent SDK background tasks 同构）——**一次 tool_use 进入主循环**：模型只做
+「启动决策」，编排在**代码层确定性执行**，中间结果存 runtime 变量 + **磁盘 journal**（不进
+对话历史），支持 `resume_from_run_id` 按**步骤哈希缓存**复用未改步骤。是 Lead 双循环的
+**补充而非替代**（开放式对话仍走双循环，模型按场景选择）。
+
+- **执行引擎（`apps/agent/workflow/` 新包，与 agents/ 平级；分层合规：可调 tools/util/
+  foundation/agents 注册表）**：`__init__.py`（**WORKFLOWS 注册表** + `register_workflow` +
+  `workflow_catalog()` prompt 注入 + **v1 预注册 `leg_occupy_land_pipeline`**：parse →
+  refine → plan → execute，审核由任务 SUCCESS 信号链自动闭环非流水线节点）、`states.py`
+  （queued/running/awaiting_confirm/done/cancelled/failed）、`nodes.py`（AgentNode/TaskNode +
+  `build_node` 校验）、`compiler.py`（`validate_workflow`/`validate_inputs` input_schema 校验，
+  结构预留模块 schema 编译）、`journal.py`（state.json + events.jsonl + results/；**步骤哈希
+  = sha256({node, inputs, prompt_version})**；inputs 落盘 sanitize 截断路径；run_id 严格 uuid4
+  hex 防路径遍历；`cleanup_expired_journals` 挂靠 cleanup 端点）、`runtime.py`（链式 + 变量域
+  `vars[node_id]` + 模板引用 `{"ref_agent": node_id}`/`{"var": "node.field"}` + `if` 条件跳过 +
+  **resume 缓存命中判定**（同 id+hash 且结果在 → 复用发 cache_hit 事件）+ 单步异常熔断降级
+  继续 + LlmCancelled 上抛）、`resume.py`（`load_for_resume` 会话一致防串用 + `mark_queued`
+  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，规划值优先）合并建任务。
+- **工具（`apps/agent/tools/workflow_tools.py`，`allowed_agents=("lead",)`，薄壳 + executor
+  构造注入同 DelegateToAgentTool 模式；executor 在 `agents/lead/orchestrate.py`）**：
+  `start_workflow(workflow_id, inputs)`（注册表白名单 + input_schema 双重校验 → journal 登记
+  返回 `{run_id, status:"queued", conversation_id}`，轻量不阻塞）、`query_workflow(run_id)`
+  （journal/execstate 状态摘要，Lead 感知用）、`resume_workflow(run_id, inputs_override?)`
+  （恢复排队，未改步骤缓存复用）。`cancel_workflow` 不加工具：复用 `POST /llm/cancel?scope=loop`。
+- **Lead 集成（`agents/lead/`）**：`agent.py` 新增 **workflow 分支 `_try_workflow`**（run() 在
+  lead_decide 前置；模型判定匹配已知流水线 → 调 start_workflow → `_persist_workflow` 落
+  user/assistant 消息，assistant `data` 含 `{mode:"workflow", run_id, workflow_id}`；未匹配 →
+  返回 None 回退常规编排）；`prompts.py` 新增 `_workflow_system_prompt(catalog)`（注入
+  workflow_catalog：id/描述/input_schema 精简版，规则：匹配 → start_workflow，不匹配不调工具）；
+  `__init__.py` 装配 3 个 workflow 工具（workflow_id 枚举从注册表派生防伪造）。
+- **SSE 执行并入现有 /stream（`apps/api/v1/agent/stream_views.py`）**：`StreamRequestSerializer`
+  新增可选 `workflow_run_id`（uuid4 hex 校验）；提供时走 **workflow 模式**（忽略 plan）：
+  `load_for_resume` 校验 → `begin_exec`（agent="lead"）复用防重/接管 → 后台线程
+  `_run_workflow_loop`（journal 置 running → `workflow_started` 首事件带 run_id/steps →
+  runtime.run_workflow 每步复用 outbox/confirm_factory（confirm.py + execstate pending 续期 +
+  **journal.pending_confirm 冗余持久化**）/cancel_check → done 事件 payload 扩展
+  `workflow_summary`）。事件协议：复用 `agent_started/agent_finished/agent_trace`（前端进度条
+  零改动），`agent_finished` payload 扩展 `cache_hit`；断连重连：begin_exec 接管 + journal
+  steps 作 resume_steps 全缓存命中。
+- **配置（`config/settings.py`）**：`WORKFLOW_ENABLED`（默认 true）、`WORKFLOW_JOURNAL_ROOT`
+  （默认 `MEDIA_ROOT/workflow_journals`）、`WORKFLOW_JOURNAL_TTL`（默认 604800 = 7 天）、
+  `WORKFLOW_CACHE_ENABLED`（默认 true）、`WORKFLOW_MAX_STEPS`（默认 2，Lead workflow 分支
+  工具循环轮数上限）。
+- **前端最小配合（`frontend/src/`）**：`api.js` `streamExecution` 支持 `workflowRunId`（plan
+  可省）；`store.js` 新增 `workflowRunId` 状态 + `startWorkflowExecution(runId)`（assistant
+  消息 data 含 run_id → 自动调 /stream 复用现有 SSE 消费）+ `handleStreamEvent` 新增
+  `workflow_started`（进度总量=steps 数）；`loadConversation` 恢复 mode=workflow 消息记录
+  run_id 并提示（续跑经对话 resume_workflow）；`AiChatNode.vue` send() 分支
+  `mode==='workflow'` → 提示 + 自动接续执行。
+
 ## LLM 扩展：审核-反思-重跑闭环（plan §10）
 
 **Review Agent（`apps/agent/agents/review/`，AGENTS 第 4 个 agent，A4 定位）**：只出「证据 + 建议」，

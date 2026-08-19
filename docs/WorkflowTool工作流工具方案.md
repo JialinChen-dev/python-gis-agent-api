@@ -1,6 +1,14 @@
 # WorkflowTool 工作流工具方案（定稿）
 
-> 状态：方案定稿　|　日期：2026-08-19　|　关联：多智能体架构规划 §8 Lead 双循环编排 / §12 Lead 主 Agent 重构
+> 状态：方案定稿 + **已实施（2026-08-19，docs/workflow-tool 分支，阶段 1~5 全部落地）**　|　日期：2026-08-19　|　关联：多智能体架构规划 §8 Lead 双循环编排 / §12 Lead 主 Agent 重构
+>
+> 实施落地对照：`apps/agent/workflow/`（states/nodes/compiler/journal/runtime/resume/`__init__` 注册表
+> + 预注册 `leg_occupy_land_pipeline`）、`apps/agent/tools/workflow_tools.py`（start/query/resume 3 工具，
+> allowed_agents=("lead",)）、`agents/lead/`（`_try_workflow` workflow 分支 + `_workflow_system_prompt` +
+> executors 于 orchestrate.py）、`apps/api/v1/agent/`（StreamRequestSerializer.workflow_run_id +
+> stream_views `_run_workflow_loop` workflow 模式）、`config/settings.py`（WORKFLOW_* 配置）、
+> cleanup 挂靠 journal 清理、前端最小配合（api.js/store.js/AiChatNode）。详见 AGENTS.md「LLM 扩展：
+> WorkflowTool 工作流工具」。
 
 ## 1. 背景与目标
 

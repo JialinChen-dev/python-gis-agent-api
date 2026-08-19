@@ -31,7 +31,6 @@ from .prompts import (
     _direct_prompt,
     _kb_prompt,
     _search_placeholder,
-    _system_prompt,
 )
 from . import rag
 from .orchestrate import (
@@ -222,7 +221,6 @@ class LeadAgent(BaseAgent):
     # ---------------- parse：计划循环 + 参数门 + 主循环 ----------------
     def _parse(self, convo, message, module, tif_path, *, decision, approved_plan,
                cancel_check, notices):
-        ctx = build_context(convo, _system_prompt())
         prev_module, prev_params = _last_parse_result(convo)
 
         plan_returned = False

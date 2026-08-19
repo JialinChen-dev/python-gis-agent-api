@@ -150,12 +150,15 @@ def begin_exec(conversation_id, agent=_DEFAULT_AGENT, steps=None, run_token=None
         "done_indices": [],
         "trace": [],
         "pending_confirm": None,
+        # Lead 主循环轮次（plan §12.8）：断连重连续跑当前轮，不重头
+        "loop_round": 0,
         "heartbeat": _now(),
     }
     if existing is not None:
         # 接管：复用已完成进度与挂起确认，续跑未完成步骤
         state["done_indices"] = list(existing.get("done_indices") or [])
         state["trace"] = list(existing.get("trace") or [])
+        state["loop_round"] = int(existing.get("loop_round") or 0)
         pc = existing.get("pending_confirm")
         if pc and pc.get("confirm_id"):
             state["pending_confirm"] = pc
@@ -230,6 +233,25 @@ def clear_pending_confirm(conversation_id, agent=_DEFAULT_AGENT) -> bool:
         return False
     state["pending_confirm"] = None
     return _write(conversation_id, agent, state)
+
+
+def set_loop_round(conversation_id, agent=_DEFAULT_AGENT, loop_round=0) -> bool:
+    """记录 Lead 主循环当前轮次（plan §12.8），供断连重连续跑当前轮。"""
+    state = _read(conversation_id, agent)
+    if state is None:
+        return False
+    state["loop_round"] = int(loop_round or 0)
+    state["heartbeat"] = _now()
+    return _write(conversation_id, agent, state)
+
+
+def get_loop_round(conversation_id, agent=_DEFAULT_AGENT) -> int:
+    """取当前主循环轮次（无游标/降级返回 0，绝不抛）。"""
+    state = _read(conversation_id, agent)
+    try:
+        return int((state or {}).get("loop_round") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def finish_exec(conversation_id, agent=_DEFAULT_AGENT, status="done") -> bool:

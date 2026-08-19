@@ -197,10 +197,15 @@ class ListHistoricalTasksTool(Tool):
 
 
 class ExecuteAlgorithmTool(Tool):
-    """把规划参数注入请求体，创建算法任务并入队执行（execute 权限，仅 planner）。"""
+    """把规划参数注入请求体，创建算法任务并入队执行（execute 权限，Lead 直属，plan §12.4）。
+
+    定义保留在本文件（工具实现与感知层无关）：`allowed_agents=("lead",)`，由 lead 装配
+    注册（§12.4 「execute_algorithm 从 planner 收归 Lead 直属」）；planner 只保留规划职责，
+    不再持有 execute 工具。
+    """
 
     name = "execute_algorithm"
-    allowed_agents = ("planner",)
+    allowed_agents = ("lead",)
 
     def __init__(self):
         super().__init__(

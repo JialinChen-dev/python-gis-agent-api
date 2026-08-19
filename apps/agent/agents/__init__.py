@@ -18,6 +18,7 @@ AGENTS: dict = {}
 
 # Conversation.agent 字段 choices（与 AGENTS 注册表一致；新增 agent 时同步更新，下同）
 AGENT_CHOICES = [
+    ("lead", "lead"),
     ("llm_param", "llm_param"),
     ("vlm_vector", "vlm_vector"),
     ("planner", "planner"),

@@ -22,7 +22,6 @@ import logging
 
 from django.conf import settings
 
-from ...tools import get_tool
 from ...util.llm_client import LlmCancelled, LlmError, chat_completion
 from ..base import BaseAgent
 from . import rules
@@ -223,9 +222,9 @@ def _collect_evidence(module, tif_path, tools_by_name):
 
 class PlannerAgent(BaseAgent):
     name = _AGENT
-    description = "AI 参数规划与算法执行（感知影像元数据/直方图/历史任务，规划影像驱动参数并创建算法任务）"
+    description = "AI 影像驱动参数规划（感知影像元数据/直方图/历史任务，规划白名单内参数；执行收归 Lead，plan §12.4）"
     tool_names = (
-        "inspect_metadata", "calc_histogram", "list_historical_tasks", "execute_algorithm",
+        "inspect_metadata", "calc_histogram", "list_historical_tasks",
     )
 
     @property
@@ -463,43 +462,34 @@ class PlannerAgent(BaseAgent):
         ]
         return {"ok": True, "plan_params": out["plan_params"], "reasons": reason_lines}
 
-    # ---------------- 执行指令 ----------------
+    # ---------------- 执行指令（§12.4 裁剪收归 Lead）----------------
     def _execute(self, *, module=None, params=None, tif_path=None,
                  conversation_id=None, cancel_check=None):
-        # 读 plan 步骤的规划结果；读不到（直接委派 execute）→ 降级规则现算（§9.9）
+        """execute 指令已随 `execute_algorithm` 收归 Lead 直属（plan §12.4）。
+
+        Lead 主循环执行阶段直接建任务，不再委派 planner execute。保留本方法仅为
+        兼容旧路径（旧委派计划可能仍带 planner execute 步骤）：检测到即降级跳过，
+        Lead 统一兜底执行，绝不空跑、不报错。
+        """
+        logger.warning(
+            "planner 收到 execute 指令（§12.4 已收归 Lead），跳过执行（模块 %s）", module,
+        )
+        # 读 plan 暂存仍保留，供 Lead 复用规划参数
+        plan_params = {}
+        plan_reasons = []
+        confidence = "medium"
         saved = _load_plan_state(conversation_id) if conversation_id else None
         if saved and saved.get("module") == module and saved.get("plan_params"):
             plan_params = saved["plan_params"]
             plan_reasons = saved.get("reasons") or []
             confidence = saved.get("confidence") or "medium"
-        else:
-            metadata, histogram, history, _ref_candidates = _collect_evidence(
-                module, tif_path, {t.name: t for t in self._tools},
-            )
-            plan_params, plan_reasons = rules.apply_rules(module, metadata, histogram, history)
-            confidence = "medium"
-
-        # 合并 {**llm_params, **plan_params}（规划值优先）+ 白名单过滤（§9.6）
-        merged, dropped = rules.merge_plan_params(params, plan_params, module)
-        if dropped:
-            logger.info("planner execute 白名单剔除字段: %s", dropped)
-
-        tool = get_tool("execute_algorithm")
-        if tool is None:
-            return {"error": "execute_algorithm 工具未注册", "degraded": True}
-        result = tool.run(
-            {"module": module, "params": merged},
-            {"module": module, "tif_path": tif_path},
-        )
-        if "error" in result:
-            return {"degraded": True, **result, "plan_params": plan_params,
-                    "reasons": plan_reasons}
         return {
-            **result,
+            "skipped": True,
+            "degraded": True,
+            "reason": "算法执行已由 Lead 主循环接管（§12.4 execute 收归 Lead）",
             "plan_params": plan_params,
             "reasons": plan_reasons,
             "confidence": confidence,
-            "merged_params": merged,
         }
 
 

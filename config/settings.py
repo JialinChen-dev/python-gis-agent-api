@@ -280,6 +280,18 @@ AGENT_EXEC_HEARTBEAT = int(os.environ.get("AGENT_EXEC_HEARTBEAT", "10"))
 # 判死阈值（秒）：heartbeat 距今超过此值视为 stale，begin_exec 允许接管（含进程重启后半死游标）
 AGENT_EXEC_STALE_SECONDS = int(os.environ.get("AGENT_EXEC_STALE_SECONDS", "60"))
 
+# === Lead 主 Agent（决策-执行-感知主循环，plan §12，阶段七）===
+# Lead 编排模型（主循环决策/收敛/统一回复）；未设时回退 AGENT_ORCHESTRATOR_MODEL/LLM_MODEL
+LEAD_MODEL = os.environ.get("LEAD_MODEL", "") \
+    or os.environ.get("AGENT_ORCHESTRATOR_MODEL", "") or LLM_MODEL
+# 主循环最大轮数：达上限仍不收敛 → 强制结束 + 转人工（§12.6 防死循环）
+LEAD_MAX_ROUNDS = int(os.environ.get("LEAD_MAX_ROUNDS", "3"))
+# 参数审核门（§12.5）：llm_param 单轮提取 → Lead L1 复核不准确时的重试上限
+LEAD_PARAM_MAX_RETRY = int(os.environ.get("LEAD_PARAM_MAX_RETRY", "2"))
+# Lead 直属 http_request 工具限制（§12.4）：超时与响应大小上限
+LEAD_HTTP_TIMEOUT = int(os.environ.get("LEAD_HTTP_TIMEOUT", "30"))
+LEAD_HTTP_MAX_SIZE = int(os.environ.get("LEAD_HTTP_MAX_SIZE", str(1024 * 1024)))
+
 # === planner Agent：参数规划 + 算法执行（plan §9，阶段五）===
 # 总开关：false 时 planner 不注册进 AGENTS（Lead 无法委派，走旧链路）
 PLANNER_ENABLED = os.environ.get("PLANNER_ENABLED", "true").lower() in ("1", "true", "yes")

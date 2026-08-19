@@ -652,10 +652,45 @@ class LlmParamAgent(BaseAgent):
         return result
 
 
+def extract_single_shot(message, *, module=None, prev_module=None, prev_params=None,
+                        conversation_id=None, tif_path=None, cancel_check=None,
+                        revision_note=None):
+    """单轮参数提取（§12.2/§12.5 裁剪后 llm_param 的唯一对外能力）。
+
+    与 `run`/`run_parse` 的多轮持久化不同：不进 Conversation、不做意图分发/计划/统一
+    回复，只做「模块选择 + 参数提取」并返回结构化 result。供 **Lead 参数审核门
+    （orchestrate.param_gate）** 回灌重新提取，也是 Lead 可委派 llm_param 的入口
+    （§12.2 并入可委派目录）。
+
+    - revision_note：可选修正指令，注入 user 消息末尾，要求 LLM 按修正调整后重提；
+    - prev_module/prev_params：继承上轮已确认字段（用户纠正/调整时增量修改）。
+    """
+    agent = get_agent("llm_param")
+    if agent is None:
+        return {
+            "module": module, "params": {},
+            "errors": {"_module": ["llm_param 未注册，无法提取参数"]},
+            "confidence": "low",
+        }
+    user = build_user_content(message, None)
+    if revision_note:
+        user = f"{user}\n\n修正要求：{revision_note}（请按此调整后调用 extract_params 重新提取）"
+    messages = [
+        {"role": "system", "content": _system_prompt()},
+        {"role": "user", "content": user},
+    ]
+    return agent._run_tool_loop(
+        messages, module=module, prev_module=prev_module, prev_params=prev_params,
+        cancel_check=cancel_check,
+    )
+
+
 def run_parse(message, history=None, module=None, files=None, conversation_id=None,
               tif_path=None, approved_plan=None):
-    """对外入口（模块级，兼容旧调用）：委派给 llm_param agent 单例。"""
-    return get_agent("llm_param").run(
+    """对外入口（模块级，兼容旧调用）：委派给 Lead 主智能体单例（§12 Lead=唯一对话出口）。"""
+    from ..lead.agent import run_lead_parse
+
+    return run_lead_parse(
         message, history=history, module=module, files=files,
         conversation_id=conversation_id, tif_path=tif_path, approved_plan=approved_plan,
     )

@@ -304,6 +304,51 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - `POST /api/v1/{module}/preview`（`BaseViewSet.upload_preview`）：上传单个 TIF → 降采样
   JPEG data URL + 4326 bounds + 宽高 + ref，供前端把 bbox/精修面叠加到影像上。
 
+## LLM 扩展：planner Agent 参数规划 + 算法执行（plan §9）
+
+**planner（`apps/agent/agents/planner/`，AGENTS 第 3 个 agent，与 Lead 并列）**：只做两件事——
+① 规划（接收 Lead 委派：module + LLM 提取参数 + TIF 路径，感知影像元数据/直方图/历史任务后
+产出 `plan_params`（路由参数+算法参数，如 min_polygon/algo/red_band/nir_band）+ `reasons`）；
+② 执行（收到确认后把 `plan_params` 与 LLM 参数**合并注入请求体**创建任务入队，返回 task_id）。
+与 A2（llm_param 参数提取用户意图参数）边界：planner 只推断**影像驱动参数**，二者互不重叠。
+
+- **决策引擎（§9.5）= L0 规则先行 + LLM 混合**（`agents/planner/rules.py`）：L0 零 LLM 先跑
+  ① 波段数/传感器 → red_band/nir_band（water_auto，参考 `get_spectral_bands`）；② 直方图
+  破碎度（CV=std/mean）→ min_polygon 区间建议（均质调大/破碎调小）；③ 历史任务同模块参数
+  众数。LLM 升级触发（`llm_triggers` 任一命中）：规则未命中 / water_auto algo 联动 / 历史
+  样本 ≥ `PLANNER_MIN_HISTORY`（默认 5）且与规则冲突 / 用户确认点 feedback——升级走工具循环
+  （`PlannerAgent._llm_plan`：模型可调感知工具补充证据，JSON 文本输出 {params, reasons}，
+  白名单校验后回灌）。兜底：LLM 失败 → 回退规则结果；规则也失败 → 跳过规划（仅 LLM 参数执行）。
+- **白名单 registry（§9.6 `PLANNABLE_PARAMS`）**：白名单外字段一律拒绝（防客户端/LLM 注入），
+  `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `{**llm_params, **plan_params}`
+  （规划值优先，`merge_plan_params` 只过滤 plan_params、保留 LLM 合法参数如 province/area_name）。
+- **双指令（§9.3 `PlannerAgent.run`）**：`instruction="plan"`（感知+决策+确认点）→
+  `{plan_params, reasons, confidence, degraded, skipped}`；`instruction="execute"` →
+  `{task_id, status, plan_params, merged_params}`。execute 优先读 plan 步骤暂存
+  （`_save_plan_state`/`_load_plan_state`，Redis key `llm:planner:plan:{conversation_id}` +
+  内存降级），读不到降级规则现算；无 TIF → 拒绝执行（§9.9）。
+- **确认协议（§9.2 ⑤）**：规划完成后**代码层**直接调 confirm_handler（不经模型工具），弹窗
+  展示「min_polygon=1200（原因：…）等 N 项 AI 规划参数」→ 用户确认/附反馈；feedback → 重规划
+  （LLM 升级触发④，最多 `_MAX_PLAN_ROUNDS`=2 轮）；拒绝且无反馈 → 放弃规划走 skipped；
+  无 confirm_handler（同步路径）→ 跳过确认直接返回。LlmCancelled 上抛、其余异常熔断降级。
+- **工具集（§9.4 `tools/plan_tools.py`，仅 planner 可装配）**：`inspect_metadata`（复用
+  `tiff_meta.read_tif_metadata`）/ `calc_histogram`（`foundation/geo/histogram.py` 新建，
+  rasterio out_shape 降采样，~1s）/ `list_historical_tasks`（查 TaskResult 同模块历史参数，
+  P2 质量过滤只统计 REVIEWED/SUCCESS）/ `execute_algorithm`（**execute 权限**：调
+  `foundation/tasks/task_factory.create_task_and_enqueue` 建任务入队）。
+- **公共任务工厂（§9.4 抽自 BaseViewSet.process）**：`apps/foundation/tasks/task_factory.py`
+  的 `create_task_and_enqueue(module_name, params, input_files, file_refs, enqueue=...)` 统一
+  创建 TaskResult + 保存输入文件（UploadedFile 或已落盘路径字符串）+ bbox 规整 + 入队
+  `execute_algorithm.delay`；`BaseViewSet.process` 与 planner execute 共用同一公共函数；
+  `save_input_files`/`resolve_effective_bbox`/`coerce_bbox`/`init_task_stage` 同时供模块 views
+  薄包装复用。
+- **委派接线（§9.7）**：`AGENT_CHOICES` 含 planner、`AppConfig.ready()` 装载 planner 子包、
+  `_SUB_AGENT_NAMES` 含 planner（Lead 可委派）、`RequestUserConfirmTool.allowed_agents` 含
+  planner（确认点）；`_resolve_agent_inputs` 对 planner 补全 tif_path/params/conversation_id；
+  `delegate_to_agent_executor` 对 planner 按任务描述兜底推断 instruction（含「执行」→ execute）。
+- **配置（§9.8）**：`PLANNER_ENABLED`（默认 true，总开关）、`PLANNER_MODEL`（默认回退
+  `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）。
+
 ## LLM 扩展：审核-反思-重跑闭环（plan §10）
 
 **Review Agent（`apps/agent/agents/review/`，AGENTS 第 4 个 agent，A4 定位）**：只出「证据 + 建议」，

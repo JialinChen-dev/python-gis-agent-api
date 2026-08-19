@@ -108,13 +108,10 @@ def _generic_rules(module):
         "check": lambda stats: (
             not stats.get("files") or (stats.get("files") or {}).get("total", 0) == 0
         ),
-        "suggestion_factory": lambda m: (
-            _threshold_suggestion(m, "decrease_threshold")[0]
-            if False else {
-                "target": "region", "action": "redetect_region",
-                "confidence": "medium", "source": "rule",
-            }
-        ),
+        "suggestion_factory": lambda m: {
+            "target": "region", "action": "redetect_region",
+            "confidence": "medium", "source": "rule",
+        },
     })
 
     # R02 空面（硬错误）：GeoJSON 产物存在但 0 面

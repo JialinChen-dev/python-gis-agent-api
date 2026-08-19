@@ -123,8 +123,11 @@ class ReviewAgent(BaseAgent):
                 suggestions.append(s)
         if visual:
             for s in visual.get("suggestions") or []:
-                if isinstance(s, dict) and s.get("action") and s not in suggestions:
-                    suggestions.append(s)
+                if isinstance(s, dict) and s.get("action"):
+                    # 归一化：VLM 输出可能缺 source，强制标记 vlm（来源审计/防抖动依赖）
+                    s = {**s, "source": s.get("source") or "vlm"}
+                    if s not in suggestions:
+                        suggestions.append(s)
 
         # 4. 判定（verdict）
         verdict, reason, root_cause = self._decide(
@@ -154,17 +157,15 @@ class ReviewAgent(BaseAgent):
     def _visual_triggers(self, visual, module):
         """把 VLM issues 转为 soft trigger（视觉类归因，§10.4），suggestion 取自 VLM 或回退。"""
         out = []
+        vlm_suggestions = [s for s in (visual.get("suggestions") or []) if isinstance(s, dict)]
         for issue in visual.get("issues") or []:
             itype = (issue or {}).get("type") or ""
             root_cause = review_rules.VISUAL_ISSUE_ROOT_CAUSE.get(
                 itype, review_rules.ROOT_CAUSE_UNEXPECTED,
             )
-            suggestion = None
-            for s in visual.get("suggestions") or []:
-                if isinstance(s, dict) and (s.get("target") == "region"
-                                            or (s.get("target") or "").endswith(itype)):
-                    suggestion = s
-                    break
+            suggestion = next(
+                (s for s in vlm_suggestions if s.get("action")), None
+            )
             if suggestion is None:
                 suggestion = {
                     "target": "region", "action": "redetect_region",

@@ -8,7 +8,7 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
-from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 
 from apps.foundation.models import TaskResult
 from apps.foundation.tasks.task_factory import (
@@ -158,7 +158,10 @@ class BaseViewSet(viewsets.GenericViewSet):
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
 
-    @action(detail=False, methods=["post"], url_path=r"tasks/(?P<task_id>\d+)/review")
+    @action(
+        detail=False, methods=["post"], url_path=r"tasks/(?P<task_id>\d+)/review",
+        parser_classes=[JSONParser, MultiPartParser, FormParser],
+    )
     def task_review(self, request, task_id=None):
         """人工复核（plan §10.9）：POST /api/v1/{module}/tasks/{id}/review。
 
@@ -189,6 +192,8 @@ class BaseViewSet(viewsets.GenericViewSet):
         if decision == "approve":
             task.status = TaskResult.Status.REVIEWED
             task.review_data = review_data
+            # 显式持久化状态（add_stage_event 的 update_fields 不含 status）
+            task.save(update_fields=["status", "review_data"])
             task.add_stage_event(
                 "review", "人工复核通过" + (f"：{feedback}" if feedback else ""), agent="review",
             )
@@ -197,6 +202,7 @@ class BaseViewSet(viewsets.GenericViewSet):
         # reject：驳回（可附修正参数重跑）
         task.status = TaskResult.Status.REJECTED
         task.review_data = review_data
+        task.save(update_fields=["status", "review_data"])
         task.add_stage_event(
             "review", "人工复核驳回" + (f"：{feedback}" if feedback else ""), agent="review",
         )

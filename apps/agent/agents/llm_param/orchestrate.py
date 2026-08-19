@@ -536,7 +536,12 @@ def _run_parallel_delegation(steps, ctx, *, cancel_check=None, event_sink=None,
     merged = dict(collected)
     merged.update(skip_entries)
     flush(merged)
-    return {"agent_trace": ctx["agent_trace"], "results": results}
+    return {
+        "agent_trace": ctx["agent_trace"],
+        "results": results,
+        # UX3 降级聚合：随调用方（execute_plan / SSE 执行循环）下发前端展示
+        "degradations": ctx.get("degradations") or [],
+    }
 
 
 def execute_plan(plan_steps, ctx, cancel_check=None):
@@ -546,11 +551,9 @@ def execute_plan(plan_steps, ctx, cancel_check=None):
     `_run_parallel_delegation`（会额外做 execstate 游标 + confirm_factory 注入）。
     plan_steps: [{"agent": "vlm_vector", "task": "...", "inputs": {...}}, ...]
     ctx: 编排上下文（conversation_id/tif_path/module/params/region 等）。
-    返回 {"agent_trace": [...], "results": {agent: task}}。
+    返回 {"agent_trace": [...], "results": {agent: task}, "degradations": [...]}。
     """
-    out = _run_parallel_delegation(plan_steps or [], (ctx or {}), cancel_check=cancel_check)
-    out["degradations"] = (ctx or {}).get("degradations") or []
-    return out
+    return _run_parallel_delegation(plan_steps or [], (ctx or {}), cancel_check=cancel_check)
 
 
 def generate_unified_reply(agent_trace, conversation, cancel_check=None):

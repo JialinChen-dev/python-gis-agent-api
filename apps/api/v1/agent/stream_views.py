@@ -262,7 +262,7 @@ def _run_loop(conversation_id, steps, message, tif_path,
         "module": prev_module,
         "params": prev_params,
     }
-    _run_parallel_delegation(
+    out = _run_parallel_delegation(
         steps, ctx,
         cancel_check=cancel_check,
         event_sink=event_sink,
@@ -284,7 +284,7 @@ def _run_loop(conversation_id, steps, message, tif_path,
         "conversation_id": conversation_id,
         "agent_trace": final_trace,
         # UX3 降级聚合：执行循环内任一步降级/跳过 → 随 done 下发前端渲染质量报告
-        "degradations": ctx.get("degradations") or [],
+        "degradations": out.get("degradations") or [],
     }))
 
 

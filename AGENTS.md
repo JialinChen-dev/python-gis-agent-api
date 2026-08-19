@@ -1,10 +1,10 @@
-﻿# AGENTS.md
+# AGENTS.md
 
 ## 文档同步
 
 - **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
 - 后端各功能实现细节见 `docs/后端功能实现详解.md`（技术栈/写法/流程），随代码演进同步维护。
-- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 方案定稿待实施，§10 Review 审核-反思-重跑闭环方案初稿），实施前先读该文档。
+- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施），实施前先读该文档。
 
 ## 架构
 
@@ -20,13 +20,13 @@
 
 `apps/agent/` 按 §2 目录结构拆分为三层，子智能体各自装配独立工具集、上下文按 `agent` 字段隔离：
 
-- `agents/` — 子智能体注册表（`__init__.py` 唯一事实源 `AGENTS`/`get_agent`）：`agents/base.py` BaseAgent（工具按权限装配 + 模型绑定 property + 通用工具循环 `run_tool_loop` + confirm_handler 挂起拦截）；两个子包 `agents/llm_param/`（LLM 参数解析，含 agent/classify/prompts/schemas/rag/validate/orchestrate——**Lead 主编排**）与 `agents/vlm_vector/`（VLM 矢量精修，含 agent/prompts）。`AppConfig.ready()` 装载子包并 `validate_registry()` 做启动 fail-fast 校验。**planner Agent（参数规划+算法执行，与 Lead 并列）方案已定稿待实施**，见规划文档 §9。
-- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `orchestrator_tools.py`（`delegate_to_agent` 委派工具 + `request_user_confirm` 通用挂起工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调/委派 executor）经构造注入。
+- `agents/` — 子智能体注册表（`__init__.py` 唯一事实源 `AGENTS`/`get_agent`）：`agents/base.py` BaseAgent（工具按权限装配 + 模型绑定 property + 通用工具循环 `run_tool_loop` + confirm_handler 挂起拦截）；子包 `agents/llm_param/`（LLM 参数解析，含 agent/classify/prompts/schemas/rag/validate/orchestrate——**Lead 主编排**）、`agents/vlm_vector/`（VLM 矢量精修，含 agent/prompts）、`agents/planner/`（参数规划+算法执行，含 agent/rules）、`agents/review/`（**审核-反思-建议**，含 agent/rules/prompts，见「LLM 扩展：审核-反思-重跑闭环」）。`AppConfig.ready()` 装载子包并 `validate_registry()` 做启动 fail-fast 校验。
+- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `plan_tools.py`（planner 的 4 工具）+ `review_tools.py`（review 的 4 工具）+ `orchestrator_tools.py`（`delegate_to_agent` 委派工具 + `request_user_confirm` 通用挂起工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调/委派 executor/规则回调/prompt 构造）经构造注入。
 - `util/` — 纯通用层：llm_client（`chat_completion` 支持 `model` 覆盖参数，供编排模型）/vision/context/cancel（Redis key 带 agent 前缀 `llm:cancel:{agent}:{id}`，支持 `scope="round|loop"`）/confirm（**确认点挂起-恢复**，Redis key `llm:confirm:*`）/summarize/precheck（原 precheck+recommend+rules+atmos 并入）。
 - `models.py` — `Conversation.agent` 字段（choices 由 `AGENTS` 注册表派生，migration 0002）+ `Conversation.status` **编排状态机**（active/planning/approved/executing/done/cancelled，migration 0003），上下文按 `?agent=` 过滤隔离；`bbox_refine` 复用 agent="vlm_vector" 会话。
 - 跨智能体协作经注册表 `get_agent("vlm_vector").run(...)`，不直接 import 内部模块。
 
-分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施，§9 planner 方案定稿待实施，§10 Review 审核-反思-重跑闭环方案初稿）。
+分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施，§9 planner 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施）。
 - `apps/services/` — L4 服务层：`<module>/` 11 个算法模块（tasks.py + algorithms/ + apps.py）、`catalog/`（影像目录，原 imagery）
 - `apps/foundation/` — L5 基础设施层：`geo/`（raster/ref_vector/geoutils/spectral/tiff_meta/featuremask）、`storage/`、`tasks/`（celery/TaskResult/execute_algorithm）、`infra/`、models.py（TaskResult）
 
@@ -60,7 +60,12 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析 + **Lead 计划
 `round|loop`，见「LLM 扩展：对话停止」）、`POST /api/v1/llm/bbox_refine`（VLM 精修重跑）、
 `POST /api/v1/llm/precheck`、`POST /api/v1/llm/stream`（**SSE 执行循环**，见「LLM 扩展：
 Lead 双循环编排」）、`POST /api/v1/llm/confirm`（确认点上行）、
+`POST /api/v1/llm/review`（**手动重审**，body `task_id`，同步跑一次审核不自动重跑）、
 `/api/v1/llm/conversations`（会话 CRUD + summarize）。
+
+各算法模块额外端点（BaseViewSet）：`POST tasks/<id>/review`（**人工复核**：
+approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
+`GET tasks/<id>/review_evidence`（审核证据图：原图+结果面叠加，现渲染）。
 
 所有 app 使用 `DefaultRouter(trailing_slash=False)` — 注意 **没有尾部斜杠**。
 
@@ -298,6 +303,47 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）。
 - `POST /api/v1/{module}/preview`（`BaseViewSet.upload_preview`）：上传单个 TIF → 降采样
   JPEG data URL + 4326 bounds + 宽高 + ref，供前端把 bbox/精修面叠加到影像上。
+
+## LLM 扩展：审核-反思-重跑闭环（plan §10）
+
+**Review Agent（`apps/agent/agents/review/`，AGENTS 第 4 个 agent，A4 定位）**：只出「证据 + 建议」，
+判定与执行分离（执行重跑由 planner/任务链承担）。三级递进审核：L0 规则硬校验（产物完整性/统计合理性/
+物理合理域，零 LLM）→ L1 VLM 视觉复核（渲染图+结果面叠加，**审核与反思合并为同一次调用**：
+normal/suspicious/abnormal 三分 + 结构化建议，绝不输出数值）→ 反思合并（数值类→规则模板 / 视觉类→VLM /
+意外模式→转人工 + `error_patterns` 聚合计数，P4 加权评分）。
+
+- **闭环载体 = Celery 任务链 + 信号**（`apps/agent/tasks/review.py`）：`post_save` 检测任务迁移到
+  SUCCESS → `run_task_review.delay`（`REVIEW_ENABLED`/`REVIEW_TASK_HOOK` 守卫，终态不再审）→
+  verdict pass → `REVIEWED` + `result_data.conclusion`（UX4 结论层）；fail → 前 `REVIEW_AUTO_ROUNDS`（2）
+  轮**静默自动重跑**（建议过模块 JSON Schema 校验 P6 + 防抖动方向守卫 + region bbox 覆盖 P5 子图重跑，
+  子任务 `refine_rounds+1`/`parent_task_id` 链接，父任务 `review_data.rerun_child_id` 供前端跟随链尾）、
+  之后/达上限 `REVIEW_MAX_ROUNDS`（3）/收敛判停（连续 2 轮加权评分无改善或相对父轮新增 hard trigger，
+  P4）→ `PENDING_REVIEW` 转人工终审；审核/VLM 失败 → 回退规则结论**不改判**（§10.7 熔断）。
+- **TaskResult 审核状态机**（`apps/foundation/models.py`，migration 0004）：`pending_review` /
+  `reviewed` / `rejected` + `refine_rounds` / `parent_task_id`（FK self）/ `review_data`（round/verdict/
+  triggers/suggestions/convergence/human_decision）；`add_stage_event` 审计（stage 事件扩展键
+  agent/tool/fallback_used/latency_ms，§11.3）。
+- **API**：`POST /api/v1/{module}/tasks/{id}/review`（BaseViewSet 人工复核：approve→REVIEWED /
+  reject→REJECTED + 修正参数过 schema 校验后 `human_rerun` 重跑，JSON body）；
+  `GET /api/v1/{module}/tasks/{id}/review_evidence`（审核证据图：原图+结果面叠加，现渲染不落库，UX7）；
+  `POST /api/v1/llm/review`（手动重审：同步跑一次审核，`auto_rerun=False`）。
+- **规则冷启动（P3）**：`scripts/extract_physical_clamps.py` 扫描 serializer 字段边界（确定性）+
+  算法物理钳制启发式 → 草案 JSON（`scripts/review_rules_draft.json`），人工确认后增补
+  `review/rules.py` 的 `MODULE_PHYSICAL_RANGES`。
+- **前端**（`frontend/src/`）：`ResultNode.vue` 审核面板（轮次/结论/触发项/建议/重跑链跟随 +
+  PENDING_REVIEW 人工复核弹窗带证据图 + 修正参数 JSON + approve/reject）；
+  `api.js` `submitTaskReview`/`fetchReviewEvidence`/`triggerReview`；
+  `store.js` `startPolling` 终态判定扩展（success 无 review_data 才停；自动重跑沿
+  `rerun_child_id` 跟随链尾）+ `refreshTask`。
+- **配置**（`config/settings.py`）：`REVIEW_ENABLED`（默认 true）、`REVIEW_MODEL`（默认空→
+  LLM_VISION_MODEL）、`REVIEW_VLM_ENABLED`（默认 true）、`REVIEW_TASK_HOOK`（默认 true）、
+  `REVIEW_MAX_ROUNDS`（默认 3）、`REVIEW_AUTO_ROUNDS`（默认 2）、`REVIEW_CONVERGENCE_WINDOW`（默认 2）、
+  `REVIEW_VLM_MAX_SIDE`（默认 1024，P9）、`REVIEW_STATS_MAX_SIDE`（默认 512）。
+- **随构建优化（§11）**：P1 planner 感知证据注入参照候选（`_collect_evidence` 返回 4 元组）、
+  P2 `list_historical_tasks` 质量过滤（只统计 REVIEWED/SUCCESS 且审核通过，FAILED/REJECTED 剔除、
+  可选省份细分）、P4 加权收敛、P5 region bbox 子图重跑、P6 建议校验复用模块 JSON Schema
+  （`_module_schema`/`_schema_ok`/`_serializer_default`）、P8 审核结论落库回灌历史、UX3 编排层
+  `degradations` 聚合随 parse/done 下发（`_run_parallel_delegation` 返回含 degradations）。
 
 ## 任务生命周期
 

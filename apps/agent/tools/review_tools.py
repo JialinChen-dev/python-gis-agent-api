@@ -390,6 +390,8 @@ class MarkPendingReviewTool(Tool):
             return {"error": f"任务 {task_id} 不存在"}
         reason = args.get("reason") or "需人工复核"
         task.status = TaskResult.Status.PENDING_REVIEW
+        # 显式持久化状态（add_stage_event 的 update_fields 不含 status）
+        task.save(update_fields=["status"])
         task.add_stage_event("review", reason, agent="review")
         return {"ok": True, "status": task.status, "reason": reason}
 

@@ -70,6 +70,8 @@ def review_task(task_id, *, auto_rerun=True):
             rd = dict(task.result_data or {})
             rd["conclusion"] = review["conclusion"]
             task.result_data = rd
+        # 显式持久化状态（add_stage_event 的 update_fields 不含 status）
+        task.save(update_fields=["status", "result_data"])
         task.add_stage_event("review", "审核通过", agent="review",
                              latency_ms=round((time.time() - started) * 1000, 1))
         return task, review
@@ -122,10 +124,11 @@ def _persist_review(task, review, *, elapsed=None):
 
 
 def _mark_human(task, reason):
-    """置 PENDING_REVIEW（转人工终审，§10.7）。"""
+    """置 PENDING_REVIEW（转人工终审，§10.7）。显式持久化状态。"""
     task.status = TaskResult.Status.PENDING_REVIEW
     task.review_data = dict(task.review_data or {})
     task.review_data["pending_review_reason"] = reason
+    task.save(update_fields=["status", "review_data"])
     task.add_stage_event("review", reason, agent="review")
     return task
 
@@ -151,21 +154,23 @@ def _trend(task, review):
 
 def _convergence_stop(task, review):
     """收敛判停（§10.7/P4）：沿父链回溯 REVIEW_CONVERGENCE_WINDOW 轮，
-    连续无改善（score_delta >= 0）→ 停；本轮新增 hard trigger（恶化）→ 立即停。"""
-    # 恶化：本轮出现父轮没有的 hard trigger
-    prev_hard = set()
+    连续无改善（score_delta >= 0）→ 停；相对父轮新增 hard trigger（恶化）→ 立即停。
+
+    首轮（无父任务）不判恶化——首次出现的硬错误是正常审核发现，非「恶化」。
+    """
+    # 恶化：相对父轮出现新增 hard trigger（仅当存在父轮）
     parent = task.parent_task_id
     if parent is not None:
         prev_hard = {
             t.get("rule_id") for t in (parent.review_data or {}).get("triggers") or []
             if t.get("severity") == "hard"
         }
-    cur_hard = {
-        t.get("rule_id") for t in (review.get("triggers") or [])
-        if t.get("severity") == "hard"
-    }
-    if cur_hard - prev_hard:
-        return f"新增硬错误（{sorted(cur_hard - prev_hard)}）"
+        cur_hard = {
+            t.get("rule_id") for t in (review.get("triggers") or [])
+            if t.get("severity") == "hard"
+        }
+        if cur_hard - prev_hard:
+            return f"新增硬错误（{sorted(cur_hard - prev_hard)}）"
 
     window = _convergence_window()
     streak, node = 0, task
@@ -252,6 +257,37 @@ def _parent_suggestions(task):
     return (parent.review_data or {}).get("suggestions") or []
 
 
+def _serializer_default(module, field):
+    """读取 serializer 字段默认值（P6 同源：与参数提取同一套字段定义）。"""
+    try:
+        from apps.agent.agents.llm_param.schemas import get_module_serializer_class
+
+        f = get_module_serializer_class(module)().fields.get(field)
+        if f is not None and getattr(f, "default", None) is not None:
+            return f.default
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _resolve_suggestion_value(module, field, action, value, params):
+    """建议值解析：显式 value → 用；阈值类无值 → 按当前参数或 serializer 默认值乘系数。"""
+    if value is not None:
+        return value
+    if action not in ("decrease_threshold", "increase_threshold"):
+        return None
+    cur = params.get(field)
+    if cur is None or isinstance(cur, bool):
+        cur = _serializer_default(module, field)
+    if cur is None or isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return None
+    try:
+        factor = 0.6 if action == "decrease_threshold" else 1.5
+        return int(float(cur) * factor)
+    except (TypeError, ValueError):
+        return None
+
+
 def _apply_suggestions(task, review):
     """采纳建议（§10.6）：过模块 schema 校验（P6）+ 防抖动方向守卫 + region bbox 覆盖（P5）。
 
@@ -277,10 +313,15 @@ def _apply_suggestions(task, review):
         if not target.startswith("params."):
             continue
         field = target[len("params."):]
-        value = s.get("value")
+        value = _resolve_suggestion_value(module, field, action, s.get("value"), params)
         if not _schema_ok(schema, field, value):
+            # 阈值建议无法落地（无值可推/非法）→ 若标记 fallback_region 则退化为全图重检
+            if s.get("fallback_region"):
+                adopted.append(f"{field} 建议不可落地，回退区域重检")
+                continue
             continue  # 非法建议丢弃（不阻断）
-        prev_s = prev.get((target, None)) or prev.get((target, action))
+        # 防抖动（§10.6）：同一 target 父轮有建议 → 同向采纳 / 反向（一升一降）冲突转人工
+        prev_s = next((ps for (tg, _a), ps in prev.items() if tg == target), None)
         if prev_s is not None and prev_s.get("action") != action:
             conflicts.append(f"{field}: {prev_s.get('action')} → {action}")
             continue

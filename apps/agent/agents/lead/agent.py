@@ -27,6 +27,7 @@ from ...util.llm_client import LlmCancelled, chat_completion
 from ..base import BaseAgent
 from ..llm_param.agent import extract_single_shot
 from ..llm_param.prompts import build_user_content
+from ..llm_param.prompts import build_result_text
 from .prompts import (
     _direct_prompt,
     _kb_prompt,
@@ -138,7 +139,12 @@ class LeadAgent(BaseAgent):
                         cancel_check=None):
         cancel_check = cancel_check or (lambda: cancel.check(conversation_id, agent=_AGENT))
         with transaction.atomic():
-            convo = Conversation.objects.filter(agent=_AGENT).select_for_update().get(pk=conversation_id)
+            # Lead 是唯一对话出口：接受前端传回的已有会话（可能仍是 llm_param/旧默认 agent），
+            # 按 pk 复用以继承历史消息，并迁移其归属 agent=lead（此后上下文按 lead 隔离）。
+            convo = Conversation.objects.select_for_update().get(pk=conversation_id)
+            if convo.agent != _AGENT:
+                convo.agent = _AGENT
+                convo.save(update_fields=["agent", "updated_at"])
             user_content = build_user_content(message, files)
             ConversationMessage.objects.create(
                 conversation=convo, role="user",
@@ -310,7 +316,16 @@ class LeadAgent(BaseAgent):
             "degradations": loop_out.get("degradations") or [],
             "lead_direct": loop_out.get("lead_direct") or [],
         }
-        text = generate_unified_reply(data["agent_trace"], convo, cancel_check=cancel_check)
+        # 回复策略：有委派 trace → Lead 统一回复；有实际建任务（Lead 直属执行）→ 汇报任务；
+        # 无执行（仅参数解析，如无 TIF / 无模块）→ 回退参数解析文本（build_result_text）
+        executed_direct = [d for d in data["lead_direct"] if d.get("task_id")]
+        if data["agent_trace"]:
+            text = generate_unified_reply(data["agent_trace"], convo, cancel_check=cancel_check)
+        elif executed_direct:
+            task_ids = [d["task_id"] for d in executed_direct]
+            text = f"已创建算法任务执行（任务号：{', '.join(str(t) for t in task_ids)}）。"
+        else:
+            text = build_result_text(data, prev_params=prev_params)
         data["reply"] = text
         convo.status = Conversation.Status.DONE
         convo.save(update_fields=["status", "updated_at"])

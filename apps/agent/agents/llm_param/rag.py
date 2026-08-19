@@ -8,6 +8,7 @@ from ..lead import rag  # noqa: F401
 from ..lead.rag import (  # noqa: F401
     EmbeddingUnavailable,
     KnowledgeBase,
+    chunk_markdown,
     embed_texts,
     embedding_endpoint,
     get_knowledge_base,

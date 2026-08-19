@@ -21,6 +21,7 @@ AGENT_CHOICES = [
     ("llm_param", "llm_param"),
     ("vlm_vector", "vlm_vector"),
     ("planner", "planner"),
+    ("review", "review"),
 ]
 
 

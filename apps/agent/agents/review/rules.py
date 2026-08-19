@@ -1,0 +1,319 @@
+# -*- coding: utf-8 -*-
+"""Review L0 专家规则表 + 归因类型 + 建议模板（plan §10.3/§10.4，P3/P4/P6）。
+
+三级递进审核的 L0 层（零 LLM，先跑）：
+- 通用完整性/统计规则（全部模块）；
+- 模块物理合理域（`MODULE_PHYSICAL_RANGES`，由 `scripts/extract_physical_clamps.py`
+  扫描算法物理钳制生成草案 + 人工确认后增补，P3 冷启动；v1 空表 = 只跑通用规则）；
+- 每条规则产出 trigger：{rule_id, name, severity(hard|soft), scope, evidence,
+  root_cause, suggestion}。
+
+severity 权重（P4 加权收敛）：hard=3 / soft=1（`SEVERITY_WEIGHT`）。
+建议统一按 §10.5 协议结构：{target, action, value?, confidence, source="rule"}。
+`expert_rule_check` 工具经构造注入本模块的 `run_l0_checks`（tools 禁反向依赖 agents）。
+
+边界：L0 只对**统计/产物**做确定性判定，绝不输出「数值精度」结论；视觉类交由
+VLM（`vlm_visual_review`），判定不准一律转人工（§10.4 VLM 定位）。
+"""
+import logging
+
+logger = logging.getLogger(__name__)
+
+# ---- severity 权重（P4 加权收敛）----
+SEVERITY_WEIGHT = {"hard": 3, "soft": 1}
+
+# ---- 归因类型（error_patterns 聚合键，§10.8）----
+ROOT_CAUSE_EMPTY_RESULT = "empty_result"          # 产物缺失/空面
+ROOT_CAUSE_VALUE_OUT_OF_RANGE = "value_out_of_range"
+ROOT_CAUSE_STAT_ANOMALY = "stat_anomaly"          # 分布异常（零占比/方差趋零/离群）
+ROOT_CAUSE_BOUNDARY_MISALIGNMENT = "boundary_misalignment"
+ROOT_CAUSE_CLOUD_RESIDUE = "cloud_residue"
+ROOT_CAUSE_MISSED_FEATURE = "missed_feature"
+ROOT_CAUSE_FRAGMENTATION = "fragmentation"
+ROOT_CAUSE_UNEXPECTED = "unexpected"
+
+# 视觉问题类型 → 归因类型映射（vlm_visual_review 输出问题 enum）
+VISUAL_ISSUE_ROOT_CAUSE = {
+    "cloud_residue": ROOT_CAUSE_CLOUD_RESIDUE,
+    "boundary_misalignment": ROOT_CAUSE_BOUNDARY_MISALIGNMENT,
+    "missed_feature": ROOT_CAUSE_MISSED_FEATURE,
+    "fragmentation": ROOT_CAUSE_FRAGMENTATION,
+}
+
+# ---- 模块物理合理域（P3 冷启动：v1 空表，由提取脚本草案 + 人工确认增补）----
+# 结构：{module: {字段: [min, max]}}；命中越界 → hard trigger。
+MODULE_PHYSICAL_RANGES: dict = {}
+
+# 阈值类参数建议候选字段（各模块 schema 字段名；校验不过则退化为 region 建议）
+THRESHOLD_PARAM_HINT = {
+    "water_auto": "min_polygon",
+    "leg_occupy_land": "min_polygon",
+    "leg_ena": "min_polygon_area",
+}
+
+# 建议动作枚举（§10.4，vlm_visual_review 输出动作）
+SUGGESTION_ACTIONS = (
+    "decrease_threshold", "increase_threshold", "adjust_boundary",
+    "redetect_region", "change_model",
+)
+
+
+def _trigger(rule_id, name, severity, scope, evidence, root_cause, suggestion):
+    return {
+        "rule_id": rule_id,
+        "name": name,
+        "severity": severity,
+        "scope": scope,
+        "evidence": evidence or {},
+        "root_cause": root_cause,
+        "suggestion": suggestion,
+    }
+
+
+def _threshold_suggestion(module, action, value=None, confidence="medium"):
+    """构造阈值调整建议：模块有阈值参数 → params.<field>；否则退化 region 重检。
+
+    返回 (suggestion, has_param_target)。loop 侧过模块 schema 校验，非法字段自动
+    丢弃并回退 region 建议（fallback_region=True 标记）。
+    """
+    field = THRESHOLD_PARAM_HINT.get(module)
+    if field:
+        return {
+            "target": f"params.{field}",
+            "action": action,
+            "value": value,
+            "confidence": confidence,
+            "source": "rule",
+            "fallback_region": True,
+        }, True
+    return {
+        "target": "region",
+        "action": "redetect_region",
+        "confidence": confidence,
+        "source": "rule",
+    }, False
+
+
+def _generic_rules(module):
+    """通用规则（全部模块）。返回规则列表：{id, name, severity, scope, check, root_cause, suggestion_factory}。"""
+    rules = []
+
+    # R01 产物缺失（硬错误）
+    rules.append({
+        "id": "R01",
+        "name": "产物缺失",
+        "severity": "hard",
+        "scope": "completeness",
+        "root_cause": ROOT_CAUSE_EMPTY_RESULT,
+        "check": lambda stats: (
+            not stats.get("files") or (stats.get("files") or {}).get("total", 0) == 0
+        ),
+        "suggestion_factory": lambda m: (
+            _threshold_suggestion(m, "decrease_threshold")[0]
+            if False else {
+                "target": "region", "action": "redetect_region",
+                "confidence": "medium", "source": "rule",
+            }
+        ),
+    })
+
+    # R02 空面（硬错误）：GeoJSON 产物存在但 0 面
+    rules.append({
+        "id": "R02",
+        "name": "检出结果为空",
+        "severity": "hard",
+        "scope": "completeness",
+        "root_cause": ROOT_CAUSE_EMPTY_RESULT,
+        "check": lambda stats: (
+            stats.get("geojson") is not None
+            and stats["geojson"].get("feature_count") == 0
+        ),
+        "suggestion_factory": lambda m: _threshold_suggestion(m, "decrease_threshold", confidence="high")[0],
+    })
+
+    # R03 含 NaN（软异常 → 疑似，交视觉/人工）
+    rules.append({
+        "id": "R03",
+        "name": "结果含 NaN/无效值",
+        "severity": "soft",
+        "scope": "statistics",
+        "root_cause": ROOT_CAUSE_STAT_ANOMALY,
+        "check": lambda stats: bool(
+            (stats.get("geojson") or {}).get("has_nan")
+            or any(
+                (b.get("nan_ratio") or 0) > 0.05
+                for b in (stats.get("raster") or {}).get("bands") or []
+            )
+        ),
+        "suggestion_factory": lambda m: {
+            "target": "region", "action": "redetect_region",
+            "confidence": "medium", "source": "rule",
+        },
+    })
+
+    # R04 零占比过高（软）：>30% 像元为 0/饱和 → 可能检测失效
+    rules.append({
+        "id": "R04",
+        "name": "零/饱和像元占比过高",
+        "severity": "soft",
+        "scope": "statistics",
+        "root_cause": ROOT_CAUSE_STAT_ANOMALY,
+        "check": lambda stats: any(
+            (b.get("zero_ratio") or 0) > 0.3
+            for b in (stats.get("raster") or {}).get("bands") or []
+        ),
+        "suggestion_factory": lambda m: {
+            "target": "region", "action": "redetect_region",
+            "confidence": "medium", "source": "rule",
+        },
+    })
+
+    # R05 结果「太均匀」（软）：方差趋零 → 可能整幅误判
+    rules.append({
+        "id": "R05",
+        "name": "结果过于均匀（方差趋零）",
+        "severity": "soft",
+        "scope": "statistics",
+        "root_cause": ROOT_CAUSE_STAT_ANOMALY,
+        "check": lambda stats: any(
+            b.get("std") is not None and b.get("mean") is not None
+            and abs(b["mean"]) > 1e-9 and b["std"] / abs(b["mean"]) < 0.02
+            for b in (stats.get("raster") or {}).get("bands") or []
+        ),
+        "suggestion_factory": lambda m: {
+            "target": "region", "action": "redetect_region",
+            "confidence": "medium", "source": "rule",
+        },
+    })
+
+    # R06 P95 离群（软）：p95 显著高于均值 → 极值像元/异常块
+    rules.append({
+        "id": "R06",
+        "name": "P95 离群（极值像元异常）",
+        "severity": "soft",
+        "scope": "statistics",
+        "root_cause": ROOT_CAUSE_STAT_ANOMALY,
+        "check": lambda stats: any(
+            b.get("p95") is not None and b.get("mean") is not None
+            and abs(b["mean"]) > 1e-9
+            and b["p95"] > 5 * abs(b["mean"])
+            for b in (stats.get("raster") or {}).get("bands") or []
+        ),
+        "suggestion_factory": lambda m: {
+            "target": "region", "action": "redetect_region",
+            "confidence": "low", "source": "rule",
+        },
+    })
+
+    # R07 面积离群（软）：矢量最大面 >> 中位面 → 可能误含陆地/异常大块
+    rules.append({
+        "id": "R07",
+        "name": "图斑面积离群",
+        "severity": "soft",
+        "scope": "statistics",
+        "root_cause": ROOT_CAUSE_STAT_ANOMALY,
+        "check": lambda stats: (
+            (stats.get("geojson") or {}).get("area_median") is not None
+            and (stats.get("geojson") or {}).get("area_max") is not None
+            and (stats["geojson"]["area_median"] or 1) > 1e-9
+            and stats["geojson"]["area_max"] > 50 * stats["geojson"]["area_median"]
+        ),
+        "suggestion_factory": lambda m: _threshold_suggestion(m, "increase_threshold", confidence="low")[0],
+    })
+
+    # R08 物理合理域（模块级，P3 草案增补）
+    phy = MODULE_PHYSICAL_RANGES.get(module) or {}
+    for field, (lo, hi) in phy.items():
+        rules.append({
+            "id": f"R10_{field}",
+            "name": f"{field} 超出物理合理域 [{lo}, {hi}]",
+            "severity": "hard",
+            "scope": "value_range",
+            "root_cause": ROOT_CAUSE_VALUE_OUT_OF_RANGE,
+            "check": (lambda f, lo_, hi_: (lambda stats: _field_out_of_range(stats, f, lo_, hi_)))(field, lo, hi),
+            "suggestion_factory": lambda m, f=field: {
+                "target": f"params.{f}",
+                "action": "change_model",
+                "confidence": "medium",
+                "source": "rule",
+            },
+        })
+    return rules
+
+
+def _field_out_of_range(stats, field, lo, hi):
+    """检查统计 dict 中某字段是否越界（支持 geojson/raster 顶层与 per-band）。"""
+    for section in ("geojson", "raster"):
+        data = stats.get(section)
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get(field), (int, float)) and not isinstance(data.get(field), bool):
+            v = data[field]
+            if v < lo or v > hi:
+                return {"value": v, "limit": [lo, hi]}
+        # 逐波段同名统计
+        for b in data.get("bands") or []:
+            if isinstance(b.get(field), (int, float)) and not isinstance(b.get(field), bool):
+                v = b[field]
+                if v < lo or v > hi:
+                    return {"band": b.get("index"), "value": v, "limit": [lo, hi]}
+    return None
+
+
+def run_l0_checks(module, stats):
+    """执行全部 L0 规则，返回 trigger 列表（按 severity 排序 hard 在前）。
+
+    stats 为 load_statistics 输出（结构见 review_tools.load_task_statistics）；
+    stats 为 None/空时仅跑产物完整性类规则（check 内部自行处理缺失字段）。
+    """
+    stats = stats or {}
+    triggers = []
+    for rule in _generic_rules(module):
+        try:
+            hit = rule["check"](stats)
+        except Exception as exc:  # noqa: BLE001 —— 单条规则失败不阻断其余
+            logger.warning("review 规则 %s 执行失败（跳过）: %s", rule["id"], exc)
+            continue
+        if not hit:
+            continue
+        evidence = hit if isinstance(hit, dict) else {}
+        suggestion = rule["suggestion_factory"](module)
+        triggers.append(_trigger(
+            rule["id"], rule["name"], rule["severity"], rule["scope"],
+            evidence, rule["root_cause"], suggestion,
+        ))
+    # hard 在前，同 severity 按规则顺序
+    triggers.sort(key=lambda t: 0 if t["severity"] == "hard" else 1)
+    return triggers
+
+
+def triggers_score(triggers):
+    """加权 trigger 评分（P4）：sum(severity 权重)。"""
+    return float(sum(SEVERITY_WEIGHT.get(t.get("severity"), 1) for t in (triggers or [])))
+
+
+def classify_unexpected(triggers, visual_issues):
+    """判断是否「意外模式」（§10.4）：规则未覆盖 + VLM 问题类型不在已知 enum。
+
+    返回 (意外归因类型列表)。命中 → 转人工 + 记录 error_patterns。
+    """
+    known_issues = set(VISUAL_ISSUE_ROOT_CAUSE)
+    unexpected = []
+    for issue in visual_issues or []:
+        itype = (issue or {}).get("type") or ""
+        if itype not in known_issues:
+            unexpected.append(itype or "unknown_visual_issue")
+    return unexpected
+
+
+def record_unexpected(module, issue_type, description=""):
+    """意外模式记录（§10.8）：ErrorPattern 按归因类型聚合计数；失败静默不阻断。"""
+    try:
+        from apps.agent.models import ErrorPattern
+
+        msg = f"module={module}"
+        if description:
+            msg += f" {description}"
+        ErrorPattern.record(issue_type or ROOT_CAUSE_UNEXPECTED, message=msg)
+    except Exception:  # noqa: BLE001 —— 聚合记录失败不阻断主链路
+        logger.warning("error_patterns 记录失败（忽略）: %s", issue_type, exc_info=True)

@@ -1,4 +1,4 @@
-﻿"""对话记忆模型：长期记忆（保留全部会话与消息）+ 短期记忆（滑动窗口/摘要水位线）。
+"""对话记忆模型：长期记忆（保留全部会话与消息）+ 短期记忆（滑动窗口/摘要水位线）。
 
 记忆分层（对应策划方案 6.5.1）：
 - 短期记忆：`summary_text` / `summary_upto_id` 滑动窗口注入，由 apps.agent.util.context 管理；
@@ -105,3 +105,56 @@ class ConversationMessage(models.Model):
 
     def __str__(self):
         return f"Message #{self.id} {self.role}"
+
+
+class ErrorPattern(models.Model):
+    """审核反思意外模式聚合（plan §10.8）：按归因类型聚合计数，供 A7 规则固化。
+
+    只记归因类型（root_cause），不记参数组合——参数组合检索重合率≈0 已放弃（§10.8）；
+    同一归因类型 count ≥ 3 且人工确认有效 resolution 后固化为规则表新规则。
+    """
+
+    root_cause = models.CharField(
+        max_length=64, unique=True, db_index=True,
+        help_text="归因类型（如 value_out_of_range / boundary_misalignment / cloud_residue）",
+    )
+    count = models.PositiveIntegerField(default=0, help_text="累计出现次数")
+    sample_messages = models.JSONField(
+        default=list, blank=True, help_text="样本消息（上限截断，供人工判断共性）",
+    )
+    resolved = models.BooleanField(
+        default=False, help_text="人工确认已找到有效 resolution 后置 True，供规则固化",
+    )
+    resolution = models.TextField(
+        blank=True, help_text="人工确认的有效解决方案（固化规则素材）",
+    )
+    first_seen = models.DateTimeField(default=timezone.now)
+    last_seen = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "error_pattern"
+        ordering = ["-count"]
+
+    def __str__(self):
+        return f"ErrorPattern {self.root_cause} x{self.count}"
+
+    @classmethod
+    def record(cls, root_cause, message="", max_samples=20):
+        """按归因类型聚合计数 + 样本消息截断记录；get_or_create + F 更新（并发安全）。
+
+        异常一律吞掉（聚合记录失败不阻断审核主链路，§5 红线）。
+        """
+        from django.db.models import F
+
+        try:
+            obj, _ = cls.objects.get_or_create(root_cause=root_cause)
+            samples = list(obj.sample_messages or [])
+            if message and message not in samples:
+                samples.append(str(message)[:200])
+                obj.sample_messages = samples[-max_samples:]
+            obj.count = F("count") + 1
+            obj.last_seen = timezone.now()
+            obj.save(update_fields=["count", "last_seen", "sample_messages"])
+            return obj
+        except Exception:  # noqa: BLE001 —— 聚合失败不阻断主链路
+            return None

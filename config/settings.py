@@ -288,6 +288,26 @@ PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "") or LLM_MODEL
 # LLM 升级触发阈值：历史样本数达到该值且规则与历史冲突时才需 LLM 权衡（§9.5 触发③）
 PLANNER_MIN_HISTORY = int(os.environ.get("PLANNER_MIN_HISTORY", "5"))
 
+# === Review Agent：审核-反思-重跑闭环（plan §10，阶段六）===
+# 总开关：false 时 review 不注册进 AGENTS、信号不派发（人工复核/手动重审端点仍可用）
+REVIEW_ENABLED = os.environ.get("REVIEW_ENABLED", "true").lower() in ("1", "true", "yes")
+# 审核 VLM 模型（L1 三分判断 + 反思合并为一次调用）；未设回退 LLM_VISION_MODEL/LLM_MODEL
+REVIEW_MODEL = os.environ.get("REVIEW_MODEL", "")
+# L1 VLM 视觉复核开关（false = 仅规则审核，降级规则结论）
+REVIEW_VLM_ENABLED = os.environ.get("REVIEW_VLM_ENABLED", "true").lower() in ("1", "true", "yes")
+# 任务 SUCCESS 自动入队审核（信号钩子）；false = 仅手动触发（POST /llm/review）
+REVIEW_TASK_HOOK = os.environ.get("REVIEW_TASK_HOOK", "true").lower() in ("1", "true", "yes")
+# 重跑轮数上限（§10.7）；达到后不再自动重跑，转人工终审
+REVIEW_MAX_ROUNDS = int(os.environ.get("REVIEW_MAX_ROUNDS", "3"))
+# 静默自动重跑轮数（前 N 轮自动，之后人工确认，§10.7 关键决策③）
+REVIEW_AUTO_ROUNDS = int(os.environ.get("REVIEW_AUTO_ROUNDS", "2"))
+# 收敛判据窗口：连续 N 轮加权 trigger 评分无改善 → 停转人工（P4）
+REVIEW_CONVERGENCE_WINDOW = int(os.environ.get("REVIEW_CONVERGENCE_WINDOW", "2"))
+# VLM 审核渲染图边长（P9：审核同属「渲染后发送」，红线#3 修订论证；原始 TIF 不外发）
+REVIEW_VLM_MAX_SIDE = int(os.environ.get("REVIEW_VLM_MAX_SIDE", "1024"))
+# 审核栅格统计降采样边长（内存有界）
+REVIEW_STATS_MAX_SIDE = int(os.environ.get("REVIEW_STATS_MAX_SIDE", "512"))
+
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(
     "WATER_AUTO_WATERBODY_PATH",

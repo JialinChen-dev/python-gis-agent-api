@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 import json
 import os
 import subprocess
@@ -14,6 +14,14 @@ class TaskResult(models.Model):
         PROCESSING = "processing"
         SUCCESS = "success"
         FAILED = "failed"
+        # 审核状态机（plan §10）：SUCCESS → 自动入队审核 → 通过 REVIEWED /
+        # 需人工 PENDING_REVIEW / 驳回 REJECTED；重跑子任务保留 SUCCESS + refine_rounds+1
+        PENDING_REVIEW = "pending_review"
+        REVIEWED = "reviewed"
+        REJECTED = "rejected"
+
+    # 终态集合（信号/审核控制器判停用）
+    REVIEW_TERMINAL_STATUSES = {"reviewed", "rejected", "pending_review"}
 
     id = models.BigAutoField(primary_key=True)
     module = models.CharField(max_length=64, db_index=True)
@@ -28,9 +36,22 @@ class TaskResult(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     # ---- 工作流阶段展示（由 Celery 任务在各阶段边界回写）----
-    stage = models.CharField(max_length=32, blank=True, default="", help_text="当前阶段 key（如 queued/algorithm/done/failed）")
+    stage = models.CharField(max_length=32, blank=True, default="", help_text="当前阶段 key（如 queued/algorithm/review/done/failed）")
     progress = models.PositiveSmallIntegerField(default=0, help_text="任务进度 0~100")
     stage_log = models.JSONField(default=list, blank=True, help_text="阶段事件列表 [{ts, stage, progress, message}]")
+    # ---- 审核-反思-重跑闭环（plan §10）----
+    refine_rounds = models.PositiveSmallIntegerField(
+        default=0, db_index=True,
+        help_text="重跑轮数（0=原始任务；子任务 = 父任务 +1），上限 REVIEW_MAX_ROUNDS",
+    )
+    parent_task_id = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, db_index=True,
+        related_name="refine_children", help_text="重跑链父任务（审核闭环链接，旧结果保留）",
+    )
+    review_data = models.JSONField(
+        default=dict, blank=True,
+        help_text="审核结论与建议协议（§10.5）：{round, verdict, triggers, suggestions, convergence, degraded, reason}",
+    )
 
     class Meta:
         db_table = "task_result"
@@ -53,6 +74,10 @@ class TaskResult(models.Model):
             "stage": self.stage or "",
             "progress": self.progress or 0,
             "stage_log": self.stage_log or [],
+            # 审核-反思-重跑闭环（plan §10）：前端展示轮次/重跑链/审核结论
+            "refine_rounds": self.refine_rounds or 0,
+            "parent_task_id": self.parent_task_id_id,
+            "review_data": self.review_data or {},
         }
 
         if self.status == self.Status.SUCCESS and self.result_files:
@@ -100,6 +125,36 @@ class TaskResult(models.Model):
                 d["render_data"] = render_data
 
         return d
+
+    def add_stage_event(self, stage, message="", *, agent=None, tool=None,
+                        fallback_used=None, latency_ms=None, progress=None):
+        """追加一条阶段事件（审计，§10.6/§11.3）。
+
+        扩展键 agent/tool/fallback_used/latency_ms（向后兼容，旧前端只读
+        ts/stage/progress/message）；供审核闭环与子 agent 执行记录全轨迹可回放。
+        """
+        if progress is not None:
+            self.progress = max(0, min(100, int(progress)))
+        log = list(self.stage_log or [])
+        entry = {
+            "ts": timezone.now().isoformat(),
+            "stage": stage,
+            "progress": self.progress,
+            "message": message or "",
+        }
+        if agent:
+            entry["agent"] = agent
+        if tool:
+            entry["tool"] = tool
+        if fallback_used is not None:
+            entry["fallback_used"] = bool(fallback_used)
+        if latency_ms is not None:
+            entry["latency_ms"] = round(float(latency_ms), 1)
+        log.append(entry)
+        self.stage_log = log
+        self.stage = stage
+        self.save(update_fields=["stage", "progress", "stage_log"])
+        return self
 
     def get_result_path(self, filename):
         from django.conf import settings

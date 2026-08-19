@@ -57,6 +57,39 @@ def _search_placeholder() -> str:
     return "该问题需要联网搜索实时信息才能准确回答，联网搜索模块即将上线，请稍后再试或换个问法。"
 
 
+# ---------------- WorkflowTool 工作流分支提示词（docs/WorkflowTool工作流工具方案.md §5/§7）----------------
+def _workflow_system_prompt(catalog) -> str:
+    """workflow 分支 system prompt：注入 workflow_catalog（id/描述/input_schema 精简版）。
+
+    模型只做「启动决策」：需求匹配已知流水线 → 调 start_workflow；不匹配 → 不调用
+    任何工具、直接回复普通文本（Lead 回退常规编排）。
+    """
+    lines = [
+        "你是遥感影像处理平台的流水线编排器（Lead）。当用户需求**匹配下列标准流水线**时，"
+        "调用 start_workflow 工具启动流水线；不匹配时**不要调用任何工具**，直接给出普通回答。",
+        "",
+        "可用标准流水线：",
+    ]
+    if not catalog:
+        lines.append("（当前无可用流水线）")
+    for w in catalog:
+        props = (w.get("input_schema") or {}).get("properties") or {}
+        prop_text = "；".join(
+            f"{k}（{v.get('description', '')}）" for k, v in props.items()
+        ) or "无"
+        lines.append(f"- {w['id']}：{w['name']} —— {w['description']}（输入：{prop_text}）")
+    lines.extend([
+        "",
+        "规则：",
+        "1. 用户描述检测需求且与流水线覆盖场景吻合（含省份/区域等输入要素）→ 调 start_workflow，"
+        "inputs 从用户消息中提取（省份/区域/需求原文；refine_enabled 缺省 true）；",
+        "2. 用户询问某流水线运行进度 → 调 query_workflow(run_id)；要求重跑/续跑 → 调 "
+        "resume_workflow(run_id, 可选 inputs_override)；",
+        "3. 普通对话、参数询问、知识问答、不匹配任何流水线 → 不调用工具，直接正常回答。",
+    ])
+    return "\n".join(lines)
+
+
 def _system_prompt(module_catalog: str) -> str:
     """Lead parse 阶段的对话系统提示：说明 Lead 会调用子 agent/执行算法。"""
     return (
@@ -281,6 +314,7 @@ def _converge_user_prompt(round_no, perception) -> str:
 
 __all__ = [
     "_SAFETY_RULES", "_kb_prompt", "_direct_prompt", "_search_placeholder",
+    "_workflow_system_prompt",
     "_system_prompt", "_lead_plan_system_prompt", "_lead_plan_user_prompt",
     "_lead_decide_system_prompt", "_lead_decide_user_prompt",
     "_lead_unified_reply_prompt", "_param_audit_system_prompt",

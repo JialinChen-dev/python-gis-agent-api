@@ -15,14 +15,30 @@ LeadAgent.tool_names 为空：Lead 的主循环用 `run_main_loop`（决策-执�
 from ...tools import register_tool
 from ...tools.lead_tools import HttpRequestTool, QueryTaskTool
 from ...tools.plan_tools import ExecuteAlgorithmTool
+from ...tools.workflow_tools import (
+    QueryWorkflowTool,
+    ResumeWorkflowTool,
+    StartWorkflowTool,
+)
+from ...workflow import workflow_catalog
 from .. import register_agent
 from .agent import LeadAgent
+from .orchestrate import (
+    query_workflow_executor,
+    resume_workflow_executor,
+    start_workflow_executor,
+)
 
 # 先注册工具，再注册 agent（agent 装配时按权限过滤取工具；Lead 实际不挂载工具循环）
 for _t in (
     QueryTaskTool(),
     HttpRequestTool(),
     ExecuteAlgorithmTool(),
+    # WorkflowTool 直属工具（docs/WorkflowTool工作流工具方案.md §6）：
+    # executor 注入（orchestrate.py），workflow_id 枚举从注册表派生（防伪造）
+    StartWorkflowTool(start_workflow_executor, workflows=workflow_catalog()),
+    QueryWorkflowTool(query_workflow_executor),
+    ResumeWorkflowTool(resume_workflow_executor),
 ):
     register_tool(_t)
 

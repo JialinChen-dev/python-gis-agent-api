@@ -12,6 +12,7 @@
 `_AGENT` 恒 "lead"：Conversation / cancel / execstate 均以 lead 为键，与 llm_param 会话
 完全隔离。运行 `run_lead_parse` 模块级入口（run_parse 改派至此）。
 """
+import json
 import logging
 
 from django.conf import settings
@@ -21,6 +22,7 @@ from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
 
 from ...agents import get_agent
 from ...models import Conversation, ConversationMessage
+from ...tools import get_tools_for_agent
 from ...util import cancel
 from ...util.context import build_context, estimate_tokens, maybe_auto_summarize
 from ...util.llm_client import LlmCancelled, chat_completion
@@ -32,6 +34,7 @@ from .prompts import (
     _direct_prompt,
     _kb_prompt,
     _search_placeholder,
+    _workflow_system_prompt,
 )
 from . import rag
 from .orchestrate import (
@@ -40,12 +43,18 @@ from .orchestrate import (
     lead_decide,
     param_gate,
     run_main_loop,
+    query_workflow_executor,
+    resume_workflow_executor,
+    start_workflow_executor,
 )
 
 logger = logging.getLogger(__name__)
 
 _AGENT = "lead"
 MAX_ROUNDS = 3
+
+# WorkflowTool 直属工具名（docs/WorkflowTool工作流工具方案.md §6；cancel_workflow 复用 /cancel）
+_WORKFLOW_TOOL_NAMES = ("start_workflow", "query_workflow", "resume_workflow")
 
 
 def _last_parse_result(convo):
@@ -121,6 +130,14 @@ class LeadAgent(BaseAgent):
         if approved_plan:
             intent, notice, decision = "parse", None, None
         else:
+            # WorkflowTool 分支（§6/§7）：模型判定匹配已知流水线 → start_workflow 返回
+            # run_id；未匹配（返回 None）→ 回退常规 lead_decide 编排
+            wf_result = self._try_workflow(
+                message, conversation_id, tif_path,
+                cancel_check=cancel_check,
+            )
+            if wf_result is not None:
+                return wf_result
             decision = lead_decide(message, module, context=context, tif_path=tif_path)
             intent = decision.get("intent") or "parse"
             notice = decision.get("notice")
@@ -132,6 +149,138 @@ class LeadAgent(BaseAgent):
             tif_path=tif_path, decision=decision, approved_plan=approved_plan,
             cancel_check=cancel_check,
         )
+
+    # ---------------- WorkflowTool 分支（docs/WorkflowTool工作流工具方案.md §5 ①-②）----------------
+    def _try_workflow(self, message, conversation_id, tif_path, cancel_check=None):
+        """模型判定匹配已知流水线 → 调 start_workflow；返回含 run_id 的 assistant 结果。
+
+        - 工具循环（≤ WORKFLOW_MAX_STEPS）：start/query/resume 三工具，executor 注入
+          （start_workflow_executor 等，轻量登记 journal，执行走 SSE）；
+        - 模型未调 start_workflow → 返回 None（Lead 回退常规编排，多一轮 LLM 换取
+          匹配判定准确，方案 §11 token 收益在流水线场景净省）；
+        - 启动成功 → `_persist_workflow` 落 user/assistant 消息（data 含 run_id），
+          前端识别 run_id 自动调 /stream 接续执行。
+        """
+        from apps.agent.workflow import workflow_catalog
+
+        if not getattr(settings, "WORKFLOW_ENABLED", True):
+            return None
+        catalog = workflow_catalog()
+        if not catalog:
+            return None
+        if not conversation_id:
+            conversation_id = Conversation.objects.create(agent=_AGENT).id
+        cancel.clear(conversation_id, agent=_AGENT)
+
+        tools = [
+            t.spec() for t in get_tools_for_agent(_AGENT)
+            if t.name in _WORKFLOW_TOOL_NAMES
+        ]
+        if not tools:
+            return None
+
+        cancel_check = cancel_check or (lambda: cancel.check(conversation_id, agent=_AGENT))
+        messages = [
+            {"role": "system", "content": _workflow_system_prompt(catalog)},
+            {"role": "user", "content": message},
+        ]
+        max_steps = int(getattr(settings, "WORKFLOW_MAX_STEPS", 2) or 2)
+        wf_ctx = {"conversation_id": conversation_id, "tif_path": tif_path}
+        started = None  # (run_id, workflow_id)
+        text = None
+
+        try:
+            for step in range(1, max_steps + 1):
+                if cancel_check():
+                    raise LlmCancelled("用户已停止本轮对话")
+                msg = chat_completion(messages, tools=tools, tool_choice="auto",
+                                      cancel_check=cancel_check)
+                tool_calls = msg.get("tool_calls") or []
+                if not tool_calls:
+                    if started is None:
+                        return None  # 模型未选择流水线 → 回退常规流程
+                    text = (msg.get("content") or "").strip() or None
+                    break
+                for tc in tool_calls:
+                    name = (tc.get("function") or {}).get("name", "")
+                    try:
+                        args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    messages.append(self._assistant(tc))
+                    if name == "start_workflow":
+                        out = start_workflow_executor(args, wf_ctx)
+                        if out.get("run_id"):
+                            started = (out["run_id"], out["workflow_id"])
+                    elif name == "query_workflow":
+                        out = query_workflow_executor(args, wf_ctx)
+                    elif name == "resume_workflow":
+                        out = resume_workflow_executor(args, wf_ctx)
+                    else:
+                        out = {"error": f"未知工作流工具 {name}"}
+                    messages.append(self._tool_result(tc, json.dumps(out, ensure_ascii=False)))
+        except LlmCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— workflow 分支不可用（LLM 失败等）→ 回退常规编排
+            logger.warning("workflow 分支不可用，回退常规编排: %s", exc)
+            return None
+
+        if started is None:
+            return None
+        run_id, workflow_id = started
+        text = text or f"已启动工作流「{workflow_id}」，正在执行中，稍后为您汇报结果。"
+        data = {
+            "mode": "workflow",
+            "run_id": run_id,
+            "workflow_id": workflow_id,
+            "status": "queued",
+            "conversation_id": conversation_id,
+        }
+        return self._persist_workflow(conversation_id, message, text, data, cancel_check)
+
+    def _persist_workflow(self, conversation_id, message, text, data, cancel_check):
+        """workflow 启动结果的持久化（user + assistant 消息，data 含 run_id）。
+
+        与 _run_persistent 同构：会话收养（agent=lead）、用户消息、assistant 消息、
+        自动摘要、context_percent。状态保持 active（执行经 /stream 再转 executing/done）。
+        """
+        with transaction.atomic():
+            convo = Conversation.objects.select_for_update().get(pk=conversation_id)
+            if convo.agent != _AGENT:
+                convo.agent = _AGENT
+                convo.save(update_fields=["agent", "updated_at"])
+            user_content = build_user_content(message, None)
+            ConversationMessage.objects.create(
+                conversation=convo, role="user",
+                content=user_content, token_count=estimate_tokens(user_content),
+            )
+            asst_msg = ConversationMessage.objects.create(
+                conversation=convo, role="assistant",
+                content=text, data=_persist_sanitized(data),
+                token_count=estimate_tokens(text),
+            )
+            if not convo.title:
+                convo.title = user_content[:30]
+            if cancel_check():
+                raise LlmCancelled("用户已停止本轮对话")
+            sm = maybe_auto_summarize(convo, "")
+            ctx_percent = (
+                sm["context_percent"] if sm["triggered"] else convo.context_percent
+            )
+            convo.context_percent = ctx_percent
+            convo.save(update_fields=["context_percent", "title", "updated_at"])
+
+        result = {
+            **data,
+            "conversation_id": convo.id,
+            "context_percent": ctx_percent,
+            "summary_triggered": sm["triggered"],
+            "summary": convo.summary_text,
+            "assistant_message_id": asst_msg.id,
+        }
+        if sm.get("failed"):
+            result["notices"] = [sm.get("error", "上下文自动压缩失败")]
+        return result
 
     # ---------------- 全持久化主分发 ----------------
     def _run_persistent(self, conversation_id, message, module, files, intent="parse",

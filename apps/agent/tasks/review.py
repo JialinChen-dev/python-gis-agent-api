@@ -101,6 +101,10 @@ def review_task(task_id, *, auto_rerun=True):
     if child is None:
         _mark_human(task, "原图缺失，无法自动重跑，转人工")
         return task, review
+    # 前端跟随重跑链：子任务 id 写入父 review_data（父任务保持 SUCCESS，最终结果看链尾）
+    task.review_data = dict(task.review_data or {})
+    task.review_data["rerun_child_id"] = child.id
+    task.save(update_fields=["review_data"])
     task.add_stage_event(
         "review", f"审核未通过，已发起第 {r + 1} 轮重跑（子任务 #{child.id}）",
         agent="review", latency_ms=round((time.time() - started) * 1000, 1),
@@ -313,6 +317,27 @@ def _create_rerun(parent, new_params, review):
     except Exception as exc:  # noqa: BLE001 —— 建任务失败不阻断（转人工）
         logger.exception("审核重跑建任务失败")
         return None
+
+
+def human_rerun(task, corrected_params):
+    """人工复核「修正值重跑」（§10.9/P6）：修正参数过模块 JSON Schema 校验 → 创建子任务。
+
+    返回 (child, errors)：child=None 时 errors 为失败原因（前端提示，不抛）。
+    """
+    schema = _module_schema(task.module)
+    params = dict(task.params or {})
+    dropped = []
+    for key, value in (corrected_params or {}).items():
+        if _schema_ok(schema, key, value):
+            params[key] = value
+        else:
+            dropped.append(key)
+    if dropped:
+        return None, f"修正参数未通过模块 schema 校验，已忽略：{', '.join(dropped)}"
+    child = _create_rerun(task, params, {})
+    if child is None:
+        return None, "原图缺失或建任务失败，无法重跑"
+    return child, None
 
 
 # ---------------- Celery 任务 ----------------

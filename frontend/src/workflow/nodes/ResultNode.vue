@@ -1,7 +1,8 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { store, submit, restoreTask, resetWorkflow, clearHistory } from '../../store'
+import { store, submit, restoreTask, resetWorkflow, clearHistory, refreshTask, stopPolling } from '../../store'
+import { submitTaskReview, fetchReviewEvidence } from '../../api'
 
 defineProps({ step: { type: Number, required: true } })
 
@@ -12,9 +13,97 @@ const statusMeta = {
   processing: { text: '处理中', type: 'warning' },
   success: { text: '已完成', type: 'success' },
   failed: { text: '失败', type: 'danger' },
+  pending_review: { text: '待人工复核', type: 'warning' },
+  reviewed: { text: '审核通过', type: 'success' },
+  rejected: { text: '已驳回', type: 'danger' },
 }
 
 const resultFiles = computed(() => Object.entries(task.value?.result_files || {}))
+
+// ---- 审核-反思-重跑闭环展示（plan §10）----
+const reviewData = computed(() => task.value?.review_data || {})
+const reviewTriggers = computed(() => reviewData.value.triggers || [])
+const reviewSuggestions = computed(() => reviewData.value.suggestions || [])
+const reviewPendingReason = computed(() => reviewData.value.pending_review_reason || '')
+const rerunChildId = computed(() => reviewData.value.rerun_child_id || null)
+
+// 人工复核弹窗
+const reviewDialog = ref(false)
+const reviewBusy = ref(false)
+const reviewDecision = ref('approve')
+const reviewFeedback = ref('')
+const reviewCorrected = ref('')
+const evidenceImg = ref('')
+const evidenceLoading = ref(false)
+
+async function openReviewDialog() {
+  reviewDecision.value = 'approve'
+  reviewFeedback.value = ''
+  reviewCorrected.value = ''
+  reviewDialog.value = true
+  await loadEvidence()
+}
+
+async function loadEvidence() {
+  if (!task.value) return
+  evidenceLoading.value = true
+  evidenceImg.value = ''
+  try {
+    const res = await fetchReviewEvidence(store.task.module, task.value.task_id)
+    evidenceImg.value = res.image || ''
+  } catch {
+    evidenceImg.value = ''
+  } finally {
+    evidenceLoading.value = false
+  }
+}
+
+async function submitReview() {
+  if (!task.value) return
+  reviewBusy.value = true
+  let correctedParams
+  if (reviewDecision.value === 'reject' && reviewCorrected.value.trim()) {
+    try {
+      correctedParams = JSON.parse(reviewCorrected.value)
+    } catch {
+      ElMessage.error('修正参数必须是合法 JSON 对象')
+      reviewBusy.value = false
+      return
+    }
+  }
+  try {
+    await submitTaskReview(store.task.module, task.value.task_id, {
+      decision: reviewDecision.value,
+      correctedParams,
+      feedback: reviewFeedback.value || '',
+    })
+    reviewDialog.value = false
+    ElMessage.success(reviewDecision.value === 'approve' ? '已通过复核' : '已驳回')
+    await refreshTask()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    reviewBusy.value = false
+  }
+}
+
+async function followRerun() {
+  if (!rerunChildId.value) return
+  stopPolling()
+  await restoreTask({ module: store.task.module, task_id: rerunChildId.value })
+}
+
+// 展示用：审核结论摘要
+const reviewVerdictText = computed(() => {
+  const v = reviewData.value.verdict
+  if (!v) return ''
+  return {
+    pass: '通过',
+    rejected: '未通过（硬错误）',
+    not_meet: '未达标',
+    pending_review: '待人工',
+  }[v] || v
+})
 
 function onClearHistory() {
   clearHistory()
@@ -60,6 +149,49 @@ function onClearHistory() {
       style="margin-bottom: 12px"
     />
 
+    <!-- 审核闭环状态（plan §10）：结论/触发项/建议/重跑链 -->
+    <div v-if="task && Object.keys(reviewData).length" class="review-panel">
+      <el-divider content-position="left">AI 审核</el-divider>
+      <div class="review-meta">
+        <el-tag size="small" type="info" effect="plain">第 {{ reviewData.round ?? task.refine_rounds ?? 0 }} 轮</el-tag>
+        <el-tag v-if="reviewVerdictText" size="small" :type="reviewData.verdict === 'pass' ? 'success' : 'danger'" effect="plain">
+          结论：{{ reviewVerdictText }}
+        </el-tag>
+        <el-tag v-if="reviewData.degraded" size="small" type="warning" effect="plain">降级路径</el-tag>
+        <el-tag v-if="task.refine_rounds" size="small" effect="plain">重跑轮次 {{ task.refine_rounds }}</el-tag>
+      </div>
+      <p v-if="reviewData.reason" class="review-reason">{{ reviewData.reason }}</p>
+      <p v-if="reviewPendingReason" class="review-reason warn">{{ reviewPendingReason }}</p>
+      <p v-if="reviewData.conclusion" class="review-reason ok">{{ reviewData.conclusion }}</p>
+
+      <div v-if="reviewTriggers.length" class="review-list">
+        <div v-for="(tr, i) in reviewTriggers" :key="i" class="review-item">
+          <el-tag size="small" :type="tr.severity === 'hard' ? 'danger' : 'warning'" effect="plain">
+            {{ tr.rule_id }} · {{ tr.severity }}
+          </el-tag>
+          <span class="review-item-name">{{ tr.name }}</span>
+          <span v-if="tr.evidence?.description" class="review-item-ev">{{ tr.evidence.description }}</span>
+        </div>
+      </div>
+
+      <div v-if="reviewSuggestions.length" class="review-list">
+        <div v-for="(s, i) in reviewSuggestions" :key="'s' + i" class="review-item suggest">
+          <el-tag size="small" type="info" effect="plain">{{ s.action }}</el-tag>
+          <span class="review-item-name">{{ s.target || 'region' }}<template v-if="s.value != null"> = {{ s.value }}</template></span>
+          <span v-if="s.confidence" class="review-item-ev">置信 {{ s.confidence }}</span>
+        </div>
+      </div>
+
+      <div class="review-actions">
+        <el-button v-if="task.status === 'pending_review'" type="primary" size="small" @click="openReviewDialog">
+          人工复核
+        </el-button>
+        <el-button v-if="rerunChildId" size="small" @click="followRerun">
+          查看第 {{ (reviewData.round ?? 0) + 1 }} 轮重跑结果 #{{ rerunChildId }}
+        </el-button>
+      </div>
+    </div>
+
     <template v-if="task">
       <el-divider content-position="left">下载结果</el-divider>
       <div class="file-links">
@@ -85,6 +217,38 @@ function onClearHistory() {
         #{{ h.task_id }} · {{ h.module }} · {{ h.created_at }}
       </el-tag>
     </div>
+
+    <!-- 人工复核弹窗（UX7：带证据图 + 触发项/建议 + approve/reject/修正参数） -->
+    <el-dialog v-model="reviewDialog" title="人工复核" width="640px" :close-on-click-modal="false">
+      <div class="review-dlg">
+        <div class="evidence-box">
+          <img v-if="evidenceImg" :src="evidenceImg" alt="审核证据图（结果面叠加）" class="evidence-img" />
+          <span v-else-if="evidenceLoading" class="evidence-empty">证据图加载中…</span>
+          <span v-else class="evidence-empty">无法生成证据图（任务无输入影像）</span>
+        </div>
+        <div v-if="reviewPendingReason" class="review-reason warn">{{ reviewPendingReason }}</div>
+        <div v-if="reviewTriggers.length" class="review-list">
+          <div v-for="(tr, i) in reviewTriggers" :key="i" class="review-item">
+            <el-tag size="small" :type="tr.severity === 'hard' ? 'danger' : 'warning'" effect="plain">{{ tr.rule_id }}</el-tag>
+            <span class="review-item-name">{{ tr.name }}</span>
+          </div>
+        </div>
+        <el-radio-group v-model="reviewDecision" style="margin: 8px 0">
+          <el-radio value="approve">通过（接受当前结果）</el-radio>
+          <el-radio value="reject">驳回</el-radio>
+        </el-radio-group>
+        <el-input
+          v-if="reviewDecision === 'reject'" v-model="reviewCorrected"
+          type="textarea" :rows="3" placeholder='修正参数（JSON 对象，可选），如 {"min_polygon": 800}；留空则仅驳回不重跑'
+          class="review-input"
+        />
+        <el-input v-model="reviewFeedback" placeholder="复核意见（可选）" class="review-input" />
+      </div>
+      <template #footer>
+        <el-button @click="reviewDialog = false">取消</el-button>
+        <el-button type="primary" :loading="reviewBusy" @click="submitReview">提交</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -100,4 +264,28 @@ function onClearHistory() {
 .history-item { cursor: pointer; }
 :deep(.el-divider__text) { font-size: 12px; color: var(--ink-3); }
 :deep(.el-divider--horizontal) { border-color: var(--line-2); }
+
+/* 审核闭环展示 */
+.review-panel { margin-bottom: 4px; }
+.review-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.review-reason { margin: 4px 0; font-size: 12px; color: var(--ink-2); }
+.review-reason.warn { color: #b7791f; }
+.review-reason.ok { color: var(--pine, #3e8e7e); }
+.review-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; max-height: 160px; overflow: auto; }
+.review-item { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.review-item.suggest { opacity: .92; }
+.review-item-name { color: var(--ink-2); }
+.review-item-ev { color: var(--ink-3); font-size: 11px; }
+.review-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+/* 人工复核弹窗 */
+.review-dlg { display: flex; flex-direction: column; gap: 8px; }
+.evidence-box {
+  border: 1px solid var(--line-2); border-radius: 6px; overflow: hidden;
+  background: var(--surface-2); min-height: 120px;
+  display: flex; align-items: center; justify-content: center;
+}
+.evidence-img { max-width: 100%; max-height: 320px; display: block; }
+.evidence-empty { color: var(--ink-3); font-size: 12px; }
+.review-input { margin-top: 4px; }
 </style>

@@ -42,6 +42,34 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
+// ---- 审核-反思-重跑闭环（plan §10.9）----
+// 人工复核：POST /api/v1/{module}/tasks/{id}/review（approve / reject + 修正参数重跑）
+export function submitTaskReview(module, taskId, { decision, correctedParams, feedback }) {
+  return request(`/api/v1/${module}/tasks/${taskId}/review`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      decision,
+      corrected_params: correctedParams || undefined,
+      feedback: feedback || undefined,
+    }),
+  })
+}
+
+// 审核证据图：GET /api/v1/{module}/tasks/{id}/review_evidence（原图 + 结果面叠加，现渲染）
+export function fetchReviewEvidence(module, taskId) {
+  return request(`/api/v1/${module}/tasks/${taskId}/review_evidence`)
+}
+
+// 手动重审：POST /api/v1/llm/review（同步跑一次审核，不自动重跑）
+export function triggerReview(taskId) {
+  return request('/api/v1/llm/review', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ task_id: taskId }),
+  })
+}
+
 // 参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选，空则全量）
 // 返回数据库参照库实际存在的省份/区域候选 {provinces, names, pairs}，供表单下拉级联
 export function fetchRefCandidates(module) {

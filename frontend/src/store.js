@@ -680,19 +680,39 @@ export function startPolling() {
     if (!store.task?.task_id) return
     try {
       const t = await fetchTask(store.task.module, store.task.task_id)
-      store.task = { ...store.task, ...t }
-      if (t.status === 'success' || t.status === 'failed') {
-        stopPolling()
-        store.nodeStatus.result = t.status === 'success' ? 'done' : 'failed'
-        store.nodeStatus.algorithm = 'done'
-        if (t.status === 'success') ElMessage.success('任务执行完成')
-        else ElMessage.error(t.error_message || '任务执行失败')
+      store.task = { module: store.task.module, ...t }
+      const noReview = !t.review_data || Object.keys(t.review_data || {}).length === 0
+      // 审核-重跑闭环（plan §10）：任务 SUCCESS 后由后台审核链推进状态
+      // （reviewed/rejected/pending_review 终态；success 无审核数据 = 未启用审核）
+      const done = ['failed', 'reviewed', 'rejected', 'pending_review'].includes(t.status)
+        || (t.status === 'success' && noReview)
+      // 自动重跑：父任务保持 SUCCESS，跟随 review_data.rerun_child_id 到链尾子任务
+      const rerunChild = (t.review_data || {}).rerun_child_id
+      if (rerunChild && !['pending_review', 'rejected'].includes(t.status)) {
+        const child = await fetchTask(store.task.module, rerunChild)
+        store.task = { module: store.task.module, ...child }
+        const childNoReview = !child.review_data || Object.keys(child.review_data || {}).length === 0
+        const childDone = ['failed', 'reviewed', 'rejected', 'pending_review'].includes(child.status)
+          || (child.status === 'success' && childNoReview)
+        if (childDone) settle(child)
+        return
       }
+      if (done) settle(t)
     } catch (e) {
       stopPolling()
       store.nodeStatus.result = 'failed'
       ElMessage.error(e.message)
     }
+  }
+  const settle = (t) => {
+    stopPolling()
+    store.nodeStatus.result = ['success', 'reviewed'].includes(t.status) ? 'done' : 'failed'
+    store.nodeStatus.algorithm = 'done'
+    if (t.status === 'reviewed') ElMessage.success('任务执行完成，审核通过')
+    else if (t.status === 'pending_review') ElMessage.warning('算法执行完成，结果待人工复核')
+    else if (t.status === 'rejected') ElMessage.error('人工复核驳回')
+    else if (t.status === 'failed') ElMessage.error(t.error_message || '任务执行失败')
+    else ElMessage.success('任务执行完成')
   }
   tick()
   store.pollTimer = setInterval(tick, config.POLL_INTERVAL)
@@ -703,6 +723,19 @@ export function stopPolling() {
   if (store.pollTimer) {
     clearInterval(store.pollTimer)
     store.pollTimer = null
+  }
+}
+
+// 拉取当前任务最新状态（人工复核/重审后刷新展示用）
+export async function refreshTask() {
+  if (!store.task?.task_id) return null
+  try {
+    const t = await fetchTask(store.task.module, store.task.task_id)
+    store.task = { module: store.task.module, ...t }
+    return store.task
+  } catch (e) {
+    ElMessage.error(e.message)
+    return null
   }
 }
 

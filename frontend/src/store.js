@@ -4,7 +4,7 @@ import {
   submitTask, fetchTask,
   listConversations, createConversation, getConversation,
   deleteConversation as deleteConversationApi, summarizeConversation,
-  refineVector,
+  refineVector, streamExecution, confirmPoint, cancelParse, uploadPreview,
 } from './api'
 import { MODULES, getModule } from './modules'
 import config from './config'
@@ -12,6 +12,7 @@ import config from './config'
 const HISTORY_KEY = 'ai_workflow_history'
 const CONV_KEY = 'ai_workflow_conversation'
 const REFINE_PREF_KEY = 'bbox_refine_enabled'
+const UPLOADS_KEY = 'ai_workflow_uploads'
 
 // VLM bbox 精修开关偏好（默认开启；localStorage 持久化，'1'/'0'，缺省 true）
 function loadBboxRefinePref() {
@@ -40,6 +41,49 @@ function loadConvId() {
 function saveConvId(id) {
   if (id) localStorage.setItem(CONV_KEY, String(id))
   else localStorage.removeItem(CONV_KEY)
+}
+
+// ---- 上传文件持久化（刷新恢复，走 preview 落盘 ref + file_refs 免二次上传）----
+// data URL 累计超预算时丢弃 url（保留 ref 仍可提交执行），localStorage 配额满则整体降级仅存 ref。
+const UPLOADS_URL_BUDGET = 3_500_000
+
+function loadUploads() {
+  try {
+    const list = JSON.parse(localStorage.getItem(UPLOADS_KEY) || '[]')
+    return Array.isArray(list) ? list : []
+  } catch {
+    return []
+  }
+}
+
+function saveUploads(list) {
+  const meta = []
+  let urlBytes = 0
+  for (const f of list) {
+    if (!f?.__previewRef) continue
+    const url = f.__preview?.url || null
+    const m = {
+      name: f.name,
+      size: f.size || 0,
+      ref: f.__previewRef,
+      bounds: f.__preview?.bounds || null,
+      width: f.__preview?.width || null,
+      height: f.__preview?.height || null,
+      url,
+    }
+    if (url) {
+      if (urlBytes + url.length > UPLOADS_URL_BUDGET) m.url = null
+      else urlBytes += url.length
+    }
+    meta.push(m)
+  }
+  try {
+    localStorage.setItem(UPLOADS_KEY, JSON.stringify(meta))
+  } catch {
+    try {
+      localStorage.setItem(UPLOADS_KEY, JSON.stringify(meta.map((m) => ({ ...m, url: null }))))
+    } catch { /* 配额满放弃持久化（仅影响刷新恢复，不阻断流程）*/ }
+  }
 }
 
 function defaultParams(moduleKey) {
@@ -90,6 +134,19 @@ export const store = reactive({
 
   // ---- 阶段一：AI 参数解析结果（头节点参数卡片）----
   parseResult: null,
+
+  // ---- Lead 双循环编排（plan §8：计划循环 + 执行循环）----
+  // 待确认委派计划（parse 响应 mode=plan 时填充；确认后进入 SSE 执行循环）
+  plan: null,
+  // 执行循环进行中（SSE /stream 长连接）
+  executing: false,
+  execAbort: null,
+  // 执行进度（进度条）：{ current, total, agent, task }
+  execProgress: { current: 0, total: 0, agent: '', task: '' },
+  // 委派轨迹（agent_trace，SSE agent_trace 事件累积）
+  execTrace: [],
+  // 执行循环确认点弹窗（SSE agent_confirm_request；LeadConfirmDialog.vue 消费）
+  leadConfirmPending: { visible: false, confirmId: null, question: '', options: [], resolve: null },
 
   // ---- 任务 ----
   task: null,
@@ -188,6 +245,120 @@ export function clearParseResult() {
   store.parseResult = null
 }
 
+// ---------------- Lead 双循环编排（plan §8）----------------
+// applyPlan：parse 响应 mode=plan 时填充待确认计划（不填参数卡片、不推算法节点）
+export function applyPlan(res) {
+  if (!res || res.mode !== 'plan') return
+  store.plan = {
+    plan: res.plan,
+    steps: res.steps || [],
+    awaiting_approval: res.awaiting_approval,
+  }
+  store.parseResult = null
+}
+
+// handleStreamEvent：处理 SSE /stream 事件流（进度 / 轨迹 / 确认点 / 完成）
+export function handleStreamEvent(ev) {
+  switch (ev.event) {
+    case 'agent_started':
+      store.execProgress = {
+        current: store.execProgress.current + 1,
+        total: store.execProgress.total,
+        agent: ev.agent,
+        task: ev.task,
+      }
+      store.messages.push({ role: 'system', content: `▶ 委派子智能体「${ev.agent}」：${ev.task}` })
+      break
+    case 'agent_finished': {
+      const statusText = ev.ok ? '完成' : '降级'
+      store.messages.push({ role: 'system', content: `✓ 「${ev.agent}」${statusText}：${ev.summary || ev.task}` })
+      break
+    }
+    case 'agent_confirm_request':
+      // 确认点：弹窗询问用户（LeadConfirmDialog.vue 消费）
+      store.leadConfirmPending = {
+        visible: true,
+        confirmId: ev.confirm_id,
+        question: ev.question,
+        options: ev.options || [],
+        resolve: null,
+      }
+      break
+    case 'agent_trace':
+      store.execTrace.push(ev)
+      break
+    case 'done':
+      store.executing = false
+      store.execProgress = { ...store.execProgress, current: store.execProgress.total }
+      if (ev.agent_trace) store.execTrace = ev.agent_trace
+      store.messages.push({ role: 'system', content: '🏁 执行循环完成' })
+      break
+    case 'cancelled':
+      store.executing = false
+      store.messages.push({ role: 'system', content: '⊘ 执行循环已停止' })
+      break
+    case 'error':
+      store.executing = false
+      store.messages.push({ role: 'system', content: `⚠ 执行循环异常：${ev.message || '未知错误'}` })
+      break
+    default:
+      break
+  }
+}
+
+// approveAndExecute：用户确认计划 → 启动 SSE 执行循环（带进度 + 确认点 + 可停止）
+export async function approveAndExecute() {
+  const p = store.plan
+  if (!p?.steps?.length || store.executing) return
+  const cid = await ensureConversation()
+  const abort = new AbortController()
+  store.execAbort = abort
+  store.executing = true
+  store.execTrace = []
+  store.execProgress = { current: 0, total: p.steps.length, agent: '', task: '' }
+  store.plan = null // 清掉计划卡片，进入执行
+  const tifRaw = store.uploadFiles[0]?.raw
+  const tifFile = tifRaw instanceof File ? tifRaw : null
+  try {
+    await streamExecution({
+      conversationId: cid,
+      plan: { steps: p.steps },
+      tifFile: store.vectorRefineEnabled ? tifFile : null,
+      signal: abort.signal,
+      onEvent: handleStreamEvent,
+    })
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      store.messages.push({ role: 'system', content: '⊘ 已停止执行循环' })
+    } else {
+      store.messages.push({ role: 'system', content: `⚠ 执行循环失败：${e.message}` })
+    }
+  } finally {
+    store.executing = false
+    store.execAbort = null
+  }
+}
+
+// stopExecution：停止执行循环（中止 SSE + 后端 cancel scope=loop，已完成子 agent 结果保留）
+export function stopExecution() {
+  if (!store.executing) return
+  if (store.execAbort) store.execAbort.abort()
+  cancelParse({ conversationId: store.conversationId, scope: 'loop' }).catch(() => {})
+}
+
+// 确认点作答：POST /llm/confirm 写入应答信箱，SSE 侧 wait_answer 拿到后恢复子 agent
+export async function answerLeadConfirm(approved, feedback) {
+  const p = store.leadConfirmPending
+  if (!p?.confirmId) return
+  try {
+    await confirmPoint({ confirmId: p.confirmId, approved, feedback: feedback || '' })
+    p.visible = false
+  } catch (e) {
+    ElMessage.error(e.message || '提交确认失败')
+    throw e
+  }
+}
+
 // ---------------- 对话记忆（长期记忆：会话管理）----------------
 export async function ensureConversation() {
   if (store.conversationId) return store.conversationId
@@ -219,11 +390,17 @@ export async function loadConversation(id) {
     return { role: 'user', content: m.content }
   })
   if (msgs.length) store.messages = msgs
-  // 重建参数卡片：取最后一条带 module 的 assistant 消息
+  // 重建参数卡片 / 委派计划卡片：取最后一条 assistant 消息（mode=parse 或 mode=plan）
   store.parseResult = null
+  store.plan = null
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]._data && msgs[i]._data.module) {
-      applyParseResult(msgs[i]._data)
+    const d = msgs[i]._data
+    if (d?.mode === 'plan' && d.steps) {
+      store.plan = { plan: d.plan, steps: d.steps, awaiting_approval: d.awaiting_approval }
+      break
+    }
+    if (d?.module) {
+      applyParseResult(d)
       break
     }
   }
@@ -239,6 +416,12 @@ export async function startNewConversation() {
   store.summary = ''
   store.summaryTriggered = false
   store.parseResult = null
+  store.plan = null
+  store.executing = false
+  store.execAbort = null
+  store.execProgress = { current: 0, total: 0, agent: '', task: '' }
+  store.execTrace = []
+  store.leadConfirmPending = { visible: false, confirmId: null, question: '', options: [], resolve: null }
   store.moduleLocked = false
   store.moduleKey = 'water_auto'
   store.params = defaultParams('water_auto')
@@ -300,6 +483,51 @@ export function onFilesChanged(files) {
   store.nodeStatus.upload = files.length ? 'done' : 'inactive'
   pushNode('algorithm')
   pushNode('result')
+  saveUploads(files)
+  ensureUploadRefs(files)
+}
+
+// 为每个新上传文件自动生成服务端 preview ref（提交走 file_refs 免二次上传 + 刷新后可恢复）。
+// 失败静默降级：无 ref 的文件照常随任务直接上传，仅刷新后无法恢复。
+function ensureUploadRefs(files) {
+  for (const item of files) {
+    if (!item || item.__preview || item.__previewRef || item.__previewFailed || item.__previewLoading) continue
+    const raw = item.raw
+    if (!(raw instanceof File)) continue
+    item.__previewLoading = true
+    uploadPreview(store.moduleKey, raw)
+      .then((res) => {
+        item.__preview = res
+        item.__previewRef = res.ref
+        saveUploads(store.uploadFiles)
+      })
+      .catch(() => { item.__previewFailed = true })
+      .finally(() => { item.__previewLoading = false })
+  }
+}
+
+// 页面载入：从 localStorage 恢复上次会话的上传文件（预览 ref 免二次上传）。
+// 恢复条目无 raw File（对话/精修 tif_file 链路自动跳过），提交时经 file_refs 由服务端消费；
+// 预览缩略图 url 已持久化则直接展示，否则显示「大图未预览」（提交任务后自动生成缩略图）。
+export function restoreUploads() {
+  const meta = loadUploads()
+  if (!meta.length) return
+  const now = Date.now()
+  store.uploadFiles = meta.map((m, i) => ({
+    uid: `restored-${now}-${i}`,
+    name: m.name,
+    size: m.size || 0,
+    status: 'ready',
+    _restored: true,
+    __previewRef: m.ref,
+    __preview: m.url || m.bounds
+      ? { url: m.url || null, bounds: m.bounds, width: m.width, height: m.height }
+      : null,
+  }))
+  store.nodeStatus.upload = 'done'
+  pushNode('algorithm')
+  pushNode('result')
+  store.uploadVersion++
 }
 
 export function onParamsFilled(valid) {
@@ -329,7 +557,8 @@ export function maybeAutoRefine() {
   if (_refineDebounce) clearTimeout(_refineDebounce)
   _refineDebounce = setTimeout(async () => {
     if (seq !== _refineSeq) return
-    const tifFile = store.uploadFiles[0]?.raw || store.uploadFiles[0] || null
+    const tifRaw = store.uploadFiles[0]?.raw
+    const tifFile = tifRaw instanceof File ? tifRaw : null
     if (!tifFile) return
     store.refiningRefine = true
     try {
@@ -356,7 +585,7 @@ export function askRefineDecision(ref, opts = {}) {
     visible: true,
     ref,
     module: store.moduleKey,
-    tifFile: store.uploadFiles[0]?.raw || store.uploadFiles[0] || null,
+    tifFile: store.uploadFiles[0]?.raw instanceof File ? store.uploadFiles[0].raw : null,
     province: opts.province || params.province || params.areaname || params.name || null,
     areaName: opts.areaName || params.area_name || null,
     resolve: null,
@@ -401,6 +630,10 @@ export async function submit() {
     }
     store.refineConfirmed = true
     store.nodeStatus.refine = 'done'
+  } else if (store.plan) {
+    // 有待确认的委派计划 → 提示先确认，不执行
+    ElMessage.info('请先在「AI 对话解析」节点确认委派计划')
+    return
   } else if (store.vectorRefineEnabled && store.uploadReady && !store.vectorRefinement && !store.parseResult) {
     // 开关开启 + 有 TIF + 本次会话未做过对话解析 → 提示先对话，不执行
     ElMessage.warning('请先在「AI 对话解析」节点描述需求，触发 VLM 矢量面精修后再执行')
@@ -436,7 +669,7 @@ export async function submit() {
     store.nodeStatus.algorithm = 'failed'
     store.nodeStatus.result = 'failed'
     store.task = { module, status: 'failed', error_message: e.message }
-    ElMessage.error(e.message)
+    ElMessage.error(e.message.includes('file_refs') ? '上传文件引用已失效（预览文件可能已过期），请重新上传' : e.message)
   }
 }
 
@@ -489,9 +722,16 @@ export async function restoreTask(item) {
 export function resetWorkflow() {
   stopPolling()
   store.uploadFiles = []
+  localStorage.removeItem(UPLOADS_KEY)
   store.extraFiles = {}
   store.params = defaultParams(store.moduleKey)
   store.parseResult = null
+  store.plan = null
+  store.executing = false
+  store.execAbort = null
+  store.execProgress = { current: 0, total: 0, agent: '', task: '' }
+  store.execTrace = []
+  store.leadConfirmPending = { visible: false, confirmId: null, question: '', options: [], resolve: null }
   store.moduleLocked = false
   store.task = null
   store.vectorRefinement = null

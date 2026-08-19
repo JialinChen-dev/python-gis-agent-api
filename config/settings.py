@@ -260,6 +260,26 @@ VECTOR_REFINE_CACHE_TTL = int(os.environ.get("VECTOR_REFINE_CACHE_TTL", "3600"))
 # 区别于 VLM 输入用的 MAX_RENDER_SIDE=2048，控制响应体积；越大越清晰但 base64 越大）
 VECTOR_REFINE_PREVIEW_SIDE = int(os.environ.get("VECTOR_REFINE_PREVIEW_SIDE", "1024"))
 
+# === Lead Agent 双循环编排（plan §8：计划循环 + 执行循环）===
+# Lead 编排专用模型（计划描述/统一回复生成）；未设时回退 LLM_MODEL
+AGENT_ORCHESTRATOR_MODEL = os.environ.get("AGENT_ORCHESTRATOR_MODEL", "") or LLM_MODEL
+# 执行循环委派轮数上限（§8.5：只约束执行循环，计划循环由用户对话驱动）
+AGENT_DELEGATE_MAX_ROUNDS = int(os.environ.get("AGENT_DELEGATE_MAX_ROUNDS", "3"))
+# 计划是否必须用户确认后才执行子 agent（false = 计划生成后直接执行，供测试/调试）
+AGENT_PLAN_REQUIRE_APPROVAL = os.environ.get("AGENT_PLAN_REQUIRE_APPROVAL", "true").lower() in ("1", "true", "yes")
+# 确认点挂起超时（秒）：子 agent 挂起等用户答复，超时按拒绝处理走熔断路径
+AGENT_CONFIRM_TIMEOUT = int(os.environ.get("AGENT_CONFIRM_TIMEOUT", "300"))
+
+# === 阶段四：执行游标 + 并行委派（plan §8.8）===
+# 并行委派 worker 上限（按子 agent 分组并发；当前单 agent 自动退化为串行）
+AGENT_EXEC_MAX_WORKERS = int(os.environ.get("AGENT_EXEC_MAX_WORKERS", "4"))
+# 执行游标 TTL（秒）：未经心跳续期即过期，等同新游标（半死执行允许接管）
+AGENT_EXEC_TTL = int(os.environ.get("AGENT_EXEC_TTL", "30"))
+# 心跳刷新周期（秒）：UI/挂起轮询按此续期活跃游标（建议 < TTL，保证活跃不被判死）
+AGENT_EXEC_HEARTBEAT = int(os.environ.get("AGENT_EXEC_HEARTBEAT", "10"))
+# 判死阈值（秒）：heartbeat 距今超过此值视为 stale，begin_exec 允许接管（含进程重启后半死游标）
+AGENT_EXEC_STALE_SECONDS = int(os.environ.get("AGENT_EXEC_STALE_SECONDS", "60"))
+
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(
     "WATER_AUTO_WATERBODY_PATH",

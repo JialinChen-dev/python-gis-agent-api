@@ -3,7 +3,7 @@
 - `register_tool`：各 agent 在 `__init__.py` 装配时注册自己的工具（数据经构造注入）；
 - `get_tool(name)` / `get_tools_for_agent(agent_name)`：按名取工具 / 按权限过滤取工具；
 - **注册期过滤**：`get_tools_for_agent(name)` 只返回 `allowed_agents` 含该 agent 的工具
-  —— param agent 拿不到 `add_feature` 等矢量工具，vector agent 拿不到 `select_module`
+  —— param agent 拿不到 `add_vector` 等矢量工具，vector agent 拿不到 `select_module`
   等搜索工具（plan §4）。
 
 启动 fail-fast 校验在 `AppConfig.ready()`（agents.validate_registry），这里只做

@@ -1,4 +1,4 @@
-"""llm_param agent 子包：注册 param_agent 单例与 6 个 param 工具（plan §2/§4）。
+"""llm_param agent 子包：注册 param_agent 单例与工具（plan §2/§4/§8.6）。
 
 工具数据（模块目录 MODULES / schema 生成 / 参数提取编排）经**构造注入**——
 `tools/` 禁止反向依赖 `agents/`，故此处作为装配方：用本包 schemas/validate/agent
@@ -9,6 +9,7 @@
 注册表汇总，无需外部 AGENT_MODELS dict）。
 """
 from ...tools import register_tool
+from ...tools.orchestrator_tools import DelegateToAgentTool, RequestUserConfirmTool
 from ...tools.param_tools import (
     DispatchImageTool,
     ExtractParamsTool,
@@ -19,6 +20,7 @@ from ...tools.param_tools import (
 )
 from .. import register_agent
 from .agent import _extract_params, LlmParamAgent
+from .orchestrate import build_agents_catalog, delegate_to_agent_executor
 from .schemas import MODULES, MODULE_MAP, module_schema
 
 
@@ -33,6 +35,13 @@ def _register_tools():
         ),
         SearchCatalogTool(),
         DispatchImageTool(modules=MODULES),
+        DelegateToAgentTool(
+            executor=delegate_to_agent_executor,
+            agents_catalog=build_agents_catalog(),
+        ),
+        RequestUserConfirmTool(
+            allowed_agents=["llm_param", "vlm_vector"],
+        ),
     )
     for t in tools:
         register_tool(t)

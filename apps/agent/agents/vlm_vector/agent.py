@@ -91,20 +91,24 @@ def _cache_set(key, value, ttl):
 
 
 # ---------------- 几何 / 渲染 ----------------
-def _polygons_geojson(polys):
-    """shapely 多边形列表 → GeoJSON FeatureCollection 字符串（供结果与覆写）。"""
+def _polygons_geojson(polys, props=None):
+    """shapely 多边形列表（+ 平行属性列表）→ GeoJSON FeatureCollection 字符串（供结果与覆写）。"""
     import json as _json
 
     try:
         from shapely.geometry import mapping
     except Exception:  # noqa: BLE001
         return "{}"
+    props = props or []
     feats = []
-    for p in list(polys) if polys is not None else []:
+    for i, p in enumerate(list(polys) if polys is not None else []):
         if p is None or p.is_empty:
             continue
         try:
-            feats.append({"type": "Feature", "geometry": mapping(p), "properties": {}})
+            feats.append({
+                "type": "Feature", "geometry": mapping(p),
+                "properties": props[i] if i < len(props) and props[i] else {},
+            })
         except Exception:  # noqa: BLE001
             continue
     return _json.dumps({"type": "FeatureCollection", "features": feats}, ensure_ascii=False)
@@ -158,7 +162,7 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
     if not degraded:
         for a in actions:
             res = a.get("result") or {}
-            if a.get("action") in ("add_feature", "view_region") and isinstance(res.get("confidence"), (int, float)):
+            if a.get("action") in ("add_vector", "view_region") and isinstance(res.get("confidence"), (int, float)):
                 if res["confidence"] >= 0.8:
                     confidence = "high"
                     break
@@ -179,19 +183,23 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
 class VlmVectorAgent(BaseAgent):
     name = "vlm_vector"
     description = "VLM 参照矢量面精修"
-    tool_names = ("get_extent", "view_region", "add_feature", "remove_feature", "finalize_polygon")
+    tool_names = ("get_extent", "view_region", "add_vector", "delete_vector", "modify_vector",
+                  "finalize_polygon")
 
     @property
     def model(self):
         return getattr(settings, "VECTOR_REFINE_MODEL", "qwen3-vl-plus")
 
-    def run(self, *, module, tif_path, ref_gdf_4326, intent_text, max_steps=None, cancel_check=None):
+    def run(self, *, module, tif_path, ref_gdf_4326, intent_text, max_steps=None,
+            cancel_check=None, confirm_handler=None):
         """VLM 主导的参照矢量面精修。返回 dict；任何失败/超步 → 返回原参照面（熔断）。
 
         ref_gdf_4326：EPSG:4326 GeoDataFrame（参照面）。结果 `refined_polygons` 为
         GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写 params.refine_vector）。
         cancel_check：可选取消回调（用户点击「停止」），每轮 VLM 调用前/中检查，
         命中抛 LlmCancelled（不被熔断吞掉，由上层转为 cancelled 响应）。
+        confirm_handler（plan §8.4）：可选回调 `(question, options) -> {ok, feedback}`，
+        当 VLM 调 request_user_confirm 工具时挂起等用户答复，答复回灌后继续循环。
         """
         # MODULE_MAP 为模块目录域数据（label/desc 供提示词），经 llm_param.schemas 复用；
         # 延迟 import 避免与 llm_param 装配时序耦合（agent 间协作经注册表，数据可共享）
@@ -200,9 +208,11 @@ class VlmVectorAgent(BaseAgent):
         meta = MODULE_MAP.get(module, {})
         label = meta.get("label", module)
         desc = meta.get("desc", "")
+        phase_type = "dual" if meta.get("min_files", 1) >= 2 else "single"
 
+        props = [None] * len(ref_gdf_4326) if ref_gdf_4326 is not None else []
         polys = list(ref_gdf_4326.geometry) if ref_gdf_4326 is not None else []
-        orig_geojson = _polygons_geojson(polys)
+        orig_geojson = _polygons_geojson(polys, props)
         orig_polys = list(polys)  # 原面集快照：add/remove 只改列表成员，浅拷贝即可
         if not polys:
             return _vector_result(orig_geojson, orig_geojson, 0, [], degraded=True, reason="无参照面可精修")
@@ -225,7 +235,7 @@ class VlmVectorAgent(BaseAgent):
         refine_max_tokens = _cfg("VECTOR_REFINE_MAX_TOKENS", 4096)
         force_choice = _cfg("VECTOR_REFINE_FORCE_TOOL_CHOICE", "required")
         steps = [0]  # 实际轮数（chat_func 每轮更新，供熔断路径与结果统计）
-        state = {"tif_path": tif_path, "module": module, "polys": polys,
+        state = {"tif_path": tif_path, "module": module, "polys": polys, "props": props,
                  "actions": [], "finalized": False}
         by_name = {t.name: t for t in self._tools}
         last_vlm_text = [""]  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
@@ -308,11 +318,12 @@ class VlmVectorAgent(BaseAgent):
                                       reason="渲染初始视图失败")
 
             messages = [
-                {"role": "system", "content": _vector_system_prompt(label, desc)},
+                {"role": "system", "content": _vector_system_prompt(module, label, desc)},
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": _vector_user_prompt(label, intent_text, len(polys))},
+                        {"type": "text", "text": _vector_user_prompt(module, label, intent_text,
+                                                                      len(polys), phase_type)},
                         {
                             "type": "image_url",
                             "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(thumb).decode()}"},
@@ -329,9 +340,10 @@ class VlmVectorAgent(BaseAgent):
                 choose_tool_choice=choose_tool_choice,
                 max_steps=max_steps,
                 cancel_check=cancel_check,
+                confirm_handler=confirm_handler,
             )
 
-            refined_geojson = _polygons_geojson(polys)
+            refined_geojson = _polygons_geojson(polys, props)
             # 前端决策预览图：原面/精修面各渲染一张 1024px 影像+红面叠加图（本地渲染，非付费推理）
             orig_render = _render_preview_dataurl(tif_path, orig_polys)
             refined_render = _render_preview_dataurl(tif_path, polys)
@@ -362,11 +374,12 @@ class VlmVectorAgent(BaseAgent):
 
 
 def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,
-                  cancel_check=None):
+                  cancel_check=None, confirm_handler=None):
     """对外精修入口（模块级，兼容旧调用）：委派给 vlm_vector agent 单例。"""
     return get_agent(_AGENT).run(
         module=module, tif_path=tif_path, ref_gdf_4326=ref_gdf_4326,
         intent_text=intent_text, max_steps=max_steps, cancel_check=cancel_check,
+        confirm_handler=confirm_handler,
     )
 
 

@@ -1,0 +1,313 @@
+"""执行循环 SSE 长连接端点（plan §8.2/§8.4/§8.5）。
+
+- `POST /api/v1/llm/stream`：SSE 长连接，按已确认计划连续委派子 agent，
+  事件流：plan / agent_started / agent_finished / agent_confirm_request /
+  agent_trace / done（取消为 cancelled）。
+- `POST /api/v1/llm/confirm`：确认点上行，body `confirm_id + approved + feedback`，
+  写入 util/confirm.py 应答信箱，SSE 侧 wait_answer 轮询拿到后恢复子 agent。
+
+**SSE + 同步 Django 的实现**：执行循环跑在**后台线程**（Thread），与 SSE 生成器
+通过 `queue.Queue` 通信——confirm_handler 把 `agent_confirm_request` 事件放入队列
+再阻塞 wait_answer；生成器从队列读出事件逐个 yield。后台线程结束时
+`close_old_connections()` 归还 DB 连接（threading 下 Django 每线程独立连接）。
+
+`Conversation.status` 状态机（plan §8.5）：executing → done / cancelled。
+"""
+import json
+import logging
+import queue
+import shutil
+import threading
+import uuid
+from pathlib import Path
+
+from django.conf import settings
+from django.db import close_old_connections
+from django.http import StreamingHttpResponse
+from rest_framework import status, viewsets
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+
+from apps.api.v1.common.serializers import sanitize_filename
+from apps.agent.agents.llm_param.agent import _last_parse_result
+from apps.agent.agents.llm_param.orchestrate import _run_parallel_delegation
+from apps.agent.models import Conversation
+from apps.agent.util import cancel, execstate
+from apps.agent.util.confirm import answer_confirm, create_confirm, wait_answer
+from apps.agent.util.llm_client import LlmCancelled
+
+from .serializers import (
+    ConfirmRequestSerializer,
+    StreamRequestSerializer,
+)
+
+logger = logging.getLogger(__name__)
+
+_AGENT = "llm_param"
+
+
+def _sse(event, data) -> str:
+    """序列化一个 SSE 事件：`data: {"event": ..., ...}\n\n`。"""
+    payload = {"event": event, **(data or {})}
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+class StreamViewSet(viewsets.ViewSet):
+    """执行循环 SSE 长连接端点。POST /api/v1/llm/stream"""
+
+    parser_classes = [MultiPartParser, FormParser]
+    serializer_class = StreamRequestSerializer
+
+    def create(self, request):
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        conversation_id = data["conversation_id"]
+        plan_steps = (data.get("plan") or {}).get("steps") or []
+        message = data.get("message") or ""
+        tif_file = data.get("tif_file")
+
+        try:
+            convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+        except Conversation.DoesNotExist:
+            return Response(
+                {"error": "会话不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # 步骤数受 AGENT_DELEGATE_MAX_ROUNDS 截断，与执行循环保持同一 index 空间（游标对位）
+        steps = list(plan_steps)[:getattr(settings, "AGENT_DELEGATE_MAX_ROUNDS", 3)]
+
+        # 跨会话执行游标：同会话已有 active 执行 → 409 防重；断开（stale/终态）→ 接管恢复进度
+        begin = execstate.begin_exec(conversation_id, _AGENT, steps)
+        if begin["status"] == "busy":
+            return Response(
+                {"error": "该会话正在执行中，请稍后再试", "status_code": status.HTTP_409_CONFLICT},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理
+        tif_path = None
+        tmp_dir = None
+        if tif_file:
+            tmp_dir = Path(settings.MEDIA_ROOT) / "stream" / uuid.uuid4().hex
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            dest = tmp_dir / sanitize_filename(tif_file.name)
+            with open(dest, "wb") as buf:
+                for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
+                    buf.write(chunk)
+            tif_path = str(dest)
+
+        # 会话上下文：上一轮解析出的模块/参数/区域（供 vlm_vector 步骤解析参照面）
+        prev_module, prev_params = _last_parse_result(convo)
+
+        # 清理历史取消标记，避免上一轮遗留影响本轮执行循环
+        cancel.clear(conversation_id, agent=_AGENT)
+
+        def event_stream():
+            outbox = queue.Queue()
+
+            def run_execution():
+                try:
+                    _run_loop(
+                        conversation_id, steps, message, tif_path,
+                        prev_module, prev_params, outbox,
+                    )
+                except LlmCancelled:
+                    _mark_cancelled(conversation_id)
+                    outbox.put(("cancelled", {
+                        "conversation_id": conversation_id,
+                        "message": "执行循环已停止",
+                    }))
+                except Exception as exc:  # noqa: BLE001 —— 兜底：任何异常转 error 事件
+                    logger.exception("执行循环异常")
+                    outbox.put(("error", {"message": f"执行循环异常：{exc}"}))
+                finally:
+                    close_old_connections()
+
+            worker = threading.Thread(target=run_execution, daemon=True)
+            worker.start()
+
+            try:
+                while worker.is_alive() or not outbox.empty():
+                    try:
+                        event_name, payload = outbox.get(timeout=1)
+                    except queue.Empty:
+                        continue
+                    yield _sse(event_name, payload)
+            finally:
+                worker.join(timeout=5)
+                if tmp_dir:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        response = StreamingHttpResponse(
+            event_stream(),
+            content_type="text/event-stream; charset=utf-8",
+        )
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"  # nginx 关闭缓冲，保证 SSE 实时推送
+        return response
+
+
+def _mark_cancelled(conversation_id):
+    try:
+        convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+        convo.status = Conversation.Status.CANCELLED
+        convo.save(update_fields=["status", "updated_at"])
+    except Conversation.DoesNotExist:  # noqa: BLE001
+        pass
+
+
+def _establish_context(convo, plan_steps, cancel_check):
+    """用会话最近 user 消息跑工具循环，建立 module/params 上下文（无前置 parse 时）。
+
+    从计划确认直接进入执行循环时，会话只有「计划」assistant 消息、无 parse 结果，
+    导致 vlm_vector 参照面解析缺 province/area_name。这里复用 llm_param 的工具循环，
+    以最近 user 消息（原需求）跑一轮，产出 module/params。
+    工具循环失败/未产出 → 返回 (None, None)，委派时参照面传 None 走熔断，不阻断。
+    """
+    from apps.agent.agents.llm_param.prompts import _system_prompt
+
+    from apps.agent.agents import get_agent
+
+    param_agent = get_agent("llm_param")
+    if param_agent is None:
+        return None, None
+    last_user = convo.messages.filter(role="user").order_by("-id").first()
+    if last_user is None:
+        return None, None
+    msgs = [{"role": "system", "content": _system_prompt()}]
+    msgs.append({"role": "user", "content": last_user.content})
+    # 计划步骤中若有 module，作为初始模块提示（缺省让 select_module 决定）
+    module = None
+    for s in plan_steps or []:
+        m = (s.get("inputs") or {}).get("module")
+        if m:
+            module = m
+            break
+    try:
+        result = param_agent._run_tool_loop(msgs, module, cancel_check=cancel_check)
+        return result.get("module"), result.get("params")
+    except Exception as exc:  # noqa: BLE001 —— 上下文建立失败不阻断执行循环
+        logger.warning("stream 上下文建立失败: %s", exc)
+        return None, None
+
+
+def _run_loop(conversation_id, steps, message, tif_path,
+              prev_module, prev_params, outbox):
+    """执行循环（阶段四 §8.8，后台线程内运行）：按 agent 分组并行委派 + 游标恢复。
+
+    - 游标恢复：create() 已 begin_exec；此处读取 done_indices 跳过已完成步骤、
+      复用 pending_confirm 的 confirm_id 续等（应答仍在 Redis 则立即恢复）；
+    - 并行委派复用 `_run_parallel_delegation`（同 agent 串行、组间并发）；
+    - event_sink 包装：SSE 事件进 outbox，同步做 execstate append_trace/mark_done；
+    - 取消仍走 cancel.check（round+loop），任一步命中 LlmCancelled 由后台线程外层改写。
+    """
+    cancel_check = lambda: cancel.check(conversation_id, agent=_AGENT)  # noqa: E731
+
+    convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+    convo.status = Conversation.Status.EXECUTING
+    convo.save(update_fields=["status", "updated_at"])
+
+    # 若无既有 parse 结果（如直接从计划确认进入执行循环），先用最近 user 消息跑
+    # 工具循环建立 module/params 上下文（供 vlm_vector 参照面解析），自足不依赖前置 parse
+    if not prev_module:
+        prev_module, prev_params = _establish_context(convo, steps, cancel_check)
+
+    outbox.put(("plan", {
+        "conversation_id": conversation_id,
+        "plan": {"steps": steps},
+    }))
+
+    # 游标恢复：处理过的步骤不重跑、挂起中的确认复用原 confirm_id 续等
+    state = execstate.get_exec(conversation_id, _AGENT) or {}
+    done = set(state.get("done_indices") or [])
+    pending = state.get("pending_confirm") or {}
+    resume_step, resume_id = pending.get("step_index"), pending.get("confirm_id")
+
+    def event_sink(ev, payload):
+        """SSE 事件写 outbox；同步推进执行游标（trace/mark_done）。"""
+        outbox.put((ev, payload))
+        if ev == "agent_finished":
+            execstate.mark_done(conversation_id, _AGENT, payload.get("index"))
+        elif ev == "agent_trace":
+            execstate.append_trace(conversation_id, _AGENT, payload.get("index"), payload)
+
+    def confirm_factory(agent_name, step_index):
+        """为每个步骤构造独立确认点 handler（并行时各自 create_confirm/续期）。"""
+        def handler(question, options):
+            confirm_id = resume_id if (step_index == resume_step and resume_id) else None
+            if confirm_id is None:
+                confirm_id = create_confirm(conversation_id, agent_name, question, options)
+            execstate.set_pending_confirm(conversation_id, _AGENT, confirm_id, step_index)
+            outbox.put(("agent_confirm_request", {
+                "confirm_id": confirm_id,
+                "agent": agent_name,
+                "question": question,
+                "options": options,
+            }))
+            # 确认挂起期续期游标，避免半死被接管（断开时心跳仍续，靠 cancel 兜底）
+            answer = wait_answer(
+                confirm_id, cancel_check=cancel_check,
+                on_poll=lambda: execstate.touch_exec(conversation_id, _AGENT),
+            )
+            execstate.clear_pending_confirm(conversation_id, _AGENT)
+            return {"ok": bool(answer.get("approved")), "feedback": answer.get("feedback")}
+        return handler
+
+    ctx = {
+        "conversation_id": conversation_id,
+        "tif_path": tif_path,
+        "module": prev_module,
+        "params": prev_params,
+    }
+    _run_parallel_delegation(
+        steps, ctx,
+        cancel_check=cancel_check,
+        event_sink=event_sink,
+        confirm_factory=confirm_factory,
+        skip_indices=done,
+    )
+
+    # 最终 trace：游标保留全部（旧的已完成 + 本轮），按 index 升序
+    final_state = execstate.get_exec(conversation_id, _AGENT)
+    if final_state and final_state.get("trace"):
+        final_trace = sorted(final_state["trace"], key=lambda t: t.get("index", -1))
+    else:
+        final_trace = ctx.get("agent_trace") or []
+
+    convo.status = Conversation.Status.DONE
+    convo.save(update_fields=["status", "updated_at"])
+    execstate.finish_exec(conversation_id, _AGENT, "done")
+    outbox.put(("done", {
+        "conversation_id": conversation_id,
+        "agent_trace": final_trace,
+    }))
+
+
+class ConfirmViewSet(viewsets.ViewSet):
+    """确认点上行：POST /api/v1/llm/confirm
+
+    用户在确认弹窗作答后提交：body `confirm_id + approved + feedback`。
+    写入 util/confirm.py 应答信箱，SSE 执行循环 wait_answer 轮询拿到后恢复子 agent。
+    """
+
+    serializer_class = ConfirmRequestSerializer
+
+    def create(self, request):
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        ok = answer_confirm(
+            data["confirm_id"],
+            approved=data.get("approved", True),
+            feedback=data.get("feedback"),
+        )
+        if not ok:
+            return Response(
+                {"error": "确认点不存在或已过期，请重新执行", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response({"ok": True})

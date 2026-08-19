@@ -65,7 +65,8 @@ export function refineVector({ module, tifFile, province, areaName, refPolygons,
 // 阶段一：大模型智能参数提取（apps.llm.parse）
 // multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
 // signal：AbortController.signal，用于点击「停止」时中止请求
-export function parseParams({ module, message, history, files, conversationId, tifFile, signal }) {
+// approvedPlan：Lead 计划确认后重发（跳过计划段直接执行）
+export function parseParams({ module, message, history, files, conversationId, tifFile, signal, approvedPlan }) {
   const form = new FormData()
   if (module) form.append('module', module)
   form.append('message', message)
@@ -73,15 +74,64 @@ export function parseParams({ module, message, history, files, conversationId, t
   if (files?.length) form.append('files', JSON.stringify(files))
   if (conversationId != null) form.append('conversation_id', String(conversationId))
   if (tifFile) form.append('tif_file', tifFile)
+  if (approvedPlan) form.append('approved_plan', JSON.stringify(approvedPlan))
   return request('/api/v1/llm/parse', { method: 'POST', body: form, signal })
 }
 
 // 停止当前对话：写入后端 Redis 取消令牌，正在执行的 parse 链路轮询命中即中断
-export function cancelParse({ conversationId }) {
+// scope：round=停本轮（默认），loop=停执行循环（已完成子 agent 结果保留）
+export function cancelParse({ conversationId, scope = 'round' }) {
   return request('/api/v1/llm/cancel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ conversation_id: conversationId }),
+    body: JSON.stringify({ conversation_id: conversationId, scope }),
+  })
+}
+
+// ---- Lead 执行循环（SSE）----
+// POST /api/v1/llm/stream：按已确认计划连续委派子 agent，返回 SSE 事件流
+// 事件：plan / agent_started / agent_finished / agent_confirm_request / agent_trace / done
+// onEvent：每收到一个事件回调 {event, ...payload}；signal 用于「停止」中止
+export async function streamExecution({ conversationId, plan, message, tifFile, signal, onEvent }) {
+  const form = new FormData()
+  form.append('conversation_id', String(conversationId))
+  form.append('plan', JSON.stringify(plan))
+  if (message) form.append('message', message)
+  if (tifFile) form.append('tif_file', tifFile)
+  const res = await fetch('/api/v1/llm/stream', { method: 'POST', body: form, signal })
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.error || data.detail || `执行循环失败 (${res.status})`)
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let idx
+    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+      const chunk = buffer.slice(0, idx)
+      buffer = buffer.slice(idx + 2)
+      const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '))
+      if (dataLine) {
+        try {
+          onEvent(JSON.parse(dataLine.slice(6)))
+        } catch { /* 忽略单条坏事件 */ }
+      }
+    }
+  }
+  return { done: true }
+}
+
+// 确认点上行：POST /api/v1/llm/confirm（body confirm_id + approved + 可选 feedback）
+// SSE 执行循环中子 agent 触发 request_user_confirm 时，用户在弹窗作答后调用
+export function confirmPoint({ confirmId, approved = true, feedback = '' }) {
+  return request('/api/v1/llm/confirm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm_id: confirmId, approved, feedback: feedback || undefined }),
   })
 }
 

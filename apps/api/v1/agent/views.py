@@ -109,6 +109,7 @@ class ParseViewSet(viewsets.ViewSet):
                 files=data.get("files") or [],
                 conversation_id=data.get("conversation_id") or None,
                 tif_path=tif_path,
+                approved_plan=data.get("approved_plan"),
             )
         except Conversation.DoesNotExist:
             return Response(
@@ -145,8 +146,9 @@ class ParseViewSet(viewsets.ViewSet):
         serializer = CancelRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         agent = serializer.validated_data.get("agent") or "llm_param"
-        if cancel.mark(serializer.validated_data["conversation_id"], agent=agent):
-            return Response({"cancelled": True})
+        scope = serializer.validated_data.get("scope") or "round"
+        if cancel.mark(serializer.validated_data["conversation_id"], agent=agent, scope=scope):
+            return Response({"cancelled": True, "scope": scope})
         return Response(
             {"cancelled": False, "error": "取消信号写入失败（Redis 不可用，仅断开前端连接）"},
             status=status.HTTP_502_BAD_GATEWAY,

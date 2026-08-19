@@ -19,8 +19,23 @@ class Conversation(models.Model):
     """一次用户会话（长期记忆）。summary_* 字段是上下文注入覆盖层，不替代原始消息。"""
 
     class Status(models.TextChoices):
+        """会话生命周期状态（plan §8.5 双循环状态机，扩展现有枚举）。
+
+        基础态：ACTIVE/CLOSED（会话管理）；Lead 编排态：PLANNING（计划待确认）->
+        APPROVED（计划已确认）-> EXECUTING（执行循环中）-> DONE / CANCELLED。
+        存量行保持 active 不迁移；kb/direct 等无委派轮次直接落回 ACTIVE（无副作用）。
+        """
+
         ACTIVE = "active", "进行中"
         CLOSED = "closed", "已关闭"
+        PLANNING = "planning", "计划待确认"
+        APPROVED = "approved", "计划已确认"
+        EXECUTING = "executing", "执行循环中"
+        DONE = "done", "已完成"
+        CANCELLED = "cancelled", "已取消"
+
+    # Lead 状态机流转目标（非 choices，便于代码判断）
+    ORCHESTRATION_STATES = {"planning", "approved", "executing", "done", "cancelled"}
 
     id = models.BigAutoField(primary_key=True)
     agent = models.CharField(

@@ -107,6 +107,10 @@ class ParseRequestSerializer(serializers.Serializer):
         required=False, allow_null=True,
         help_text="会话 ID；提供后以服务端会话为上下文（忽略 history）",
     )
+    approved_plan = serializers.JSONField(
+        required=False, allow_null=True,
+        help_text='用户确认的委派计划（含 steps 列表），提供后跳过计划段直接执行',
+    )
 
     allowed_extensions = [".tif", ".tiff"]
     max_upload_size_mb = 2048
@@ -131,6 +135,10 @@ class CancelRequestSerializer(serializers.Serializer):
 
     body 可选 `agent`（默认 llm_param，前端无感）：取消令牌 Redis key 带 agent 前缀，
     防跨 agent 误取消（多智能体分离后 param/vector 会话各自独立取消）。
+
+    body 可选 `scope`（默认 round，plan §8.5）：
+    - "round"：停本轮（现有行为）；
+    - "loop"：停执行循环（已完成子 agent 结果保留，未执行的不再委派）。
     """
 
     conversation_id = serializers.IntegerField(
@@ -139,6 +147,11 @@ class CancelRequestSerializer(serializers.Serializer):
     agent = serializers.ChoiceField(
         choices=AGENT_CHOICES, required=False, default="llm_param",
         help_text="所属智能体（默认 llm_param）",
+    )
+    scope = serializers.ChoiceField(
+        choices=[("round", "round"), ("loop", "loop")],
+        required=False, default="round",
+        help_text="取消范围：round=停本轮（默认），loop=停执行循环",
     )
 
 
@@ -215,6 +228,70 @@ class RefineBboxRequestSerializer(serializers.Serializer):
         return value
 
 
+class StreamRequestSerializer(serializers.Serializer):
+    """执行循环 SSE 长连接：POST /api/v1/llm/stream。
+
+    plan 为已确认的委派计划（含 steps 列表）；tif_file 可选上传（vlm_vector
+    步骤需要 TIF 像素时）；message 为用户原始需求（作为 vlm_vector intent_text）。
+    """
+
+    conversation_id = serializers.IntegerField(
+        help_text="会话 ID（agent=llm_param）",
+    )
+    plan = serializers.JSONField(
+        help_text='用户确认的委派计划：{"plan": str, "steps": [{"agent", "task", "inputs"}]}',
+    )
+    message = serializers.CharField(
+        required=False, allow_blank=True, default="",
+        help_text="用户原始需求（vlm_vector intent_text 用）",
+    )
+    tif_file = serializers.FileField(
+        required=False, allow_null=True,
+        help_text="可选：TIF 原图（multipart 上传；vlm_vector 步骤测量像素用）",
+    )
+
+    allowed_extensions = [".tif", ".tiff"]
+    max_upload_size_mb = 2048
+
+    def validate_plan(self, value):
+        if not isinstance(value, dict) or not isinstance(value.get("steps"), list):
+            raise serializers.ValidationError('plan 需为 {"steps": [{"agent","task","inputs"}]}')
+        return value
+
+    def validate_tif_file(self, value):
+        if value is None:
+            return None
+        name = (getattr(value, "name", "") or "").lower()
+        if not any(name.endswith(ext) for ext in self.allowed_extensions):
+            raise serializers.ValidationError("仅支持 TIF 文件")
+        if value.size > self.max_upload_size_mb * 1024 * 1024:
+            raise serializers.ValidationError(
+                f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
+            )
+        if value.size <= 0:
+            raise serializers.ValidationError("TIF 文件为空")
+        return value
+
+
+class ConfirmRequestSerializer(serializers.Serializer):
+    """确认点上行：POST /api/v1/llm/confirm。
+
+    body：confirm_id + approved + 可选 feedback（修改建议）。
+    approved=true 恢复子 agent；feedback 有值追加为 user 消息注入子 agent 上下文。
+    """
+
+    confirm_id = serializers.CharField(
+        help_text="SSE agent_confirm_request 事件返回的确认点 ID",
+    )
+    approved = serializers.BooleanField(
+        default=True, help_text="是否确认",
+    )
+    feedback = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="修改建议（approved=false 时必填说明原因，可空）",
+    )
+
+
 class ConversationMessageSerializer(serializers.ModelSerializer):
     class Meta:
         model = ConversationMessage
@@ -239,6 +316,36 @@ class ConversationSerializer(serializers.ModelSerializer):
 
 class ConversationDetailSerializer(ConversationSerializer):
     messages = ConversationMessageSerializer(many=True, read_only=True)
+    exec_done = serializers.SerializerMethodField()
+    exec_total = serializers.SerializerMethodField()
+    pending_confirm = serializers.SerializerMethodField()
 
     class Meta(ConversationSerializer.Meta):
-        fields = ConversationSerializer.Meta.fields + ["messages"]
+        fields = ConversationSerializer.Meta.fields + [
+            "messages", "exec_done", "exec_total", "pending_confirm",
+        ]
+
+    # ---- 阶段四跨会话执行游标（§8.8）：供前端断连后重弹确认框与进度展示 ----
+    def _exec(self, obj):
+        from apps.agent.util import execstate
+
+        state = execstate.get_exec(obj.id, obj.agent)
+        if state is None:  # 无游标/降级 → 全部归零，绝不抛
+            return None, None, None
+        return (
+            len(state.get("done_indices") or []),
+            len(state.get("steps") or []),
+            state.get("pending_confirm"),
+        )
+
+    def get_exec_done(self, obj):
+        done, _total, _pc = self._exec(obj)
+        return done or 0
+
+    def get_exec_total(self, obj):
+        _done, total, _pc = self._exec(obj)
+        return total or 0
+
+    def get_pending_confirm(self, obj):
+        _done, _total, pc = self._exec(obj)
+        return pc

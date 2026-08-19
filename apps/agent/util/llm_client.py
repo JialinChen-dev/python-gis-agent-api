@@ -102,14 +102,16 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=No
 
 
 def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, max_tokens=None,
-                    cancel_check=None):
+                    cancel_check=None, model=None):
     """调用 chat/completions，返回 choices[0].message（dict）。
 
     tools 存在时以 Function Calling 方式请求；模型可能返回 tool_calls。
     cancel_check：可选取消回调（详见 _chat）。
+    model：可选模型覆盖（如 Lead 编排用 AGENT_ORCHESTRATOR_MODEL，见 plan §8.7）；
+    缺省用 settings.LLM_MODEL。
     """
     payload = {
-        "model": settings.LLM_MODEL,
+        "model": model or settings.LLM_MODEL,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens or settings.LLM_MAX_TOKENS,

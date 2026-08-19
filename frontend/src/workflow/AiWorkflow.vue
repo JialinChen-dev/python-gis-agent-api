@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, onMounted } from 'vue'
 import config from '../config'
 import AiChatNode from './nodes/AiChatNode.vue'
 import UploadNode from './nodes/UploadNode.vue'
@@ -7,9 +7,15 @@ import AlgorithmNode from './nodes/AlgorithmNode.vue'
 import AiDetectNode from './nodes/AiDetectNode.vue'
 import RefineNode from './nodes/RefineNode.vue'
 import RefineConfirmDialog from './nodes/RefineConfirmDialog.vue'
+import LeadConfirmDialog from './nodes/LeadConfirmDialog.vue'
 import ResultNode from './nodes/ResultNode.vue'
 import ResultViewer from './ResultViewer.vue'
-import { store } from '../store'
+import { store, restoreUploads } from '../store'
+
+// 页面载入：恢复上次会话的上传文件（预览 ref 免二次上传，与对话记忆恢复互补）
+onMounted(() => {
+  restoreUploads()
+})
 
 const workflowStatus = computed(() => {
   const s = store.nodeStatus.result
@@ -90,6 +96,8 @@ const modeLabel = computed(() => (config.LLM_PARSE_ENABLED ? 'AI PARSE' : 'LOCAL
 
     <!-- 执行前 VLM 精修确认弹窗（补充指令重精修 + 三按钮决定）-->
     <RefineConfirmDialog />
+    <!-- Lead 执行循环确认点弹窗（SSE agent_confirm_request 事件）-->
+    <LeadConfirmDialog />
   </div>
 </template>
 

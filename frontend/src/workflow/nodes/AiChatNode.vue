@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import config from '../../config'
 import {
   store, runActions, applyParseResult, clearParseResult,
+  applyPlan, approveAndExecute, stopExecution,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
 } from '../../store'
@@ -35,6 +36,10 @@ const confidenceText = computed(() => {
 })
 
 function buildParseReply(res) {
+  // Lead 计划循环：展示计划描述（计划卡片由 store.plan 渲染，含确认按钮）
+  if (res.mode === 'plan') {
+    return res.plan || '已生成委派计划，请确认。'
+  }
   // kb / direct / search 等对话类：直接展示模型回复文本（无参数卡片）
   if (res.mode && res.mode !== 'parse') {
     return res.reply || '（无回复内容）'
@@ -145,7 +150,8 @@ async function send() {
         return { name: raw.name || '', size: raw.size || 0 }
       })
       const cid = await ensureConversation()
-      const tifRaw = store.uploadFiles[0] && (store.uploadFiles[0].raw || store.uploadFiles[0])
+      const tifRaw = store.uploadFiles[0]?.raw
+      const tifFile = tifRaw instanceof File ? tifRaw : null
       const res = await parseParams({
         module: store.moduleLocked ? store.moduleKey : '',
         message: text,
@@ -155,7 +161,7 @@ async function send() {
           .slice(-8),
         files,
         conversationId: cid,
-        tifFile: store.vectorRefineEnabled ? tifRaw : null,
+        tifFile: store.vectorRefineEnabled ? tifFile : null,
         signal: abort.signal,
       })
       store.conversationId = res.conversation_id || cid
@@ -169,7 +175,9 @@ async function send() {
       ;(res.notices || []).forEach((n) => {
         store.messages.push({ role: 'system', content: `⚠ ${n}` })
       })
-      if (res.mode === 'parse') {
+      if (res.mode === 'plan') {
+        applyPlan(res) // Lead 计划循环：填待确认计划卡片（不推算法节点）
+      } else if (res.mode === 'parse') {
         applyParseResult(res)
       } else {
         clearParseResult() // 对话类回复不保留参数卡片
@@ -206,10 +214,15 @@ async function send() {
 }
 
 // 点击「停止」：断开前端请求 + 通知后端写入取消令牌（后端线程在下一检查点真正中断）
+// 执行循环（SSE）进行中时停执行循环（scope=loop，已完成子 agent 结果保留）
 function stopThinking() {
+  if (store.executing) {
+    stopExecution()
+    return
+  }
   if (!store.aiThinking || !currentAbort) return
   currentAbort.abort()
-  cancelParse({ conversationId: store.conversationId }).catch(() => {})
+  cancelParse({ conversationId: store.conversationId, scope: 'round' }).catch(() => {})
 }
 
 function confirmAndSubmit() {
@@ -276,6 +289,44 @@ function confirmAndSubmit() {
           <el-button size="small" @click="clearParseResult">清空</el-button>
         </div>
       </div>
+
+      <!-- Lead 委派计划卡片：计划循环产出，确认后进入 SSE 执行循环 -->
+      <div v-if="store.plan" class="plan-card">
+        <div class="param-title">
+          <span>委派计划</span>
+          <el-tag size="small" effect="plain" type="warning">待确认</el-tag>
+        </div>
+        <div class="plan-desc">{{ store.plan.plan }}</div>
+        <div class="plan-step" v-for="(s, i) in store.plan.steps" :key="i">
+          <span class="plan-step-idx">{{ i + 1 }}</span>
+          <span class="plan-step-body">
+            <code class="plan-agent">{{ s.agent }}</code>
+            <span class="plan-task">{{ s.task }}</span>
+          </span>
+        </div>
+        <div class="plan-actions">
+          <el-button size="small" type="primary" :disabled="store.executing" @click="approveAndExecute">
+            确认执行
+          </el-button>
+        </div>
+      </div>
+
+      <!-- Lead 执行循环进度条：SSE 事件流驱动 -->
+      <div v-if="store.execProgress.total > 0" class="exec-card">
+        <div class="exec-head">
+          <span class="exec-title">执行循环</span>
+          <span class="exec-step">{{ store.execProgress.current }}/{{ store.execProgress.total }}</span>
+        </div>
+        <el-progress
+          :percentage="Math.round(store.execProgress.total ? store.execProgress.current / store.execProgress.total * 100 : 0)"
+          :stroke-width="8"
+          :status="store.executing ? '' : 'success'"
+          class="exec-progress"
+        />
+        <div class="exec-agent" v-if="store.execProgress.agent && store.executing">
+          正在委派「{{ store.execProgress.agent }}」：{{ store.execProgress.task }}
+        </div>
+      </div>
     </div>
 
     <div class="chat-chips">
@@ -291,11 +342,11 @@ function confirmAndSubmit() {
         v-model="input"
         placeholder="描述你的检测需求，例如「分析太湖西北部叶绿素浓度」…"
         @keyup.enter="send"
-        :disabled="store.aiThinking"
+        :disabled="store.aiThinking || store.executing"
       >
         <template #append>
           <el-button
-            v-if="store.aiThinking"
+            v-if="store.aiThinking || store.executing"
             type="danger"
             plain
             @click="stopThinking"
@@ -395,6 +446,57 @@ function confirmAndSubmit() {
 .param-val { color: var(--ink); word-break: break-all; }
 .param-missing { color: var(--clay); margin: 6px 0 4px; }
 .param-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+/* Lead 委派计划卡片 */
+.plan-card {
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--ochre);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.plan-desc { color: var(--ink-2); line-height: 1.6; margin: 6px 0 8px; }
+.plan-step { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.plan-step-idx {
+  width: 18px; height: 18px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+.plan-step-body { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.plan-agent {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--pine);
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+.plan-task { color: var(--ink); word-break: break-word; }
+.plan-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+
+/* Lead 执行循环进度条 */
+.exec-card {
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--pine);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.exec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.exec-title { font-weight: 600; }
+.exec-step { font-family: var(--mono); color: var(--ink-3); }
+.exec-progress { margin-bottom: 6px; }
+.exec-agent { color: var(--ink-2); }
 
 .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0 8px; }
 .chip {

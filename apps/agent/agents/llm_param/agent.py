@@ -1,7 +1,8 @@
 """llm_param agent 主编排（原 service.py 编排部分）。
 
 流程（对应策划方案阶段一 B1）：
-  ① 先做四类意图分类（classify_intent）：参数检测 / 项目知识问答 / 直接回答 / 联网搜索；
+  ① Lead 融合首轮决策（orchestrate.lead_decide，plan §8.8 取代独立 classify_intent）：
+     一次返回四类意图（parse/kb/direct/search）+ 委派计划；
   ② parse：工具循环 select_module → lookup_region → extract_params → 参数预校验自纠错，
      附加 search_catalog / dispatch_image 影像目录工具；
   ③ kb：RAG 知识库检索（向量/关键词降级均随响应告知）→ 基于资料回答；
@@ -29,7 +30,11 @@ from ...util.context import build_context, estimate_tokens, maybe_auto_summarize
 from ...util.llm_client import LlmCancelled, chat_completion
 from ..base import BaseAgent
 from . import rag
-from .classify import classify_intent
+from .orchestrate import (
+    execute_plan,
+    generate_unified_reply,
+    lead_decide,
+)
 from .prompts import (
     _direct_prompt,
     _kb_prompt,
@@ -275,6 +280,7 @@ class LlmParamAgent(BaseAgent):
     tool_names = (
         "select_module", "lookup_region", "lookup_ref_region",
         "extract_params", "search_catalog", "dispatch_image",
+        "delegate_to_agent",
     )
 
     @property
@@ -282,31 +288,48 @@ class LlmParamAgent(BaseAgent):
         return getattr(settings, "LLM_MODEL", None)
 
     def run(self, message, history=None, module=None, files=None,
-            conversation_id=None, tif_path=None):
-        """主编排入口：意图分类 → 全持久化单路径（原 run_parse）。
+            conversation_id=None, tif_path=None, approved_plan=None):
+        """主编排入口：意图分类 → 计划循环 / 旧路径全持久化（原 run_parse）。
 
         - 每次对话 = 一个 Conversation（agent="llm_param"），会话间无上下文联系；
         - 无 conversation_id 时自动创建会话（history 参数保留签名但不再使用）；
         - tif_path：可选，TIF 原图路径，解析出粗 bbox 后触发 VLM 矢量面精修；
+        - approved_plan：可选，用户确认的委派计划（含 steps），提供后跳过计划段直接执行；
         - 分类结合既有会话上下文：识别参数修正句（以最新一轮为准），并避免把闲聊/提问误判为参数检测。
         """
         context = _classify_context(conversation_id)
-        intent, classify_notice = classify_intent(message, module, context=context)
+        # 带 approved_plan 时是「确认计划」：跳过 lead_decide（避免多余 LLM 调用），
+        # 直接走 parse 分支执行已确认的委派计划
+        if approved_plan:
+            intent, notice, decision = "parse", None, None
+        else:
+            # 融合首轮决策（plan §8.8）：一次编排调用返回 intent + 委派计划，
+            # 替代原 classify_intent（独立 64-token）+ generate_plan（计划段）
+            decision = lead_decide(message, module, context=context, tif_path=tif_path)
+            intent = decision.get("intent") or "parse"
+            notice = decision.get("notice")
         if not conversation_id:
             conversation_id = Conversation.objects.create(agent=_AGENT).id
         # 清理上一轮遗留的取消标记，避免误取消本轮请求
         cancel.clear(conversation_id, agent=_AGENT)
         return self._run_persistent(
-            conversation_id, message, module, files, intent, classify_notice, tif_path=tif_path
+            conversation_id, message, module, files, intent, notice,
+            tif_path=tif_path, decision=decision, approved_plan=approved_plan,
         )
 
     def _run_persistent(self, conversation_id, message, module, files, intent="parse",
-                        classify_notice=None, tif_path=None):
+                        classify_notice=None, tif_path=None, decision=None, approved_plan=None):
         """全持久化路径：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
 
         user 消息先落库（LLM 失败也留痕）；assistant 消息双写 content（展示文本）
         + data（结构化结果）。按意图分发 parse / kb / direct / search 四个分支，
         所有降级统一收集到 notices 随响应告知用户。
+
+        parse 分支新增计划循环（plan §8.2）：
+        - AGENT_PLAN_REQUIRE_APPROVAL=true 且无 approved_plan → 生成计划返回 awaiting_approval
+        - 带 approved_plan → 执行委派计划 + 统一回复
+        - 否 → 旧路径工具循环（兼容 AGENT_PLAN_REQUIRE_APPROVAL=false）
+
         取消：cancel_check 轮询 Redis 取消标记（用户点击「停止」写入），命中抛
         LlmCancelled 中断本轮（事务回滚，user 消息不落库——用户主动停止）。
         """
@@ -354,24 +377,109 @@ class LlmParamAgent(BaseAgent):
                 system_prompt = _system_prompt()
                 ctx = build_context(convo, system_prompt)
                 prev_module, prev_params = _last_parse_result(convo)
-                result = self._run_tool_loop(
-                    ctx["messages"], module,
-                    prev_module=prev_module, prev_params=prev_params,
-                    cancel_check=cancel_check,
-                )
-                data = dict(result)
-                # 参照矢量面精修（VLM 判断漏加/多余）+ 轻量 bbox 判断：带 TIF 原图时触发
-                if getattr(settings, "VECTOR_REFINE_ENABLED", True) and tif_path:
+
+                # ---- Lead 融合首轮决策（plan §8.8）----
+                # lead_decide 已一次性返回 {intent, plan?, steps?, awaiting_approval?}；
+                # 这里仅在 decision 声明需要确认（awaiting_approval 且未带 approved_plan 且带 TIF）时
+                # 进入待确认计划态；否则回旧路径 parse（§8.10「未确认计划不执行子 agent」）。
+                plan_returned = False
+                if (
+                    decision
+                    and decision.get("awaiting_approval")
+                    and not approved_plan
+                    and tif_path
+                ):
+                    convo.status = Conversation.Status.PLANNING
+                    convo.save(update_fields=["status", "updated_at"])
+                    data = {
+                        "mode": "plan",
+                        "plan": decision.get("plan", ""),
+                        "steps": decision.get("steps", []),
+                        "awaiting_approval": True,
+                    }
+                    text = decision.get("plan", "")
+                    plan_returned = True
+
+                if not plan_returned and approved_plan:
+                    # 执行段：按已确认计划委派子 agent（同步）
+                    convo.status = Conversation.Status.EXECUTING
+                    convo.save(update_fields=["status", "updated_at"])
+
+                    # 先跑旧路径工具循环，获取模块/参数/区域上下文
+                    result = self._run_tool_loop(
+                        ctx["messages"], module,
+                        prev_module=prev_module, prev_params=prev_params,
+                        cancel_check=cancel_check,
+                    )
+                    data = dict(result)
+
+                    # 组装委派上下文
+                    orchestrate_ctx = {
+                        "conversation_id": conversation_id,
+                        "tif_path": tif_path,
+                        "module": result.get("module"),
+                        "params": result.get("params"),
+                        "region": result.get("region"),
+                    }
                     try:
-                        data.update(_apply_vector_refinement(
-                            result, tif_path, message, cancel_check=cancel_check,
-                        ))
+                        trace = execute_plan(
+                            approved_plan.get("steps") or [],
+                            orchestrate_ctx,
+                            cancel_check=cancel_check,
+                        )
+                        data["agent_trace"] = trace["agent_trace"]
                     except LlmCancelled:
+                        convo.status = Conversation.Status.CANCELLED
+                        convo.save(update_fields=["status", "updated_at"])
                         raise
-                    except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
-                        logger.warning("vector refine 失败已跳过: %s", exc)
-                data["mode"] = "parse"
-                text = build_result_text(data, prev_params=prev_params)
+
+                    # 参照矢量面精修：如果计划中没有 vlm_vector 或 tif_path 存在，
+                    # 仍走旧路径自动精修（兼容旧行为）
+                    if getattr(settings, "VECTOR_REFINE_ENABLED", True) and tif_path:
+                        has_vector_step = any(
+                            s.get("agent") == "vlm_vector"
+                            for s in (approved_plan.get("steps") or [])
+                        )
+                        if not has_vector_step:
+                            try:
+                                data.update(_apply_vector_refinement(
+                                    result, tif_path, message, cancel_check=cancel_check,
+                                ))
+                            except LlmCancelled:
+                                convo.status = Conversation.Status.CANCELLED
+                                convo.save(update_fields=["status", "updated_at"])
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("vector refine 失败已跳过: %s", exc)
+
+                    data["mode"] = "parse"
+                    # Lead 统一回复（替代 build_result_text 模板），响应与消息 content 双写
+                    text = generate_unified_reply(
+                        data.get("agent_trace") or [], convo, cancel_check=cancel_check,
+                    )
+                    data["reply"] = text
+                    convo.status = Conversation.Status.DONE
+                    convo.save(update_fields=["status", "updated_at"])
+                elif not plan_returned:
+                    # 旧路径：无计划要求 / 无 TIF / 计划降级 时不触发计划
+                    result = self._run_tool_loop(
+                        ctx["messages"], module,
+                        prev_module=prev_module, prev_params=prev_params,
+                        cancel_check=cancel_check,
+                    )
+                    data = dict(result)
+                    # 参照矢量面精修（VLM 判断漏加/多余）+ 轻量 bbox 判断：带 TIF 原图时触发
+                    if getattr(settings, "VECTOR_REFINE_ENABLED", True) and tif_path:
+                        try:
+                            data.update(_apply_vector_refinement(
+                                result, tif_path, message, cancel_check=cancel_check,
+                            ))
+                        except LlmCancelled:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 —— 精修容错，绝不中断 parse
+                            logger.warning("vector refine 失败已跳过: %s", exc)
+                    data["mode"] = "parse"
+                    text = build_result_text(data, prev_params=prev_params)
 
             asst_msg = ConversationMessage.objects.create(
                 conversation=convo, role="assistant",
@@ -544,9 +652,10 @@ class LlmParamAgent(BaseAgent):
         return result
 
 
-def run_parse(message, history=None, module=None, files=None, conversation_id=None, tif_path=None):
+def run_parse(message, history=None, module=None, files=None, conversation_id=None,
+              tif_path=None, approved_plan=None):
     """对外入口（模块级，兼容旧调用）：委派给 llm_param agent 单例。"""
     return get_agent("llm_param").run(
         message, history=history, module=module, files=files,
-        conversation_id=conversation_id, tif_path=tif_path,
+        conversation_id=conversation_id, tif_path=tif_path, approved_plan=approved_plan,
     )

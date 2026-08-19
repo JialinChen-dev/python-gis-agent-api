@@ -1,14 +1,15 @@
-"""vlm_vector agent 子包：注册 vector_agent 单例与 5 个 vector 工具（plan §2/§4）。
+"""vlm_vector agent 子包：注册 vector_agent 单例与 6 个 vector 工具（plan §2/§4）。
 
 工具为纯机械执行（几何由 foundation.featuremask 像素检测生成，不依赖任何 agent），
 直接构造注册；`model = settings.VECTOR_REFINE_MODEL`（property 惰性读取）。
 """
 from ...tools import register_tool
 from ...tools.vector_tools import (
-    AddFeatureTool,
+    AddVectorTool,
+    DeleteVectorTool,
     FinalizePolygonTool,
     GetExtentTool,
-    RemoveFeatureTool,
+    ModifyVectorTool,
     ViewRegionTool,
 )
 from .. import register_agent
@@ -18,8 +19,9 @@ from .agent import VlmVectorAgent
 for _t in (
     GetExtentTool(),
     ViewRegionTool(),
-    AddFeatureTool(),
-    RemoveFeatureTool(),
+    AddVectorTool(),
+    DeleteVectorTool(),
+    ModifyVectorTool(),
     FinalizePolygonTool(),
 ):
     register_tool(_t)

@@ -286,7 +286,7 @@ class PlannerAgent(BaseAgent):
                 llm_out = self._llm_plan(
                     module, params, metadata, histogram, history, ref_candidates,
                     rule_params=rule_params, rule_reasons=rule_reasons,
-                    feedback=feedback, cancel_check=cancel_check,
+                    feedback=feedback, tif_path=tif_path, cancel_check=cancel_check,
                 )
                 if llm_out.get("ok"):
                     plan_params = llm_out["plan_params"]
@@ -354,7 +354,8 @@ class PlannerAgent(BaseAgent):
         }
 
     def _llm_plan(self, module, params, metadata, histogram, history, ref_candidates=None,
-                  rule_params=None, rule_reasons=None, feedback=None, cancel_check=None):
+                  rule_params=None, rule_reasons=None, feedback=None,
+                  tif_path=None, cancel_check=None):
         """LLM 升级（§9.5）：工具循环感知补充 + 输出 {params, reasons}，白名单校验后回灌。
 
         工具循环：模型可调 inspect_metadata/calc_histogram/list_historical_tasks 补充
@@ -363,7 +364,7 @@ class PlannerAgent(BaseAgent):
         """
         tools_by_name = {t.name: t for t in self._tools}
         state = {
-            "module": module, "tif_path": None, "metadata": metadata,
+            "module": module, "tif_path": tif_path, "metadata": metadata,
             "histogram": histogram, "history": history, "llm_out": None,
         }
         system_prompt = _planner_system_prompt(

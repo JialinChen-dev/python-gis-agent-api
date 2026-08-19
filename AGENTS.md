@@ -4,7 +4,7 @@
 
 - **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
 - 后端各功能实现细节见 `docs/后端功能实现详解.md`（技术栈/写法/流程），随代码演进同步维护。
-- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§8 为 Lead 双循环编排方案，§8 阶段二~三已开始实施），实施前先读该文档。
+- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 方案定稿待实施），实施前先读该文档。
 
 ## 架构
 
@@ -20,13 +20,13 @@
 
 `apps/agent/` 按 §2 目录结构拆分为三层，子智能体各自装配独立工具集、上下文按 `agent` 字段隔离：
 
-- `agents/` — 子智能体注册表（`__init__.py` 唯一事实源 `AGENTS`/`get_agent`）：`agents/base.py` BaseAgent（工具按权限装配 + 模型绑定 property + 通用工具循环 `run_tool_loop`）；两个子包 `agents/llm_param/`（LLM 参数解析，含 agent/classify/prompts/schemas/rag/validate）与 `agents/vlm_vector/`（VLM 矢量精修，含 agent/prompts）。`AppConfig.ready()` 装载子包并 `validate_registry()` 做启动 fail-fast 校验。
-- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调）经构造注入。
-- `util/` — 纯通用层：llm_client/vision/context/cancel（Redis key 带 agent 前缀 `llm:cancel:{agent}:{id}`）/summarize/precheck（原 precheck+recommend+rules+atmos 并入）。
-- `models.py` — `Conversation.agent` 字段（choices 由 `AGENTS` 注册表派生，migration 0002），上下文按 `?agent=` 过滤隔离；`bbox_refine` 复用 agent="vlm_vector" 会话。
+- `agents/` — 子智能体注册表（`__init__.py` 唯一事实源 `AGENTS`/`get_agent`）：`agents/base.py` BaseAgent（工具按权限装配 + 模型绑定 property + 通用工具循环 `run_tool_loop` + confirm_handler 挂起拦截）；两个子包 `agents/llm_param/`（LLM 参数解析，含 agent/classify/prompts/schemas/rag/validate/orchestrate——**Lead 主编排**）与 `agents/vlm_vector/`（VLM 矢量精修，含 agent/prompts）。`AppConfig.ready()` 装载子包并 `validate_registry()` 做启动 fail-fast 校验。**planner Agent（参数规划+算法执行，与 Lead 并列）方案已定稿待实施**，见规划文档 §9。
+- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `orchestrator_tools.py`（`delegate_to_agent` 委派工具 + `request_user_confirm` 通用挂起工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调/委派 executor）经构造注入。
+- `util/` — 纯通用层：llm_client（`chat_completion` 支持 `model` 覆盖参数，供编排模型）/vision/context/cancel（Redis key 带 agent 前缀 `llm:cancel:{agent}:{id}`，支持 `scope="round|loop"`）/confirm（**确认点挂起-恢复**，Redis key `llm:confirm:*`）/summarize/precheck（原 precheck+recommend+rules+atmos 并入）。
+- `models.py` — `Conversation.agent` 字段（choices 由 `AGENTS` 注册表派生，migration 0002）+ `Conversation.status` **编排状态机**（active/planning/approved/executing/done/cancelled，migration 0003），上下文按 `?agent=` 过滤隔离；`bbox_refine` 复用 agent="vlm_vector" 会话。
 - 跨智能体协作经注册表 `get_agent("vlm_vector").run(...)`，不直接 import 内部模块。
 
-分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施/正在迭代）。
+分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施，§9 planner 方案定稿待实施）。
 - `apps/services/` — L4 服务层：`<module>/` 11 个算法模块（tasks.py + algorithms/ + apps.py）、`catalog/`（影像目录，原 imagery）
 - `apps/foundation/` — L5 基础设施层：`geo/`（raster/ref_vector/geoutils/spectral/tiff_meta/featuremask）、`storage/`、`tasks/`（celery/TaskResult/execute_algorithm）、`infra/`、models.py（TaskResult）
 
@@ -55,9 +55,11 @@
   POST cleanup                       → 删除过期的 TaskResult
 ```
 
-llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api/v1/llm/cancel`
-（停止当前对话，body `conversation_id`，见「LLM 扩展：对话停止」）、
-`POST /api/v1/llm/bbox_refine`（VLM 精修重跑）、`POST /api/v1/llm/precheck`、
+llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析 + **Lead 计划循环**，见「LLM 扩展：Lead
+双循环编排」）、`POST /api/v1/llm/cancel`（停止对话，body `conversation_id` + 可选 `scope`
+`round|loop`，见「LLM 扩展：对话停止」）、`POST /api/v1/llm/bbox_refine`（VLM 精修重跑）、
+`POST /api/v1/llm/precheck`、`POST /api/v1/llm/stream`（**SSE 执行循环**，见「LLM 扩展：
+Lead 双循环编排」）、`POST /api/v1/llm/confirm`（确认点上行）、
 `/api/v1/llm/conversations`（会话 CRUD + summarize）。
 
 所有 app 使用 `DefaultRouter(trailing_slash=False)` — 注意 **没有尾部斜杠**。
@@ -68,6 +70,7 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api
 - 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
 - **`ref` 用于 file_refs 免二次上传**：前端 `store.submit()` 对预览过的大文件把 `__previewRef` 放入 `file_refs` multipart 字段提交 `process`，后端 `BaseProcessSerializer.validate_file_refs` 校验路径必须在 `MEDIA_ROOT/preview/` 目录内（防任意文件读取），`_save_files` 把 ref 落盘文件**复制进任务 uploads 目录**与 `input_files` 统一生命周期（`input_files` 与 `file_refs` 至少提供其一）
 - 预览落盘文件成功保留、失败即删；未消费的过期预览文件由 `cleanup` 端点按 `TEMP_TTL_MINUTES` 统一清理
+- **上传文件刷新恢复**（`frontend/src/store.js`）：上传后 `onFilesChanged` → `ensureUploadRefs` 对**每个**新文件自动调 preview（失败静默，无 ref 的文件照常直接上传）；`saveUploads` 把 `{name, size, ref, bounds, width, height, url}` 持久化到 localStorage（`ai_workflow_uploads`，data URL 累计超 3.5MB 预算丢弃 url 保留 ref，配额满整体降级仅存 ref）。页面载入 `restoreUploads()` 恢复文件列表（无 raw File，`__previewRef` 走 file_refs 免二次上传；`tif_file` 各取用点一律 `instanceof File` 判断，恢复条目自动跳过 VLM 精修/对话 tif_file 链路）；`resetWorkflow` 清空持久化；`submit` 遇 `file_refs` 错误提示「预览文件可能已过期，请重新上传」（预览文件 TTL 内可恢复，超 TTL 需重传）
 - **渲染真彩色波段选择（防偏蓝）**：`apps/foundation/geo/raster.py:_pick_rgb_band_idx` 决定渲染波段——前 3 波段 colorinterp 标注 R,G,B（普通照片/RGB TIF）→ 保持 1,2,3；多光谱影像按 `get_spectral_bands` 取 `[red, green, blue]`（S2/Landsat→4,3,2，GF→3,2,1），未知回退 1,2,3；拉伸为**逐波段独立 2%~98% 百分位**（`_percentile_stretch`，跨波段合并拉伸会压扁色差加重偏蓝）。任务结果 TIF→JPEG base64 渲染（`models.py` to_dict）与 `render_overlay_polygon` 底图共用同一管线；前端 `ResultViewer.vue:decodeTiff` 对 3/4 波段且无 RGB photometric 标注（t262≠2）的影像不做客户端解码（GF 按 B,G,R 存储会偏蓝），解码失败统一回退服务端缩略图
 
 ## API 约定
@@ -114,6 +117,9 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api
   → 推送系统消息「已停止本轮思考」，**不降级本地规则引擎**。
 - **后端取消令牌**（`apps/agent/util/cancel.py`，Redis 实现、跨 worker 一致）：`mark/check/clear`
   读写 `llm:cancel:{agent}:{conversation_id}`（TTL 60s，**key 带 agent 前缀防跨智能体误取消**）；
+  **scope 语义**（plan §8.5）：`mark(..., scope="round")` 停本轮（默认）、`scope="loop"` 停执行
+  循环（key 前缀 `llm:cancel:loop`，`check` 两者都查；执行循环停止后已完成子 agent 结果保留、
+  未执行的不再委派）；`/cancel` body 可选 `scope` 字段。
   `run_parse` 开头 `clear(conversation_id, agent="llm_param")` 防遗留误取消；
   **Redis 不可用时全部优雅降级**（check 恒 False，绝不阻断主链路）。
 - **检查点轮询**（`apps/agent/util/llm_client.py`）：`chat_completion`/`_chat` 支持可选
@@ -123,6 +129,52 @@ llm 模块额外端点：`POST /api/v1/llm/parse`（智能解析）、`POST /api
   摘要前再查一次（主回复完成但用户已停止 → 跳过自动摘要）。
 - **响应**：取消后视图捕获 `LlmCancelled` → 200 `{"cancelled": true, "message": "已停止"}`
   （非错误码）；被取消轮次事务回滚，user 消息不落库（用户主动停止）。
+
+## LLM 扩展：Lead 双循环编排（plan §8）
+
+**Lead（= llm_param 演进）为唯一对话出口**：保留 `run_parse` 入口与 API 兼容，通过
+`delegate_to_agent` 工具委派子 agent（vlm_vector），引入**计划循环（短请求确认）→ 执行循环
+（SSE 长连接）** 双循环模型。
+
+- **编排引擎**（`apps/agent/agents/llm_param/orchestrate.py`）：`generate_plan`（用
+  `AGENT_ORCHESTRATOR_MODEL` 生成委派计划 JSON，失败降级回退旧路径 parse）、
+  `execute_plan`（按计划步骤顺序委派、记 agent_trace、单步异常熔断不中断）、
+  `delegate_to_agent_executor`（`DelegateToAgentTool` 的注入 executor，从 AGENTS 注册表取
+  子 agent 并组装入参）、`generate_unified_reply`（Lead 生成自然语言统一回复，替代
+  `build_result_text` 模板直答，失败降级模板拼接）、`build_agents_catalog`（派生可委派目录）。
+- **计划循环**（`POST /parse` 复用）：带 `tif_file` 且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且
+  无 `approved_plan` → Lead 生成计划返回 `mode="plan"` + `awaiting_approval=true` +
+  `Conversation.status=planning`；降级（生成失败/无可委派子 agent）→ 回退旧路径 parse（不返回
+  空计划，§8.10「未确认计划不执行子 agent」）。
+- **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
+  跳过意图分类直接走 parse 分支 → 跑工具循环拿模块/参数上下文 → `execute_plan` 委派 →
+  返回 `agent_trace` + Lead 统一回复；状态 executing → done/cancelled。
+- **执行循环（阶段三 SSE）**：`POST /api/v1/llm/stream`（`stream_views.py`，
+  `StreamRequestSerializer`：`conversation_id`/`plan`/`message`/可选 `tif_file`）→ SSE 事件流：
+  `plan` / `agent_started` / `agent_finished` / `agent_confirm_request`（带 confirm_id）/
+  `agent_trace` / `done`（取消为 `cancelled`）。**实现**：执行循环跑后台线程（Thread），与
+  SSE 生成器经 `queue.Queue` 通信（confirm_handler 先入队事件再阻塞 `wait_answer`），线程结束
+  `close_old_connections()` 归还 DB 连接；TIF 临时落盘、流结束清理。事件格式
+  `data: {"event": "...", ...}\n\n`。
+- **确认协议**（plan §8.4，`util/confirm.py` + `POST /api/v1/llm/confirm`）：子 agent 调
+  `request_user_confirm` 工具 → `BaseAgent.run_tool_loop` 拦截（`confirm_handler` 钩子，不进
+  `handle_tool_calls`）→ `create_confirm` 写 Redis key `llm:confirm:{confirm_id}`（TTL=
+  `AGENT_CONFIRM_TIMEOUT`，降级内存字典）→ SSE 推 `agent_confirm_request` → 用户经
+  `POST /llm/confirm`（body `confirm_id`+`approved`+可选 `feedback`）写应答信箱 →
+  `wait_answer` 轮询拿到答复回灌子 agent 继续（approved=true 恢复；feedback 注入上下文；
+  超时按拒绝走熔断 + notice）。
+- **前端**（`frontend/src/`）：`api.js` 新增 `streamExecution`（SSE 事件流消费）、
+  `confirmPoint`、`parseParams` 支持 `approvedPlan`、`cancelParse` 支持 `scope`；
+  `store.js` 新增 Lead 编排状态（`plan`/`executing`/`execProgress`/`execTrace`/
+  `leadConfirmPending`）+ 动作（`applyPlan`/`approveAndExecute`/`handleStreamEvent`/
+  `answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue` 计划卡片（步骤列表 + 「确认执行」
+  按钮）+ 执行进度条（`execProgress` 驱动）+ 停止键停执行循环；`LeadConfirmDialog.vue`
+  确认点弹窗（question/options/反馈输入框，确认/拒绝作答）；`loadConversation` 恢复会话时
+  重建计划卡片（mode=plan 的 assistant 消息）。
+- **配置**（`config/settings.py`）：`AGENT_ORCHESTRATOR_MODEL`（默认 `LLM_MODEL`，Lead 可独立
+  模型）、`AGENT_DELEGATE_MAX_ROUNDS`（默认 3，执行循环委派轮数上限）、
+  `AGENT_PLAN_REQUIRE_APPROVAL`（默认 true）、`AGENT_CONFIRM_TIMEOUT`（默认 300）。
+- **对话停止扩展**：`/cancel` body 可选 `scope="loop"` 停执行循环（见「LLM 扩展：对话停止」）。
 
 ## LLM 扩展：参照候选字典（三层防线）
 
@@ -165,11 +217,14 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 
 - `apps/agent/agents/vlm_vector/agent.py` — **自包含「矢量面精修 skill」**，入口 `refine_vector(module, tif_path,
   ref_gdf_4326, intent_text)`：
-  VLM 看影像 + 参照面叠加渲染图（`apps/foundation/geo/raster.py:render_overlay_polygon`），判断参照面
-  是否**漏加**（实际存在但未标的目标特征面）或**多余**（误识别/无关区域），用语义工具增删——
-  `add_feature(bbox)` / `remove_feature(index)` / `finalize_polygon`。**面集由本机维护**，
-  几何由 `measure_feature_region` 像素检测生成，VLM 只回传工具调用（绝不让 VLM 回显数千坐标，
-  避免撑爆 260096 token 上限）。**强制工具**：精修模型用 `VECTOR_REFINE_MODEL`（默认
+   VLM 看影像 + 参照面叠加渲染图（`apps/foundation/geo/raster.py:render_overlay_polygon`），判断参照面
+   是否**漏加**（实际存在但未标的目标特征面）或**多余**（误识别/无关区域），用语义工具增删改——
+   `add_vector(bbox, attributes)` / `delete_vector(id)` / `modify_vector(id, geometry, attributes)`
+   （对照「矢量编辑工具契约」命名：add_vector/delete_vector/modify_vector + JSON 数组形式；
+   几何参数以 bbox 形式传入，attributes 含 class/confidence/change_type 落到 GeoJSON properties）。
+   **面集由本机维护**，几何由 `measure_feature_region` 像素检测生成，VLM 只回传工具调用
+   （绝不让 VLM 回显数千坐标，避免撑爆 260096 token 上限）；「无需修改返回空数组 []」
+   等价于调用 `finalize_polygon` 收敛。**强制工具**：精修模型用 `VECTOR_REFINE_MODEL`（默认
   `qwen3-vl-plus`，独立于预检 flash；`qwen-vl-max` 会把工具当文本返回，禁用），每轮
   `tool_choice=VECTOR_REFINE_FORCE_TOOL_CHOICE`（默认 `"required"`）必调工具，末轮改用指定
   `finalize_polygon` 的 tool_choice 兜底收敛，循环直到模型调 finalize 或耗尽

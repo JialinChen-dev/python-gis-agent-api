@@ -165,6 +165,9 @@ class LeadAgent(BaseAgent):
 
         if not getattr(settings, "WORKFLOW_ENABLED", True):
             return None
+        if not getattr(settings, "LLM_BASE_URL", ""):
+            # LLM 未配置（测试环境）：workflow 分支为 no-op，直接回退常规编排
+            return None
         catalog = workflow_catalog()
         if not catalog:
             return None

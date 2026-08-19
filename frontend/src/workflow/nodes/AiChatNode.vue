@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus'
 import config from '../../config'
 import {
   store, runActions, applyParseResult, clearParseResult,
-  applyPlan, approveAndExecute, stopExecution,
+  applyPlan, approveAndExecute, stopExecution, startWorkflowExecution,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
 } from '../../store'
@@ -179,6 +179,12 @@ async function send() {
         applyPlan(res) // Lead 计划循环：填待确认计划卡片（不推算法节点）
       } else if (res.mode === 'parse') {
         applyParseResult(res)
+      } else if (res.mode === 'workflow' && res.run_id) {
+        // WorkflowTool 流水线（前端最小配合）：识别 run_id → 自动接续 SSE 执行
+        clearParseResult()
+        store.workflowRunId = res.run_id
+        store.messages.push({ role: 'system', content: `⏳ 工作流「${res.workflow_id}」已排队，正在接续执行…` })
+        startWorkflowExecution(res.run_id)
       } else {
         clearParseResult() // 对话类回复不保留参数卡片
       }

@@ -279,6 +279,13 @@ class BaseViewSet(viewsets.GenericViewSet):
                         shutil.rmtree(d, ignore_errors=True)
                 except OSError:
                     continue
+        # WorkflowTool journal 按 WORKFLOW_JOURNAL_TTL 清理（失败不阻断任务清理）
+        try:
+            from apps.agent.workflow.journal import cleanup_expired_journals
+
+            cleanup_expired_journals()
+        except Exception:  # noqa: BLE001 —— journal 清理失败不影响 cleanup 主流程
+            logger.warning("workflow journal 清理失败", exc_info=True)
         return Response({"deleted": deleted_count})
 
     def _save_files(self, files, task_id, file_refs=None):

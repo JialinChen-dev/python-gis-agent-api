@@ -138,6 +138,8 @@ export const store = reactive({
   // ---- Lead 双循环编排（plan §8：计划循环 + 执行循环）----
   // 待确认委派计划（parse 响应 mode=plan 时填充；确认后进入 SSE 执行循环）
   plan: null,
+  // WorkflowTool 流水线运行号（assistant 消息 mode=workflow 时填充，前端自动接续 /stream）
+  workflowRunId: null,
   // 执行循环进行中（SSE /stream 长连接）
   executing: false,
   execAbort: null,
@@ -260,6 +262,12 @@ export function applyPlan(res) {
 // handleStreamEvent：处理 SSE /stream 事件流（进度 / 轨迹 / 确认点 / 完成）
 export function handleStreamEvent(ev) {
   switch (ev.event) {
+    case 'workflow_started':
+      // WorkflowTool 流水线启动（首事件）：以节点数为进度总量
+      store.workflowRunId = ev.run_id || store.workflowRunId
+      store.execProgress = { current: 0, total: (ev.steps || []).length, agent: '', task: '' }
+      store.messages.push({ role: 'system', content: `▶ 工作流「${ev.workflow_id}」已启动（${(ev.steps || []).length} 个步骤）` })
+      break
     case 'agent_started':
       store.execProgress = {
         current: store.execProgress.current + 1,
@@ -289,6 +297,7 @@ export function handleStreamEvent(ev) {
       break
     case 'done':
       store.executing = false
+      store.workflowRunId = null
       store.execProgress = { ...store.execProgress, current: store.execProgress.total }
       if (ev.agent_trace) store.execTrace = ev.agent_trace
       store.messages.push({ role: 'system', content: '🏁 执行循环完成' })
@@ -346,6 +355,40 @@ export function stopExecution() {
   cancelParse({ conversationId: store.conversationId, scope: 'loop' }).catch(() => {})
 }
 
+// startWorkflowExecution：WorkflowTool 流水线执行（前端最小配合）。
+// assistant 消息 data 含 run_id（mode=workflow）时自动调用——复用现有 SSE 消费
+// （/stream 带 workflow_run_id，事件流复用 handleStreamEvent，进度条零改动）。
+export async function startWorkflowExecution(runId) {
+  if (!runId || store.executing) return
+  const cid = store.conversationId
+  if (!cid) return
+  const abort = new AbortController()
+  store.execAbort = abort
+  store.executing = true
+  store.execTrace = []
+  store.execProgress = { current: 0, total: 0, agent: '', task: '' }
+  const tifRaw = store.uploadFiles[0]?.raw
+  const tifFile = tifRaw instanceof File ? tifRaw : null
+  try {
+    await streamExecution({
+      conversationId: cid,
+      workflowRunId: runId,
+      tifFile: store.vectorRefineEnabled ? tifFile : null,
+      signal: abort.signal,
+      onEvent: handleStreamEvent,
+    })
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      store.messages.push({ role: 'system', content: '⊘ 已停止工作流执行' })
+    } else {
+      store.messages.push({ role: 'system', content: `⚠ 工作流执行失败：${e.message}` })
+    }
+  } finally {
+    store.executing = false
+    store.execAbort = null
+  }
+}
+
 // 确认点作答：POST /llm/confirm 写入应答信箱，SSE 侧 wait_answer 拿到后恢复子 agent
 export async function answerLeadConfirm(approved, feedback) {
   const p = store.leadConfirmPending
@@ -390,13 +433,23 @@ export async function loadConversation(id) {
     return { role: 'user', content: m.content }
   })
   if (msgs.length) store.messages = msgs
-  // 重建参数卡片 / 委派计划卡片：取最后一条 assistant 消息（mode=parse 或 mode=plan）
+  // 重建参数卡片 / 委派计划卡片 / WorkflowTool 运行：取最后一条 assistant 消息
   store.parseResult = null
   store.plan = null
+  store.workflowRunId = null
   for (let i = msgs.length - 1; i >= 0; i--) {
     const d = msgs[i]._data
     if (d?.mode === 'plan' && d.steps) {
       store.plan = { plan: d.plan, steps: d.steps, awaiting_approval: d.awaiting_approval }
+      break
+    }
+    if (d?.mode === 'workflow' && d.run_id) {
+      // WorkflowTool（跨刷新恢复）：记录 run_id；执行可经对话继续（resume_workflow）或查询进度
+      store.workflowRunId = d.run_id
+      store.messages.push({
+        role: 'system',
+        content: `检测到工作流运行 ${d.run_id}（${d.workflow_id}）。如需继续执行或查询进度，请在对话中说明。`,
+      })
       break
     }
     if (d?.module) {
@@ -417,6 +470,7 @@ export async function startNewConversation() {
   store.summaryTriggered = false
   store.parseResult = null
   store.plan = null
+  store.workflowRunId = null
   store.executing = false
   store.execAbort = null
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }

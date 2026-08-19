@@ -119,11 +119,13 @@ export function cancelParse({ conversationId, scope = 'round' }) {
 // ---- Lead 执行循环（SSE）----
 // POST /api/v1/llm/stream：按已确认计划连续委派子 agent，返回 SSE 事件流
 // 事件：plan / agent_started / agent_finished / agent_confirm_request / agent_trace / done
+// workflowRunId：WorkflowTool 模式（可选）——提供时后端走流水线执行（事件含 workflow_started）
 // onEvent：每收到一个事件回调 {event, ...payload}；signal 用于「停止」中止
-export async function streamExecution({ conversationId, plan, message, tifFile, signal, onEvent }) {
+export async function streamExecution({ conversationId, plan, workflowRunId, message, tifFile, signal, onEvent }) {
   const form = new FormData()
   form.append('conversation_id', String(conversationId))
-  form.append('plan', JSON.stringify(plan))
+  if (plan) form.append('plan', JSON.stringify(plan))
+  if (workflowRunId) form.append('workflow_run_id', workflowRunId)
   if (message) form.append('message', message)
   if (tifFile) form.append('tif_file', tifFile)
   const res = await fetch('/api/v1/llm/stream', { method: 'POST', body: form, signal })

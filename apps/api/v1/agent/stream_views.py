@@ -35,6 +35,13 @@ from apps.agent.models import Conversation
 from apps.agent.util import cancel, execstate
 from apps.agent.util.confirm import answer_confirm, create_confirm, wait_answer
 from apps.agent.util.llm_client import LlmCancelled
+from apps.agent.workflow import (
+    get_workflow,
+    journal as wf_journal,
+    resume as wf_resume,
+    runtime as wf_runtime,
+    states as wf_states,
+)
 
 from .serializers import (
     ConfirmRequestSerializer,
@@ -44,6 +51,8 @@ from .serializers import (
 logger = logging.getLogger(__name__)
 
 _AGENT = "llm_param"
+# WorkflowTool 模式固定以 lead 为执行归属（cancel/execstate/journal 键）
+_WF_AGENT = "lead"
 
 
 def _sse(event, data) -> str:
@@ -64,23 +73,40 @@ class StreamViewSet(viewsets.ViewSet):
         data = serializer.validated_data
 
         conversation_id = data["conversation_id"]
-        plan_steps = (data.get("plan") or {}).get("steps") or []
         message = data.get("message") or ""
         tif_file = data.get("tif_file")
+        workflow_run_id = data.get("workflow_run_id")
+        is_workflow = bool(workflow_run_id)
 
         try:
-            convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+            # 按 pk 取会话（Lead 已收养为 agent=lead，勿再按 llm_param 过滤）
+            convo = Conversation.objects.get(pk=conversation_id)
         except Conversation.DoesNotExist:
             return Response(
                 {"error": "会话不存在", "status_code": status.HTTP_404_NOT_FOUND},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # 步骤数受 AGENT_DELEGATE_MAX_ROUNDS 截断，与执行循环保持同一 index 空间（游标对位）
-        steps = list(plan_steps)[:getattr(settings, "AGENT_DELEGATE_MAX_ROUNDS", 3)]
+        if is_workflow:
+            # WorkflowTool 模式：journal 校验（会话一致防串用）+ workflow 编译产物
+            wf_state, workflow = wf_resume.load_for_resume(workflow_run_id, conversation_id)
+            if workflow is None:
+                return Response(
+                    {"error": "工作流运行不存在或会话不一致",
+                     "status_code": status.HTTP_404_NOT_FOUND},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            run_agent = _WF_AGENT
+            steps = [_node_id(n) for n in workflow["nodes"]]
+        else:
+            run_agent = _AGENT
+            workflow = None
+            plan_steps = (data.get("plan") or {}).get("steps") or []
+            # 步骤数受 AGENT_DELEGATE_MAX_ROUNDS 截断，与执行循环保持同一 index 空间（游标对位）
+            steps = list(plan_steps)[:getattr(settings, "AGENT_DELEGATE_MAX_ROUNDS", 3)]
 
         # 跨会话执行游标：同会话已有 active 执行 → 409 防重；断开（stale/终态）→ 接管恢复进度
-        begin = execstate.begin_exec(conversation_id, _AGENT, steps)
+        begin = execstate.begin_exec(conversation_id, run_agent, steps)
         if begin["status"] == "busy":
             return Response(
                 {"error": "该会话正在执行中，请稍后再试", "status_code": status.HTTP_409_CONFLICT},
@@ -103,17 +129,22 @@ class StreamViewSet(viewsets.ViewSet):
         prev_module, prev_params = _last_parse_result(convo)
 
         # 清理历史取消标记，避免上一轮遗留影响本轮执行循环
-        cancel.clear(conversation_id, agent=_AGENT)
+        cancel.clear(conversation_id, agent=run_agent)
 
         def event_stream():
             outbox = queue.Queue()
 
             def run_execution():
                 try:
-                    _run_loop(
-                        conversation_id, steps, message, tif_path,
-                        prev_module, prev_params, outbox,
-                    )
+                    if is_workflow:
+                        _run_workflow_loop(
+                            conversation_id, workflow_run_id, tif_path, outbox,
+                        )
+                    else:
+                        _run_loop(
+                            conversation_id, steps, message, tif_path,
+                            prev_module, prev_params, outbox,
+                        )
                 except LlmCancelled:
                     _mark_cancelled(conversation_id)
                     outbox.put(("cancelled", {
@@ -152,11 +183,136 @@ class StreamViewSet(viewsets.ViewSet):
 
 def _mark_cancelled(conversation_id):
     try:
-        convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+        convo = Conversation.objects.get(pk=conversation_id)
         convo.status = Conversation.Status.CANCELLED
         convo.save(update_fields=["status", "updated_at"])
     except Conversation.DoesNotExist:  # noqa: BLE001
         pass
+
+
+def _node_id(node) -> str:
+    """编译产物节点 id（dataclass 或 dict 兼容）。"""
+    return getattr(node, "id", None) if not isinstance(node, dict) else node.get("id")
+
+
+def _run_workflow_loop(conversation_id, run_id, tif_path, outbox):
+    """WorkflowTool 模式执行循环（后台线程）：journal + 链式执行 + SSE 事件。
+
+    （docs/WorkflowTool工作流工具方案.md §5 ③-⑦）复用现有 outbox / confirm_factory /
+    execstate 结构，执行载体为代码层 `runtime.run_workflow`：
+
+    - 事件：workflow_started（首事件，带 run_id/steps 数）→ agent_started /
+      agent_finished（payload 扩展 cache_hit）/ agent_trace → done（含 workflow_summary）；
+    - 断连重连：begin_exec 接管（stale/终态）+ journal steps 作 resume_steps
+      （同 id+hash 且结果在 → 缓存复用，未改步骤不发子 agent）；
+    - 取消：每步 cancel.check（round+loop）；LlmCancelled → journal/游标落 cancelled
+      后上抛（外层转 cancelled 事件，不被熔断吞掉）；
+    - 单步异常熔断降级（status=degraded 记 trace + degradations），继续后续步骤。
+    """
+    agent = _WF_AGENT
+    cancel_check = lambda: cancel.check(conversation_id, agent=agent)  # noqa: E731
+
+    state = wf_journal.read_state(run_id)
+    workflow = get_workflow(state.get("workflow_id")) if state else None
+    if state is None or workflow is None:
+        outbox.put(("error", {"message": f"工作流运行 {run_id} 不存在或已过期"}))
+        return
+
+    convo = Conversation.objects.get(pk=conversation_id)
+    convo.status = Conversation.Status.EXECUTING
+    convo.save(update_fields=["status", "updated_at"])
+
+    state["status"] = wf_states.RUNNING
+    wf_journal.write_state(run_id, state)
+    steps_ids = [_node_id(n) for n in workflow["nodes"]]
+    outbox.put(("workflow_started", {
+        "run_id": run_id,
+        "workflow_id": workflow["id"],
+        "conversation_id": conversation_id,
+        "steps": steps_ids,
+    }))
+
+    # resume 素材：journal 已完成步骤（哈希缓存判定）+ execstate 挂起确认（续等原 confirm_id）
+    resume_steps = [
+        s for s in (state.get("steps") or [])
+        if s.get("status") in ("done", "ok", wf_states.DONE)
+    ]
+    exec_state = execstate.get_exec(conversation_id, agent) or {}
+    pending = exec_state.get("pending_confirm") or {}
+    resume_step, resume_id = pending.get("step_index"), pending.get("confirm_id")
+
+    def event_sink(ev, payload):
+        """SSE 事件写 outbox；同步推进执行游标（trace/mark_done）。"""
+        outbox.put((ev, payload))
+        if ev == "agent_finished":
+            execstate.mark_done(conversation_id, agent, payload.get("index"))
+        elif ev == "agent_trace":
+            execstate.append_trace(conversation_id, agent, payload.get("index"), payload)
+
+    def confirm_factory(agent_name, step_id):
+        """每节点独立确认点（复用 confirm.py 挂起-恢复 + journal 冗余持久化）。"""
+        def handler(question, options):
+            confirm_id = resume_id if (step_id == resume_step and resume_id) else None
+            if confirm_id is None:
+                confirm_id = create_confirm(conversation_id, agent_name, question, options)
+            execstate.set_pending_confirm(conversation_id, agent, confirm_id, step_id)
+            wf_journal.set_pending_confirm(run_id, confirm_id, step_id)
+            outbox.put(("agent_confirm_request", {
+                "confirm_id": confirm_id,
+                "agent": agent_name,
+                "question": question,
+                "options": options,
+            }))
+            answer = wait_answer(
+                confirm_id, cancel_check=cancel_check,
+                on_poll=lambda: execstate.touch_exec(conversation_id, agent),
+            )
+            execstate.clear_pending_confirm(conversation_id, agent)
+            wf_journal.clear_pending_confirm(run_id)
+            return {"ok": bool(answer.get("approved")), "feedback": answer.get("feedback")}
+        return handler
+
+    try:
+        out = wf_runtime.run_workflow(
+            workflow, run_id, conversation_id, state.get("inputs") or {},
+            ctx={"tif_path": tif_path},
+            event_sink=event_sink,
+            confirm_factory=confirm_factory,
+            cancel_check=cancel_check,
+            resume_steps=resume_steps,
+        )
+    except LlmCancelled:
+        wf_journal.mark_terminal(run_id, wf_states.CANCELLED)
+        execstate.finish_exec(conversation_id, agent, "cancelled")
+        raise
+    except Exception:  # noqa: BLE001 —— 工作流级异常：journal/游标落 failed 后上抛
+        logger.exception("workflow 执行异常（run=%s）", run_id)
+        wf_journal.mark_terminal(run_id, wf_states.FAILED)
+        execstate.finish_exec(conversation_id, agent, "error")
+        raise
+
+    # 终态：journal summary（审计/query_workflow）+ 会话 done + 游标 done + done 事件
+    final_state = wf_journal.read_state(run_id) or {}
+    final_state["status"] = wf_states.DONE
+    final_state["summary"] = {
+        "workflow_id": workflow["id"],
+        "steps": [
+            {"id": t.get("node"), "status": t.get("status"),
+             "cache_hit": bool(t.get("cache_hit"))}
+            for t in out["agent_trace"]
+        ],
+    }
+    wf_journal.write_state(run_id, final_state)
+
+    convo.status = Conversation.Status.DONE
+    convo.save(update_fields=["status", "updated_at"])
+    execstate.finish_exec(conversation_id, agent, "done")
+    outbox.put(("done", {
+        "conversation_id": conversation_id,
+        "agent_trace": out["agent_trace"],
+        "degradations": out["degradations"] or [],
+        "workflow_summary": final_state["summary"],
+    }))
 
 
 def _establish_context(convo, plan_steps, cancel_check):
@@ -206,7 +362,8 @@ def _run_loop(conversation_id, steps, message, tif_path,
     """
     cancel_check = lambda: cancel.check(conversation_id, agent=_AGENT)  # noqa: E731
 
-    convo = Conversation.objects.get(pk=conversation_id, agent=_AGENT)
+    # Lead 已收养会话为 agent=lead：按 pk 取（勿再按 llm_param 过滤，否则计划确认流 404）
+    convo = Conversation.objects.get(pk=conversation_id)
     convo.status = Conversation.Status.EXECUTING
     convo.save(update_fields=["status", "updated_at"])
 

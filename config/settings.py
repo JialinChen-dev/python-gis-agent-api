@@ -292,6 +292,20 @@ LEAD_PARAM_MAX_RETRY = int(os.environ.get("LEAD_PARAM_MAX_RETRY", "2"))
 LEAD_HTTP_TIMEOUT = int(os.environ.get("LEAD_HTTP_TIMEOUT", "30"))
 LEAD_HTTP_MAX_SIZE = int(os.environ.get("LEAD_HTTP_MAX_SIZE", str(1024 * 1024)))
 
+# === WorkflowTool 工作流工具（docs/WorkflowTool工作流工具方案.md）===
+# 总开关：false 时 Lead 不进入 workflow 分支（对话全走常规编排，工具仍注册但不可达）
+WORKFLOW_ENABLED = os.environ.get("WORKFLOW_ENABLED", "true").lower() in ("1", "true", "yes")
+# journal 根目录（默认 MEDIA_ROOT/workflow_journals；run_id=uuid4 hex 子目录防路径遍历）
+WORKFLOW_JOURNAL_ROOT = os.environ.get(
+    "WORKFLOW_JOURNAL_ROOT", str(Path(MEDIA_ROOT) / "workflow_journals"),
+)
+# journal 保留时长（秒）：挂靠现有 cleanup 端点统一清理，默认 7 天
+WORKFLOW_JOURNAL_TTL = int(os.environ.get("WORKFLOW_JOURNAL_TTL", "604800"))
+# 步骤哈希缓存总开关：resume 时未改步骤直接复用 journal 结果（false = 每次全量重跑）
+WORKFLOW_CACHE_ENABLED = os.environ.get("WORKFLOW_CACHE_ENABLED", "true").lower() in ("1", "true", "yes")
+# Lead workflow 分支工具循环轮数上限（start/query/resume 交互）
+WORKFLOW_MAX_STEPS = int(os.environ.get("WORKFLOW_MAX_STEPS", "2"))
+
 # === planner Agent：参数规划 + 算法执行（plan §9，阶段五）===
 # 总开关：false 时 planner 不注册进 AGENTS（Lead 无法委派，走旧链路）
 PLANNER_ENABLED = os.environ.get("PLANNER_ENABLED", "true").lower() in ("1", "true", "yes")

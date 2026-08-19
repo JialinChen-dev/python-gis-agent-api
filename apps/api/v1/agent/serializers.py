@@ -233,13 +233,22 @@ class StreamRequestSerializer(serializers.Serializer):
 
     plan 为已确认的委派计划（含 steps 列表）；tif_file 可选上传（vlm_vector
     步骤需要 TIF 像素时）；message 为用户原始需求（作为 vlm_vector intent_text）。
+
+    **WorkflowTool 模式（docs/WorkflowTool工作流工具方案.md §5）**：提供可选
+    `workflow_run_id` 时走 workflow 模式（忽略 plan）——执行代码层编排的流水线
+    （journal 持久化 + 步骤哈希缓存），事件流新增 workflow_started。
     """
 
     conversation_id = serializers.IntegerField(
-        help_text="会话 ID（agent=llm_param）",
+        help_text="会话 ID（agent=lead；workflow 模式复用同一会话）",
     )
     plan = serializers.JSONField(
-        help_text='用户确认的委派计划：{"plan": str, "steps": [{"agent", "task", "inputs"}]}',
+        required=False, allow_null=True,
+        help_text='已确认的委派计划：{"plan": str, "steps": [{"agent", "task", "inputs"}]}（workflow 模式忽略）',
+    )
+    workflow_run_id = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="可选：WorkflowTool 工作流运行 ID（start_workflow 返回；提供时走 workflow 模式，忽略 plan）",
     )
     message = serializers.CharField(
         required=False, allow_blank=True, default="",
@@ -254,9 +263,19 @@ class StreamRequestSerializer(serializers.Serializer):
     max_upload_size_mb = 2048
 
     def validate_plan(self, value):
+        if value is None:
+            return None
         if not isinstance(value, dict) or not isinstance(value.get("steps"), list):
             raise serializers.ValidationError('plan 需为 {"steps": [{"agent","task","inputs"}]}')
         return value
+
+    def validate_workflow_run_id(self, value):
+        # run_id 必须是 uuid4 hex（与 journal._run_dir 的防路径遍历校验一致）
+        if value and not (
+            len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+        ):
+            raise serializers.ValidationError("workflow_run_id 非法")
+        return value or None
 
     def validate_tif_file(self, value):
         if value is None:

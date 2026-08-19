@@ -1,4 +1,4 @@
-﻿import os
+import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -279,6 +279,14 @@ AGENT_EXEC_TTL = int(os.environ.get("AGENT_EXEC_TTL", "30"))
 AGENT_EXEC_HEARTBEAT = int(os.environ.get("AGENT_EXEC_HEARTBEAT", "10"))
 # 判死阈值（秒）：heartbeat 距今超过此值视为 stale，begin_exec 允许接管（含进程重启后半死游标）
 AGENT_EXEC_STALE_SECONDS = int(os.environ.get("AGENT_EXEC_STALE_SECONDS", "60"))
+
+# === planner Agent：参数规划 + 算法执行（plan §9，阶段五）===
+# 总开关：false 时 planner 不注册进 AGENTS（Lead 无法委派，走旧链路）
+PLANNER_ENABLED = os.environ.get("PLANNER_ENABLED", "true").lower() in ("1", "true", "yes")
+# 规划决策模型（L0 规则未命中/参数耦合/历史权衡时升级调用）；未设时回退 LLM_MODEL
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "") or LLM_MODEL
+# LLM 升级触发阈值：历史样本数达到该值且规则与历史冲突时才需 LLM 权衡（§9.5 触发③）
+PLANNER_MIN_HISTORY = int(os.environ.get("PLANNER_MIN_HISTORY", "5"))
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

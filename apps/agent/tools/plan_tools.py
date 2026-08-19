@@ -1,0 +1,221 @@
+"""planner agent 专用工具集（plan §9.4）：感知 + 执行，仅 planner 可装配。
+
+- `inspect_metadata`：读 TIF 元数据（复用 foundation.geo.tiff_meta.read_tif_metadata）；
+- `calc_histogram`：影像直方图统计（foundation.geo.histogram.calc_histogram，降采样 ~1s）；
+- `list_historical_tasks`：查同模块历史任务参数（TaskResult，MySQL），供规则/LLM 推断
+  min_polygon/algo 等参数分布（众数统计在 planner 侧 rules.py 完成，本工具保持机械执行）；
+- `execute_algorithm`：**execute 权限，仅 planner**——创建 TaskResult + 复制 TIF + bbox
+  规整 + 入队 `execute_algorithm`（复用 foundation.tasks.task_factory.create_task_and_enqueue，
+  与 process 端点同公共函数）。plan_params 白名单过滤由 planner agent 侧完成（依赖
+  agents/planner/rules.py，本文件禁止反向依赖 agents/，故不在此校验白名单）。
+
+分层规则（plan §2）：`tools/` 可调 `util/`、`apps/foundation/`，禁止反向依赖 `agents/`。
+tif_path 等敏感路径一律从 ctx 取（LLM 不需知道服务器路径）。
+"""
+import logging
+
+from django.conf import settings
+
+from apps.foundation.geo.histogram import calc_histogram
+from apps.foundation.geo.tiff_meta import read_tif_metadata
+
+from .base import Tool
+
+logger = logging.getLogger(__name__)
+
+
+def _ctx_tif_path(ctx):
+    """取上下文中的 TIF 路径（LLM 不传路径，由执行上下文注入）。"""
+    return (ctx or {}).get("tif_path") or None
+
+
+def _ctx_module(ctx):
+    """取上下文中的模块 key。"""
+    return (ctx or {}).get("module") or None
+
+
+class InspectMetadataTool(Tool):
+    """读 TIF 元数据（SENSOR/日期/太阳天顶角/波段数/范围），供 planner 感知影像。"""
+
+    name = "inspect_metadata"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "读取当前 TIF 影像的元数据：传感器/采集日期/太阳天顶角/波段数/"
+                "地理范围/波段映射等，供参数规划决策参考。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        tif_path = _ctx_tif_path(ctx)
+        if not tif_path:
+            return {"error": "当前没有可感知的 TIF 影像（未上传或已清理）"}
+        meta = read_tif_metadata(str(tif_path))
+        if meta is None:
+            return {"error": "无法读取影像元数据"}
+        # 只透出规划相关字段（防服务器路径/敏感 tag 外泄）
+        return {
+            "filename": meta.get("filename"),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "count": meta.get("count"),
+            "dtype": meta.get("dtype"),
+            "crs": meta.get("crs"),
+            "bounds_4326": meta.get("bounds_4326"),
+            "sensor": meta.get("sensor"),
+            "solar_zenith": meta.get("solar_zenith"),
+            "tags": meta.get("tags") or {},
+        }
+
+
+class CalcHistogramTool(Tool):
+    """影像直方图统计（浑浊度分布线索，水域破碎度推断用，~1s 内）。"""
+
+    name = "calc_histogram"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "对当前 TIF 影像做降采样直方图统计（各波段 min/max/mean/std/分布），"
+                "用于推断水体浑浊度分布与水系破碎度（均质 vs 破碎），辅助 min_polygon 等参数决策。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        tif_path = _ctx_tif_path(ctx)
+        if not tif_path:
+            return {"error": "当前没有可感知的 TIF 影像（未上传或已清理）"}
+        result = calc_histogram(str(tif_path))
+        if result is None:
+            return {"error": "无法计算影像直方图"}
+        return result
+
+
+class ListHistoricalTasksTool(Tool):
+    """查同模块历史任务参数（TaskResult，MySQL），供规则/LLM 推断参数分布。"""
+
+    name = "list_historical_tasks"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "查询本模块最近的历史任务参数（含 min_polygon/algo 等可规划字段），"
+                "用于统计常见取值（众数）作为参数规划参考。返回最近 N 条任务的参数列表。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "module": {
+                        "type": "string",
+                        "description": "算法模块 key（缺省取当前上下文模块）",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数，默认 10，最大 50",
+                    },
+                },
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        module = args.get("module") or _ctx_module(ctx)
+        if not module:
+            return {"error": "未指定模块，无法查询历史任务"}
+        limit = args.get("limit") or 10
+        try:
+            limit = max(1, min(int(limit), 50))
+        except (TypeError, ValueError):
+            limit = 10
+        from apps.foundation.models import TaskResult
+
+        try:
+            recent = list(
+                TaskResult.objects.filter(module=module)
+                .order_by("-id")[:limit]
+                .values_list("params", flat=True)
+            )
+        except Exception:  # noqa: BLE001 —— 历史查询失败不阻断规划
+            logger.warning("list_historical_tasks 查询失败（模块 %s）", module, exc_info=True)
+            return {"error": "历史任务查询失败（数据库暂不可用）"}
+        return {
+            "module": module,
+            "count": len(recent),
+            "recent_params": [
+                p if isinstance(p, dict) else {} for p in recent
+            ],
+        }
+
+
+class ExecuteAlgorithmTool(Tool):
+    """把规划参数注入请求体，创建算法任务并入队执行（execute 权限，仅 planner）。"""
+
+    name = "execute_algorithm"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "把（已合并的）算法请求参数创建为后台任务执行：复制输入 TIF 落盘、"
+                "规整 bbox、入队算法任务，返回 task_id。执行记录进 agent_trace/stage_log。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "module": {
+                        "type": "string",
+                        "description": "算法模块 key",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "算法请求参数（含规划值与 LLM 提取值合并后的完整参数）",
+                    },
+                },
+                "required": ["module", "params"],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        from apps.foundation.tasks.task_factory import create_task_and_enqueue
+
+        module = args.get("module") or _ctx_module(ctx)
+        params = args.get("params") if isinstance(args.get("params"), dict) else {}
+        tif_path = _ctx_tif_path(ctx)
+        if not module:
+            return {"error": "未指定模块，无法执行算法"}
+        # 无输入影像（精修开关关闭/恢复条目无 raw File）：拒绝执行并提示，绝不空跑
+        if not tif_path:
+            return {"error": "缺少输入影像（TIF），无法执行算法，请先上传影像"}
+        try:
+            task_id = create_task_and_enqueue(
+                module_name=module,
+                params=params,
+                input_files=[str(tif_path)],
+                file_refs=None,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 建任务失败返回 error，由 Lead 统一回复
+            logger.warning("execute_algorithm 建任务失败（模块 %s）: %s", module, exc, exc_info=True)
+            return {"error": f"创建算法任务失败：{exc}"}
+        return {"task_id": task_id, "status": "pending", "module": module}

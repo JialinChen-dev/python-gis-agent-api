@@ -174,8 +174,13 @@ def _lead_plan_system_prompt(agents_catalog):
         "1. 分析用户需求，确定需要哪些子智能体参与，以及执行顺序；\n"
         "2. 每个子智能体需要明确的输入（模块/区域/文件路径等），从上下文或用户消息中提取；\n"
         "3. 如果涉及参照矢量面精修（遥感影像分析），委派 vlm_vector；\n"
-        "4. 如果只是参数解析（无影像），不需要委派子智能体，steps 为空数组；\n"
-        "5. 输出纯 JSON，格式：\n"
+        "4. 如果涉及影像驱动参数规划（如 min_polygon/algo/red_band/nir_band 等，"
+        "需感知影像元数据/直方图/历史任务），委派 planner，并生成两个连续步骤：\n"
+        '   - 步骤 A：{"agent": "planner", "task": "AI 参数规划", "inputs": {"module": "<模块>", "instruction": "plan"}}\n'
+        '   - 步骤 B：{"agent": "planner", "task": "执行算法任务", "inputs": {"module": "<模块>", "instruction": "execute"}}\n'
+        "   （步骤 B 依赖步骤 A 的规划结果，planner 内部按会话传递，两步都要有）；\n"
+        "5. 如果只是参数解析（无影像、无需规划），不需要委派子智能体，steps 为空数组；\n"
+        "6. 输出纯 JSON，格式：\n"
         '{"plan": "一句话计划描述", "steps": [{"agent": "子智能体名", "task": "任务简述", "inputs": {}}]}\n'
         "只输出 JSON，不要输出其他文字。"
     )

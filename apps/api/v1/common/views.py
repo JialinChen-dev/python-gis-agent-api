@@ -1,4 +1,4 @@
-﻿import logging
+import logging
 import shutil
 from pathlib import Path
 from django.conf import settings
@@ -11,21 +11,21 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import MultiPartParser, FormParser
 
 from apps.foundation.models import TaskResult
+from apps.foundation.tasks.task_factory import (
+    coerce_bbox,
+    create_task_and_enqueue,
+    init_task_stage,
+    resolve_effective_bbox,
+    save_input_files,
+)
 from .serializers import sanitize_filename
 
 logger = logging.getLogger(__name__)
 
 
 def _init_task_stage(task):
-    """任务创建时初始化阶段事件（工作流阶段展示用）。"""
-    task.stage = "queued"
-    task.progress = 0
-    task.stage_log = [{
-        "ts": timezone.now().isoformat(),
-        "stage": "queued",
-        "progress": 0,
-        "message": "任务已提交",
-    }]
+    """任务创建时初始化阶段事件（委托 foundation.task_factory，模块 views 兼容入口）。"""
+    init_task_stage(task)
 
 
 class BaseViewSet(viewsets.GenericViewSet):
@@ -45,8 +45,6 @@ class BaseViewSet(viewsets.GenericViewSet):
 
     @action(detail=False, methods=["post"])
     def process(self, request):
-        import logging
-        logger = logging.getLogger(__name__)
         logger.info(
             "process(%s) FILES=%s POST=%s",
             self.get_module_name(),
@@ -56,39 +54,19 @@ class BaseViewSet(viewsets.GenericViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        task = TaskResult.objects.create(
-            module=self.get_module_name(),
-            status=TaskResult.Status.PENDING,
-            params={k: v for k, v in serializer.validated_data.items() if k not in ("input_files", "file_refs")},
+        params = {
+            k: v for k, v in serializer.validated_data.items()
+            if k not in ("input_files", "file_refs")
+        }
+        task_id = create_task_and_enqueue(
+            module_name=self.get_module_name(),
+            params=params,
+            input_files=serializer.validated_data.get("input_files") or [],
+            file_refs=serializer.validated_data.get("file_refs") or [],
         )
-        _init_task_stage(task)
-        task.save(update_fields=["stage", "progress", "stage_log"])
-
-        saved_files = self._save_files(
-            serializer.validated_data.get("input_files") or [],
-            task.id,
-            serializer.validated_data.get("file_refs") or [],
-        )
-        task.input_files = saved_files
-        task.save(update_fields=["input_files"])
-
-        task = self._resolve_effective_bbox(task, saved_files)
-
-        try:
-            from apps.foundation.tasks.execute import execute_algorithm
-            execute_algorithm.delay(
-                module_name=self.get_module_name(),
-                task_id=task.id,
-                input_files=saved_files,
-                params=task.params,
-            )
-        except Exception:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.exception(f"Failed to enqueue task {task.id}")
 
         return Response({
-            "task_id": task.id,
+            "task_id": task_id,
             "status": "pending",
             "message": "任务已提交",
         }, status=status.HTTP_202_ACCEPTED)
@@ -203,66 +181,19 @@ class BaseViewSet(viewsets.GenericViewSet):
         return Response({"deleted": deleted_count})
 
     def _save_files(self, files, task_id, file_refs=None):
-        """上传文件 + preview 落盘 ref 统一保存到任务 uploads 目录，返回落盘路径列表。
+        """上传文件 + preview 落盘 ref 统一保存到任务 uploads 目录（委托 foundation）。
 
         file_refs 为服务端 MEDIA_ROOT/preview/ 下已落盘路径（serializer 已做目录安全校验），
         复制进任务目录使其与 input_files 统一生命周期；旧 preview 文件仍由 cleanup TTL 清理。
+        兼容模块 views 的实例方法调用。
         """
-        saved = []
-        upload_dir = Path(settings.MEDIA_ROOT) / "uploads" / str(task_id)
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        for f in files or []:
-            dest = upload_dir / f.name
-            with open(dest, "wb") as buf:
-                for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
-                    buf.write(chunk)
-            saved.append(str(dest))
-        for ref in file_refs or []:
-            src = Path(ref)
-            dest = upload_dir / src.name
-            shutil.copy2(src, dest)
-            saved.append(str(dest))
-        return saved
+        return save_input_files(files, task_id, file_refs)
 
     def _resolve_effective_bbox(self, task, saved_files):
-        """bbox 缺省时，用首个输入 TIF 的地理矩形范围（4326 列表）作为有效 bbox。
-
-        使各算法模块的既有 bbox 裁剪逻辑自动生效，把计算范围钳制在 TIF 范围内。
-        无论用户以字符串（"minlon,minlat,maxlon,maxlat"）还是列表提交，
-        均统一规整为 [float, float, float, float]，避免模块内 str/float 比较崩溃。
-        """
-        if task.params.get("bbox"):
-            bbox = self._coerce_bbox(task.params["bbox"])
-            if bbox:
-                task.params["bbox"] = bbox
-                task.save(update_fields=["params"])
-            return task
-        tif = next(
-            (f for f in saved_files if str(f).lower().endswith((".tif", ".tiff"))), None
-        )
-        if tif:
-            from apps.foundation.geo.raster import tif_bounds_4326
-            bounds = tif_bounds_4326(tif)
-            if bounds:
-                task.params["bbox"] = bounds  # [minlon, minlat, maxlon, maxlat]
-                task.save(update_fields=["params"])
-            else:
-                logger.warning(
-                    "TIF 读不到地理范围/CRS，跳过 bbox 注入与参照 ST_Intersects 过滤: %s", tif
-                )
-        return task
+        """bbox 缺省时，用首个输入 TIF 的地理矩形范围（4326 列表）作为有效 bbox（委托 foundation）。"""
+        return resolve_effective_bbox(task, saved_files)
 
     @staticmethod
     def _coerce_bbox(raw):
-        """把字符串或列表形式的 bbox 规整为 4 个浮点数列表；不合法返回 None。"""
-        if not raw:
-            return None
-        if isinstance(raw, str):
-            parts = [x.strip() for x in raw.split(",")]
-        else:
-            parts = list(raw)
-        try:
-            vals = [float(x) for x in parts]
-        except (TypeError, ValueError):
-            return None
-        return vals if len(vals) == 4 else None
+        """把字符串或列表形式的 bbox 规整为 4 个浮点数列表；不合法返回 None（委托 foundation）。"""
+        return coerce_bbox(raw)

@@ -40,7 +40,7 @@ def _register_tools():
             agents_catalog=build_agents_catalog(),
         ),
         RequestUserConfirmTool(
-            allowed_agents=["llm_param", "vlm_vector"],
+            allowed_agents=["llm_param", "vlm_vector", "planner"],
         ),
     )
     for t in tools:

@@ -32,8 +32,8 @@ from .prompts import (
 
 logger = logging.getLogger(__name__)
 
-# 子 agent 名（Lead 自身不可委派给自己）
-_SUB_AGENT_NAMES = ("vlm_vector",)
+# 子 agent 名（Lead 自身不可委派给自己；planner 为阶段五第 3 个 agent，plan §9.7）
+_SUB_AGENT_NAMES = ("vlm_vector", "planner")
 
 
 def build_agents_catalog():
@@ -244,19 +244,27 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
 
 
 def _resolve_agent_inputs(agent_name, inputs, ctx):
-    """组装子 agent 入参：inputs + 上下文补全（tif_path/module）+ vlm_vector 参照面解析。
+    """组装子 agent 入参：inputs + 上下文补全（tif_path/module/params/conversation_id）。
 
-    vlm_vector.run 需要 `ref_gdf_4326`（EPSG:4326 参照面 GDF）。Lead 的计划步骤 inputs
-    通常只含 module/province/area_name，此处从 ctx（tif_path/params）查询 PostGIS 参照面
-    （与 `_apply_vector_refinement` 同逻辑）；无模块/无 model_type → 传 None（vlm_vector
-    内部熔断为「无参照面可精修」）。查询失败不阻断，传 None 走熔断。
+    - vlm_vector.run 需要 `ref_gdf_4326`（EPSG:4326 参照面 GDF）。Lead 的计划步骤 inputs
+      通常只含 module/province/area_name，此处从 ctx（tif_path/params）查询 PostGIS 参照面
+      （与 `_apply_vector_refinement` 同逻辑）；无模块/无 model_type → 传 None（vlm_vector
+      内部熔断为「无参照面可精修」）。查询失败不阻断，传 None 走熔断；
+    - planner.run（§9.3 双指令）需要 module/params/tif_path/conversation_id：
+      从 ctx 补全（params 为 Lead 解析出的 LLM 参数，供规划合并；conversation_id 供
+      plan→execute 规划状态传递），缺失字段不阻断（planner 内部降级规则现算）。
     """
     kw = dict(inputs or {})
     module = kw.get("module") or ctx.get("module")
     if "module" in ctx and not kw.get("module"):
         kw["module"] = ctx["module"]
-    if "tif_path" in ctx and not kw.get("tif_path") and agent_name == "vlm_vector":
+    if "tif_path" in ctx and not kw.get("tif_path") and agent_name in ("vlm_vector", "planner"):
         kw["tif_path"] = ctx["tif_path"]
+    if agent_name == "planner":
+        if "conversation_id" in ctx and not kw.get("conversation_id"):
+            kw["conversation_id"] = ctx["conversation_id"]
+        if "params" in ctx and not kw.get("params"):
+            kw["params"] = ctx["params"]
     if agent_name == "vlm_vector" and "ref_gdf_4326" not in kw:
         kw["ref_gdf_4326"] = _resolve_ref_gdf(module, kw, ctx)
     return kw
@@ -323,6 +331,11 @@ def delegate_to_agent_executor(args, ctx):
     try:
         # 组装子 agent 入参（vlm_vector 需解析 ref_gdf_4326 参照面）
         kw = _resolve_agent_inputs(agent_name, inputs, ctx)
+
+        # planner 双指令兜底（plan §9.3）：inputs 未显式带 instruction 时，
+        # 按任务描述推断「执行算法任务」→ execute，其余默认 plan（LLM 可能漏生成）
+        if agent_name == "planner" and not kw.get("instruction"):
+            kw["instruction"] = "execute" if any(w in task for w in ("执行", "execute")) else "plan"
 
         if cancel_check or confirm_handler:
             result = agent.run(**kw, cancel_check=cancel_check, confirm_handler=confirm_handler)

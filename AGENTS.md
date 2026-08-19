@@ -4,7 +4,7 @@
 
 - **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
 - 后端各功能实现细节见 `docs/后端功能实现详解.md`（技术栈/写法/流程），随代码演进同步维护。
-- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施），实施前先读该文档。
+- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿——llm_param 不属于 Lead，Lead 全新构建为所有子 agent 上层，决策-执行-感知主循环 + 参数审核门 + 直属工具），实施前先读该文档。
 
 ## 架构
 
@@ -26,7 +26,7 @@
 - `models.py` — `Conversation.agent` 字段（choices 由 `AGENTS` 注册表派生，migration 0002）+ `Conversation.status` **编排状态机**（active/planning/approved/executing/done/cancelled，migration 0003），上下文按 `?agent=` 过滤隔离；`bbox_refine` 复用 agent="vlm_vector" 会话。
 - 跨智能体协作经注册表 `get_agent("vlm_vector").run(...)`，不直接 import 内部模块。
 
-分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施，§9 planner 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施）。
+分层依赖规则（§2）：`agents/` → 可调 `tools/`、`util/`；`tools/` → 可调 `util/`、`apps/foundation/`，**禁反向依赖 `agents/`**；`util/` 为纯通用层。设计文档：[多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已实现，§8 Lead 阶段二~三已实施，§9 planner 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿）。
 - `apps/services/` — L4 服务层：`<module>/` 11 个算法模块（tasks.py + algorithms/ + apps.py）、`catalog/`（影像目录，原 imagery）
 - `apps/foundation/` — L5 基础设施层：`geo/`（raster/ref_vector/geoutils/spectral/tiff_meta/featuremask）、`storage/`、`tasks/`（celery/TaskResult/execute_algorithm）、`infra/`、models.py（TaskResult）
 

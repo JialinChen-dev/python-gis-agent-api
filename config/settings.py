@@ -186,6 +186,9 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-plus")
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "30"))
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
+# 公网 LLM/Https 请求超时/瞬时抖动的自动重试次数（0=不重试）。orchestrate/lead_decide 等
+# 重上下文 agentic 调用常触发 dashscope Read timed out，重试可显著降低降级到 parse 的概率。
+LLM_TIMEOUT_RETRIES = int(os.environ.get("LLM_TIMEOUT_RETRIES", "2"))
 # parse 接口失败时是否回灌校验错误重试一次
 LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
 # 本地地名参照表开关（查表优先，避免模型猜地名）

@@ -95,6 +95,8 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
 - **LLM 请求直连（不走系统代理）**：`apps/agent/util/llm_client.py:_chat` 与 `apps/agent/agents/llm_param/rag.py:embed_texts` 的所有 requests 调用显式传
   `proxies={"http": None, "https": None}`。原因：部分机器启用了系统代理（如本地抓包/加速软件），代理返回自身证书导致
   SSL 验证失败（`unable to get local issuer certificate`）。LLM/VLM/Embedding 均为公网 API，应直连；此设置不影响
+  本地/api 调用（本机无代理）。**超时重试**：`_chat` 对 `requests.RequestException` 做 `LLM_TIMEOUT_RETRIES`（默认 2，
+  0=关闭）次小退避重试（重试前再查取消令牌）——dashscope 对大上下文 agentic 调用常见单次读超时，不重试会假性降级为 parse。
   其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。
 - **多轮增量参数修改**：`_run_tool_loop(messages, module, prev_module, prev_params)` 从最近一条
   `mode=parse` 的 assistant 消息 `data` 取出上轮 `(module, params)`（`_last_parse_result`），

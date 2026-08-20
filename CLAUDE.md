@@ -133,6 +133,7 @@ docker compose exec django python manage.py <command>
 
 - `manage.py` 通过 `python-dotenv` 加载 `.env`；`config/settings_local.py` 覆盖（不提交，Windows 本地含 GDAL/PROJ 路径兜底）。
 - **LLM/VLM/Embedding 请求直连不走系统代理**：`apps/agent/util/llm_client.py:_chat` 与 `apps/agent/agents/llm_param/rag.py:embed_texts` 的 requests 调用显式传 `proxies={"http": None, "https": None}`（系统代理如本地抓包/加速软件会返回自身证书导致 `unable to get local issuer certificate` SSL 验证失败）。
+- **公网 LLM 请求超时自动重试**：`_chat` 对 `requests.RequestException`（`Read timed out`/connect）做 `LLM_TIMEOUT_RETRIES`（默认 2，0=关闭）次小退避重试，重试前再查取消令牌。原因：dashscope 等对大上下文 agentic 调用（lead_decide/orchestrate/L1 审核）常见单次 60s 读超时，不重试会假性降级「意图识别不可用 / L1 审核不可用 / 按 parse 处理」。
 - **`.env` 装载用 `override=True`**：`manage.py` 与 `apps/foundation/tasks/celery.py` 都调用 `load_dotenv(override=True)`，保证 `.env` 真源覆盖环境里可能残留的空 `LLM_*` 变量；否则某入口曾 `export LLM_BASE_URL=`（空）会让 `settings.LLM_BASE_URL` 为空 → 外部 LLM 持续报「LLM 未配置」（意图识别/L1 审核降级、按 parse 处理）。
 - 阶段零视觉 VLM 配置：`LLM_VISION_MODEL`（默认 `qwen3-vl-flash`）、`LLM_VISION_API_KEY` / `LLM_VISION_BASE_URL`（独立于文本 LLM key，未设回退 `LLM_API_KEY`/`LLM_BASE_URL`）；`LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen 系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）；预检阈值 `PRECHECK_CLOUD_THRESHOLD`（60）/ `PRECHECK_STRIPE_THRESHOLD`（50）。**替代影像推荐走影像目录数据库（`apps.imagery`，PostGIS），无外部检索 API**。
 - Docker：7 个服务 django（gunicorn+uvicorn :8000）、celery_worker、celery_beat、redis、mysql、postgis、nginx（:80）。细节见 `deploy.md`。

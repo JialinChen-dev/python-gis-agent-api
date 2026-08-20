@@ -2,7 +2,8 @@ import os
 from dotenv import load_dotenv
 from celery import Celery
 
-load_dotenv()
+# override=True：同 manage.py——确保 .env 真源覆盖环境里可能存在的空 LLM_* 变量
+load_dotenv(override=True)
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
 if os.name == "nt":

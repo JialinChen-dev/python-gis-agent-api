@@ -171,6 +171,7 @@ async function send(payload) {
       const cid = await ensureConversation()
       const tifRaw = store.uploadFiles[0]?.raw
       const tifFile = tifRaw instanceof File ? tifRaw : null
+      const tifRef = tifFile ? null : (store.uploadFiles[0]?.__previewRef || null)
       const res = await parseParams({
         module: store.moduleLocked ? store.moduleKey : '',
         message: text,
@@ -181,6 +182,7 @@ async function send(payload) {
         files,
         conversationId: cid,
         tifFile: store.vectorRefineEnabled ? tifFile : null,
+        tifRef: store.vectorRefineEnabled ? tifRef : null,
         signal: abort.signal,
       })
       store.conversationId = res.conversation_id || cid

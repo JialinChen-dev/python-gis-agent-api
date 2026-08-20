@@ -255,6 +255,14 @@ export function clearParseResult() {
 }
 
 // ---------------- Lead 双循环编排（plan §8）----------------
+// 恢复条目（刷新恢复，无 raw File，仅 __previewRef=preview 落盘 TIF 路径）经 tif_ref 复用
+// TIF 免二次上传；新上传条目（有 raw File）走 tif_file。二者二选一，后端 serializer 同校验。
+function resolveTifPayload() {
+  const first = store.uploadFiles[0] || {}
+  const raw = first.raw
+  if (raw instanceof File) return { tifFile: raw, tifRef: null }
+  return { tifFile: null, tifRef: first.__previewRef || null }
+}
 // applyPlan：parse 响应 mode=plan 时填充待确认计划（不填参数卡片、不推算法节点）
 export function applyPlan(res) {
   if (!res || res.mode !== 'plan') return
@@ -295,8 +303,7 @@ export async function approveWorkflow() {
   if (store.aiThinking) return null
   const confirmText = '确认执行该固定流水线计划'
   const cid = await ensureConversation()
-  const tifRaw = store.uploadFiles[0]?.raw
-  const tifFile = tifRaw instanceof File ? tifRaw : null
+  const { tifFile, tifRef } = resolveTifPayload()
   store.messages.push({ role: 'user', content: confirmText })
   store.aiThinking = true
   try {
@@ -305,6 +312,7 @@ export async function approveWorkflow() {
       message: confirmText,
       conversationId: cid,
       tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
       approvedWorkflow: { workflow_id: wf.workflow_id || '', inputs: wf.inputs || {} },
     })
     store.conversationId = res.conversation_id || cid
@@ -408,13 +416,13 @@ export async function approveAndExecute() {
   store.execTrace = []
   store.execProgress = { current: 0, total: p.steps.length, agent: '', task: '' }
   store.plan = null // 清掉计划卡片，进入执行
-  const tifRaw = store.uploadFiles[0]?.raw
-  const tifFile = tifRaw instanceof File ? tifRaw : null
+  const { tifFile, tifRef } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       plan: { steps: p.steps },
       tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })
@@ -449,13 +457,13 @@ export async function startWorkflowExecution(runId) {
   store.executing = true
   store.execTrace = []
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
-  const tifRaw = store.uploadFiles[0]?.raw
-  const tifFile = tifRaw instanceof File ? tifRaw : null
+  const { tifFile, tifRef } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       workflowRunId: runId,
       tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })

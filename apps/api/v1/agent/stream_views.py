@@ -113,7 +113,8 @@ class StreamViewSet(viewsets.ViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理
+        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理。
+        # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
         tif_path = None
         tmp_dir = None
         if tif_file:
@@ -124,6 +125,8 @@ class StreamViewSet(viewsets.ViewSet):
                 for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
             tif_path = str(dest)
+        elif data.get("tif_ref"):
+            tif_path = data["tif_ref"]
 
         # 会话上下文：上一轮解析出的模块/参数/区域（供 vlm_vector 步骤解析参照面）
         prev_module, prev_params = _last_parse_result(convo)

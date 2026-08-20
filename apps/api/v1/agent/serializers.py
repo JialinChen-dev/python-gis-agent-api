@@ -1,6 +1,8 @@
 import json
 import re
+from pathlib import Path
 
+from django.conf import settings
 from rest_framework import serializers
 
 from apps.api.v1.common.serializers import BaseProcessSerializer, MultiFileListField
@@ -103,6 +105,10 @@ class ParseRequestSerializer(serializers.Serializer):
         required=False, allow_null=True,
         help_text="可选：用于 bbox 精细修正的 TIF 原图（multipart 上传；解析出粗 bbox 后由 VLM Agent 精修）",
     )
+    tif_ref = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="可选：preview 落盘 TIF 路径（POST preview 返回的 ref；刷新恢复的上传条目无 raw File 时经此复用，免二次上传）",
+    )
     conversation_id = serializers.IntegerField(
         required=False, allow_null=True,
         help_text="会话 ID；提供后以服务端会话为上下文（忽略 history）",
@@ -135,6 +141,30 @@ class ParseRequestSerializer(serializers.Serializer):
         if value.size <= 0:
             raise serializers.ValidationError("TIF 文件为空")
         return value
+
+    def validate_tif_ref(self, value):
+        """校验 preview 落盘 TIF 路径（复用 common.file_refs 的安全校验：仅 preview 目录内既有文件）。"""
+        if not value:
+            return None
+        preview_root = (Path(settings.MEDIA_ROOT) / "preview").resolve()
+        try:
+            resolved = Path(str(value)).resolve()
+        except OSError:
+            raise serializers.ValidationError("tif_ref 路径无效")
+        if not resolved.is_relative_to(preview_root):
+            raise serializers.ValidationError("tif_ref 仅允许 preview 目录内文件")
+        if not resolved.is_file():
+            raise serializers.ValidationError("tif_ref 文件不存在")
+        if not any(resolved.name.lower().endswith(ext) for ext in self.allowed_extensions):
+            raise serializers.ValidationError("tif_ref 仅支持 TIF 文件")
+        return str(resolved)
+
+    def validate(self, attrs):
+        if not attrs.get("tif_file") and not attrs.get("tif_ref"):
+            return attrs
+        if attrs.get("tif_file") and attrs.get("tif_ref"):
+            raise serializers.ValidationError("tif_file 与 tif_ref 二选一，不能同时提供")
+        return attrs
 
 
 class CancelRequestSerializer(serializers.Serializer):
@@ -265,6 +295,10 @@ class StreamRequestSerializer(serializers.Serializer):
         required=False, allow_null=True,
         help_text="可选：TIF 原图（multipart 上传；vlm_vector 步骤测量像素用）",
     )
+    tif_ref = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True,
+        help_text="可选：preview 落盘 TIF 路径（刷新恢复的上传条目无 raw File 时经此复用，免二次上传）",
+    )
 
     allowed_extensions = [".tif", ".tiff"]
     max_upload_size_mb = 2048
@@ -297,6 +331,30 @@ class StreamRequestSerializer(serializers.Serializer):
         if value.size <= 0:
             raise serializers.ValidationError("TIF 文件为空")
         return value
+
+    def validate_tif_ref(self, value):
+        """校验 preview 落盘 TIF 路径（与 parse 一致：仅 preview 目录内既有 TIF）。"""
+        if not value:
+            return None
+        preview_root = (Path(settings.MEDIA_ROOT) / "preview").resolve()
+        try:
+            resolved = Path(str(value)).resolve()
+        except OSError:
+            raise serializers.ValidationError("tif_ref 路径无效")
+        if not resolved.is_relative_to(preview_root):
+            raise serializers.ValidationError("tif_ref 仅允许 preview 目录内文件")
+        if not resolved.is_file():
+            raise serializers.ValidationError("tif_ref 文件不存在")
+        if not any(resolved.name.lower().endswith(ext) for ext in self.allowed_extensions):
+            raise serializers.ValidationError("tif_ref 仅支持 TIF 文件")
+        return str(resolved)
+
+    def validate(self, attrs):
+        if not attrs.get("tif_file") and not attrs.get("tif_ref"):
+            return attrs
+        if attrs.get("tif_file") and attrs.get("tif_ref"):
+            raise serializers.ValidationError("tif_file 与 tif_ref 二选一，不能同时提供")
+        return attrs
 
 
 class ConfirmRequestSerializer(serializers.Serializer):

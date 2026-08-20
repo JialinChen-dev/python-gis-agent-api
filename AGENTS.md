@@ -75,7 +75,8 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
 - 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
 - **`ref` 用于 file_refs 免二次上传**：前端 `store.submit()` 对预览过的大文件把 `__previewRef` 放入 `file_refs` multipart 字段提交 `process`，后端 `BaseProcessSerializer.validate_file_refs` 校验路径必须在 `MEDIA_ROOT/preview/` 目录内（防任意文件读取），`_save_files` 把 ref 落盘文件**复制进任务 uploads 目录**与 `input_files` 统一生命周期（`input_files` 与 `file_refs` 至少提供其一）
 - 预览落盘文件成功保留、失败即删；未消费的过期预览文件由 `cleanup` 端点按 `TEMP_TTL_MINUTES` 统一清理
-- **上传文件刷新恢复**（`frontend/src/store.js`）：上传后 `onFilesChanged` → `ensureUploadRefs` 对**每个**新文件自动调 preview（失败静默，无 ref 的文件照常直接上传）；`saveUploads` 把 `{name, size, ref, bounds, width, height, url}` 持久化到 localStorage（`ai_workflow_uploads`，data URL 累计超 3.5MB 预算丢弃 url 保留 ref，配额满整体降级仅存 ref）。页面载入 `restoreUploads()` 恢复文件列表（无 raw File，`__previewRef` 走 file_refs 免二次上传；`tif_file` 各取用点一律 `instanceof File` 判断，恢复条目自动跳过 VLM 精修/对话 tif_file 链路）；`resetWorkflow` 清空持久化；`submit` 遇 `file_refs` 错误提示「预览文件可能已过期，请重新上传」（预览文件 TTL 内可恢复，超 TTL 需重传）
+- **上传文件刷新恢复**（`frontend/src/store.js`）：上传后 `onFilesChanged` → `ensureUploadRefs` 对**每个**新文件自动调 preview（失败静默，无 ref 的文件照常直接上传）；`saveUploads` 把 `{name, size, ref, bounds, width, height, url}` 持久化到 localStorage（`ai_workflow_uploads`，data URL 累计超 3.5MB 预算丢弃 url 保留 ref，配额满整体降级仅存 ref）。页面载入 `restoreUploads()` 恢复文件列表（无 raw File，`__previewRef` 走 file_refs 免二次上传）；`resetWorkflow` 清空持久化；`submit` 遇 `file_refs` 错误提示「预览文件可能已过期，请重新上传」（预览文件 TTL 内可恢复，超 TTL 需重传）
+- **恢复条目进对话/精修链路（tif_ref，新增）**：恢复条目无 raw File，`tif_file` 各取用点原一律 `instanceof File` 判断 → 恢复条目自动跳过 VLM 精修/对话 tif_file 链路，导致**带 TIF 的 parse 收不到影像 → 计划卡不弹但 L1 审核照跑**。修复：`parse`/`stream` 的 `ParseRequestSerializer`/`StreamRequestSerializer` 新增可选 `tif_ref`（preview 落盘 TIF 路径，校验同 `file_refs` 仅允许 `MEDIA_ROOT/preview/` 目录内既有 `.tif`，与 `tif_file` 二选一）；`views.py`/`stream_views.py` 在无 `tif_file` 时把 `tif_ref` 直接作为 `tif_path` 复用（不落盘，preview TTL 内有效）。前端 `store.js:resolveTifPayload()` 统一解析：新上传条目（有 raw File）发 `tif_file`，恢复条目（`__previewRef`）发 `tif_ref`；`send()`/`approveWorkflow`/`approveAndExecute`/`startWorkflowExecution` 均按 `vectorRefineEnabled` 透传。**恢复条目因此不再跳过 Lead 计划卡**（任何带 TIF 的 parse 先弹计划待确认）。
 - **渲染真彩色波段选择（防偏蓝）**：`apps/foundation/geo/raster.py:_pick_rgb_band_idx` 决定渲染波段——前 3 波段 colorinterp 标注 R,G,B（普通照片/RGB TIF）→ 保持 1,2,3；多光谱影像按 `get_spectral_bands` 取 `[red, green, blue]`（S2/Landsat→4,3,2，GF→3,2,1），未知回退 1,2,3；拉伸为**逐波段独立 2%~98% 百分位**（`_percentile_stretch`，跨波段合并拉伸会压扁色差加重偏蓝）。任务结果 TIF→JPEG base64 渲染（`models.py` to_dict）与 `render_overlay_polygon` 底图共用同一管线；前端 `ResultViewer.vue:decodeTiff` 对 3/4 波段且无 RGB photometric 标注（t262≠2）的影像不做客户端解码（GF 按 B,G,R 存储会偏蓝），解码失败统一回退服务端缩略图
 
 ## API 约定
@@ -159,12 +160,13 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   `delegate_to_agent_executor`（`DelegateToAgentTool` 的注入 executor，从 AGENTS 注册表取
   子 agent 并组装入参，天然可并发调用）、`generate_unified_reply`（Lead 生成自然语言统一回复，
   替代 `build_result_text` 模板直答，失败降级模板拼接）、`build_agents_catalog`（派生可委派目录）。
-- **计划循环**（`POST /parse` 复用）：带 `tif_file` 且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且
-  无 `approved_plan` → **恒进入计划确认**返回 `mode="plan"` + `awaiting_approval=true` +
-  `Conversation.status=planning`；Lead 首轮决策给出委派 steps 则用之；steps 为空（模型判定
-  无可委派子 agent）→ **兜底通用编排计划**（planner 影像参数规划 + vlm_vector 参照面精修，
-  与 `run_main_loop` 有 TIF 时实际委派步骤一致，`_parse` 内生成，§8.10「未确认计划不执行
-  子 agent」）；无 `tif_file` → 不弹计划直接 parse。
+- **计划循环**（`POST /parse` 复用）：带 `tif_file`（或 `tif_ref`，preview 落盘 TIF 免二次上传）
+  且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且无 `approved_plan` → **恒进入计划确认**返回
+  `mode="plan"` + `awaiting_approval=true` + `Conversation.status=planning`；Lead 首轮决策给出
+  委派 steps 则用之；steps 为空（模型判定无可委派子 agent）→ **兜底通用编排计划**（planner
+  影像参数规划 + vlm_vector 参照面精修，与 `run_main_loop` 有 TIF 时实际委派步骤一致，
+  `_parse` 内生成，§8.10「未确认计划不执行子 agent」）；无 `tif_file`/`tif_ref` → 不弹计划
+  直接 parse。
 - **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
   跳过 `lead_decide`（避免多余 LLM 调用）直接走 parse 分支 → 跑工具循环拿模块/参数上下文 →
   `execute_plan` 委派（阶段四起并行）→ 返回 `agent_trace` + Lead 统一回复；状态 executing →

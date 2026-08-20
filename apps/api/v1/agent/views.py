@@ -91,7 +91,8 @@ class ParseViewSet(viewsets.ViewSet):
         serializer = ParseRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理
+        # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理。
+        # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
         tif_path = None
         tmp_dir = None
         tif_file = data.get("tif_file")
@@ -103,6 +104,8 @@ class ParseViewSet(viewsets.ViewSet):
                 for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
             tif_path = str(dest)
+        elif data.get("tif_ref"):
+            tif_path = data["tif_ref"]
         try:
             result = run_parse(
                 message=data["message"],

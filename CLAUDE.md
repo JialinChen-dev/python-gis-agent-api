@@ -84,8 +84,8 @@ docker compose exec django python manage.py <command>
 `apps/llm` 额外端点：
 ```
 /api/v1/llm/
-  POST parse              → 阶段一：大模型参数解析 + Lead 计划循环（Function Calling；可选 multipart `tif_file` 触发 VLM bbox 精修；**带 TIF 的检测需求恒先弹计划卡**：响应 `mode="plan"`+`awaiting_approval`（steps 为空给通用编排兜底计划），确认带 `approved_plan` 重发跳过计划段；匹配固定流水线则返回 `mode="plan_workflow"`（无 run_id），确认带 `approved_workflow` 重发启动，详见 AGENTS.md「LLM 扩展：Lead 双循环编排」「LLM 扩展：WorkflowTool 工作流工具」）
-  POST stream             → 阶段三/四：SSE 执行循环（body `conversation_id`+`plan`+可选 `tif_file`，事件流 plan/agent_started/agent_finished/agent_confirm_request/agent_trace/done；同会话并发双流 → 409；断连重连跳过已完成步骤、复用挂起确认续等）。**WorkflowTool 模式**：body 可选 `workflow_run_id`（start_workflow 返回的 run_id）→ 走代码层流水线执行（事件流首事件 `workflow_started` 带 run_id/steps，`agent_finished` 带 `cache_hit`，done 带 `workflow_summary`），详见 AGENTS.md「LLM 扩展：WorkflowTool 工作流工具」
+  POST parse              → 阶段一：大模型参数解析 + Lead 计划循环（Function Calling；可选 multipart `tif_file` 或 `tif_ref`（preview 落盘 TIF 路径，恢复条目免二次上传）触发 VLM bbox 精修；**带 TIF 的检测需求恒先弹计划卡**：响应 `mode="plan"`+`awaiting_approval`（steps 为空给通用编排兜底计划），确认带 `approved_plan` 重发跳过计划段；匹配固定流水线则返回 `mode="plan_workflow"`（无 run_id），确认带 `approved_workflow` 重发启动，详见 AGENTS.md「LLM 扩展：Lead 双循环编排」「LLM 扩展：WorkflowTool 工作流工具」）
+  POST stream             → 阶段三/四：SSE 执行循环（body `conversation_id`+`plan`+可选 `tif_file`/`tif_ref`，事件流 plan/agent_started/agent_finished/agent_confirm_request/agent_trace/done；同会话并发双流 → 409；断连重连跳过已完成步骤、复用挂起确认续等）。**WorkflowTool 模式**：body 可选 `workflow_run_id`（start_workflow 返回的 run_id）→ 走代码层流水线执行（事件流首事件 `workflow_started` 带 run_id/steps，`agent_finished` 带 `cache_hit`，done 带 `workflow_summary`），详见 AGENTS.md「LLM 扩展：WorkflowTool 工作流工具」
   POST confirm            → 确认点上行（body `confirm_id`+`approved`+可选 `feedback`，恢复挂起的子 agent）
   POST cancel             → 停止当前对话（body `conversation_id`+可选 `scope` round|loop）：写入 Redis 取消令牌（`apps/agent/util/cancel.py`），执行中的 parse/精修链路轮询命中即抛 `LlmCancelled` → 返回 200 `{"cancelled":true}`（前端「停止」按钮：`AbortController` + cancel 端点，详见 AGENTS.md「LLM 扩展：对话停止」）
   POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）

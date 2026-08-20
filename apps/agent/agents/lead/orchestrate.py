@@ -182,6 +182,19 @@ def _parse_decision_response(raw):
     return None
 
 
+def _generic_plan_text(steps) -> str:
+    """F2 兜底计划文案：模型未给出委派 steps 时，如实描述通用编排将执行的步骤。
+
+    run_main_loop（§12.6）在有 TIF 时恒委派 planner（影像参数规划）+ vlm_vector
+    （参照面精修），再由 Lead 直属 execute_algorithm 建任务；该文案与之对齐。
+    """
+    if steps:
+        return "委派子智能体执行：" + " → ".join(
+            f"{s.get('agent')}({s.get('task') or ''})" for s in steps
+        )
+    return "按通用编排执行：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector) → 算法执行"
+
+
 def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=None):
     """Lead 融合首轮决策（plan §8.8：classify 并入 Lead），迁移并扩展。
 
@@ -219,8 +232,11 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
         if isinstance(s, dict) and s.get("agent") in _SUB_AGENT_NAMES
     ]
     result["steps"] = steps
-    if steps and tif_path:
-        result["plan"] = decision.get("plan") or "委派子智能体执行"
+    # F2：有 TIF 的 parse 检测需求恒进入计划确认（awaiting_approval=true）——
+    # steps 为空时给「按通用编排」兜底计划（run_main_loop 内部恒委派 planner+vlm_vector，
+    # 该计划如实反映即将执行的步骤）。无 TIF → 无委派，不弹计划。
+    if tif_path:
+        result["plan"] = decision.get("plan") or _generic_plan_text(steps)
         result["awaiting_approval"] = bool(
             getattr(settings, "AGENT_PLAN_REQUIRE_APPROVAL", True)
         )

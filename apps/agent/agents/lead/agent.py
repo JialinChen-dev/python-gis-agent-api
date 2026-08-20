@@ -39,6 +39,7 @@ from .prompts import (
 from . import rag
 from .orchestrate import (
     _orchestrator_chat,
+    _orchestrator_model,
     execute_plan,
     generate_unified_reply,
     lead_decide,
@@ -195,12 +196,15 @@ class LeadAgent(BaseAgent):
         from apps.agent.workflow.compiler import validate_inputs
 
         if not getattr(settings, "WORKFLOW_ENABLED", True):
+            logger.info("workflow 分支跳过：WORKFLOW_ENABLED=false，回退常规编排")
             return None
         if not getattr(settings, "LLM_BASE_URL", ""):
             # LLM 未配置（测试环境）：workflow 分支为 no-op，直接回退常规编排
+            logger.info("workflow 分支跳过：LLM_BASE_URL 未配置，回退常规编排")
             return None
         catalog = workflow_catalog()
         if not catalog:
+            logger.info("workflow 分支跳过：workflow_catalog 为空，回退常规编排")
             return None
         if not conversation_id:
             conversation_id = Conversation.objects.create(agent=_AGENT).id
@@ -211,6 +215,7 @@ class LeadAgent(BaseAgent):
             if t.name in _WORKFLOW_TOOL_NAMES
         ]
         if not tools:
+            logger.info("workflow 分支跳过：lead 未装配 workflow 工具，回退常规编排")
             return None
 
         cancel_check = cancel_check or (lambda: cancel.check(conversation_id, agent=_AGENT))
@@ -228,10 +233,16 @@ class LeadAgent(BaseAgent):
                 if cancel_check():
                     raise LlmCancelled("用户已停止本轮对话")
                 msg = chat_completion(messages, tools=tools, tool_choice="auto",
+                                      model=_orchestrator_model(),
                                       cancel_check=cancel_check)
                 tool_calls = msg.get("tool_calls") or []
                 if not tool_calls:
                     if proposal is None:
+                        # 模型未选择流水线（最常见：需求与唯一流水线不匹配 → 规则 3 不调工具）
+                        logger.info(
+                            "workflow 分支：模型未调用 start_workflow，回退常规编排（model=%s）",
+                            _orchestrator_model(),
+                        )
                         return None  # 模型未选择流水线 → 回退常规流程
                     text = (msg.get("content") or "").strip() or None
                     break
@@ -251,6 +262,10 @@ class LeadAgent(BaseAgent):
                         else:
                             err = validate_inputs(spec.get("input_schema"), args.get("inputs") or {})
                             if err:
+                                logger.warning(
+                                    "workflow 分支：start_workflow 参数校验失败（%s），回灌模型补全",
+                                    err,
+                                )
                                 out = {"error": f"工作流参数校验失败：{err}"}
                             else:
                                 proposal = (group_id, dict(args.get("inputs") or {}))
@@ -269,6 +284,7 @@ class LeadAgent(BaseAgent):
             return None
 
         if proposal is None:
+            logger.info("workflow 分支：%s 轮工具循环后无提案（未调 start_workflow 或校验未过），回退常规编排", max_steps)
             return None
         workflow_id, inputs = proposal
         spec = get_workflow(workflow_id)
@@ -743,13 +759,25 @@ class LeadAgent(BaseAgent):
         ):
             convo.status = Conversation.Status.PLANNING
             convo.save(update_fields=["status", "updated_at"])
+            # F2：decision 未给出委派 steps 时（模型判定无可委派子 agent），仍给
+            # 兜底通用编排计划待确认——run_main_loop 在有 TIF 时恒委派 planner+vlm_vector。
+            # steps 为空数组表示「确认后按通用编排执行」（前端按钮提示「确认执行」）。
+            steps = [s for s in (decision.get("steps") or []) if isinstance(s, dict)]
+            if not steps:
+                steps = [
+                    {"agent": "planner", "task": "影像参数规划"},
+                    {"agent": "vlm_vector", "task": "参照矢量面精修"},
+                ]
+            plan = decision.get("plan") or (
+                "按通用编排执行：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector) → 算法执行"
+            )
             data = {
                 "mode": "plan",
-                "plan": decision.get("plan", ""),
-                "steps": decision.get("steps", []),
+                "plan": plan,
+                "steps": steps,
                 "awaiting_approval": True,
             }
-            return data, decision.get("plan", "")
+            return data, plan
 
         convo.status = Conversation.Status.EXECUTING
         convo.save(update_fields=["status", "updated_at"])

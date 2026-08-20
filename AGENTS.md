@@ -160,9 +160,11 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   子 agent 并组装入参，天然可并发调用）、`generate_unified_reply`（Lead 生成自然语言统一回复，
   替代 `build_result_text` 模板直答，失败降级模板拼接）、`build_agents_catalog`（派生可委派目录）。
 - **计划循环**（`POST /parse` 复用）：带 `tif_file` 且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且
-  无 `approved_plan` → Lead 首轮决策附计划返回 `mode="plan"` + `awaiting_approval=true` +
-  `Conversation.status=planning`；降级（决策失败/无可委派子 agent）→ 回退旧路径 parse（不返回
-  空计划，§8.10「未确认计划不执行子 agent」）。
+  无 `approved_plan` → **恒进入计划确认**返回 `mode="plan"` + `awaiting_approval=true` +
+  `Conversation.status=planning`；Lead 首轮决策给出委派 steps 则用之；steps 为空（模型判定
+  无可委派子 agent）→ **兜底通用编排计划**（planner 影像参数规划 + vlm_vector 参照面精修，
+  与 `run_main_loop` 有 TIF 时实际委派步骤一致，`_parse` 内生成，§8.10「未确认计划不执行
+  子 agent」）；无 `tif_file` → 不弹计划直接 parse。
 - **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
   跳过 `lead_decide`（避免多余 LLM 调用）直接走 parse 分支 → 跑工具循环拿模块/参数上下文 →
   `execute_plan` 委派（阶段四起并行）→ 返回 `agent_trace` + Lead 统一回复；状态 executing →
@@ -393,7 +395,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   lead_decide 前置；模型判定匹配已知流水线 → **产出计划提案**（`mode="plan_workflow"`，
   **不启动**，见下「R1 计划先行确认门」）→ `_persist_workflow` 落 user/assistant 消息，
   assistant `data` 含 `{mode:"plan_workflow", workflow_id, inputs, plan, steps,
-  awaiting_approval:true}`（**无 run_id**）；未匹配 → 返回 None 回退常规编排）；`prompts.py`
+  awaiting_approval:true}`（**无 run_id**）；未匹配 → 返回 None 回退常规编排）；**分支
+  诊断日志**：7 个返回 None 分支除异常外全补 `logger.info/warning`（门槛开关/catalog 空/
+  tools 空/模型未调 start_workflow/循环无提案/参数校验失败），runserver 控制台可直接看到
+  workflow 分支为何未匹配；**模型对齐**：工具循环 `chat_completion` 显式传
+  `_orchestrator_model()`（与 lead_decide 同用 LEAD_MODEL/AGENT_ORCHESTRATOR_MODEL/LLM_MODEL
+  链，消除此前固定用 LLM_MODEL 的不对称）；`prompts.py`
   新增 `_workflow_system_prompt(catalog)`（注入 workflow_catalog：id/描述/input_schema 精简版，
   规则：匹配 → start_workflow，不匹配不调工具）；`__init__.py` 装配 3 个 workflow 工具
   （workflow_id 枚举从注册表派生防伪造）。

@@ -242,6 +242,13 @@ def _resolve_agent_inputs(agent_name, inputs, ctx):
             kw["conversation_id"] = ctx["conversation_id"]
         if "params" in ctx and not kw.get("params"):
             kw["params"] = ctx["params"]
+        # §3.1 planner 感知用户原始需求：节点 inputs 里已带则保留，否则回退 ctx 的 message/intent_text
+        if "intent_text" not in kw:
+            kw["intent_text"] = (
+                ctx.get("intent_text")
+                or ctx.get("message")
+                or (kw.get("params") or {}).get("_intent")
+            )
     if agent_name == "vlm_vector" and "ref_gdf_4326" not in kw:
         kw["ref_gdf_4326"] = _resolve_ref_gdf(module, kw, ctx)
     return kw
@@ -686,8 +693,11 @@ def run_main_loop(message, module, params, tif_path, conversation_id, *,
             "tif_path": tif_path,
             "module": module,
             "params": params,
+            # §3.1 planner 感知用户原始需求（一并于 todo / 委派时注入）
+            "message": message,
+            "intent_text": message,
         }
-        todo = _build_todo(round_no, module, params, tif_path)
+        todo = _build_todo(round_no, module, params, tif_path, message)
         step_out = _run_parallel_delegation(
             todo, ctx, cancel_check=cancel_check,
             event_sink=event_sink, confirm_factory=confirm_factory,
@@ -741,7 +751,7 @@ def run_main_loop(message, module, params, tif_path, conversation_id, *,
     }
 
 
-def _build_todo(round_no, module, params, tif_path):
+def _build_todo(round_no, module, params, tif_path, message=None):
     """构建本轮执行 todo：委派 planner 规划（若影像驱动参数）+ vlm_vector 精修（若 TIF）。
 
     无 TIF / 无模块 → 空 todo（Lead 直属 execute_algorithm 承担执行）。
@@ -754,7 +764,8 @@ def _build_todo(round_no, module, params, tif_path):
                 "agent": "planner", "task": "AI 参数规划",
                 "inputs": {"module": module, "instruction": "plan",
                            "params": params, "tif_path": tif_path,
-                           "conversation_id": None},
+                           "conversation_id": None,
+                           "intent_text": message},
             })
         if get_agent("vlm_vector") is not None:
             todo.append({

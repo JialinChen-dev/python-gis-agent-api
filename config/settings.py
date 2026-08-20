@@ -269,6 +269,8 @@ AGENT_DELEGATE_MAX_ROUNDS = int(os.environ.get("AGENT_DELEGATE_MAX_ROUNDS", "3")
 AGENT_PLAN_REQUIRE_APPROVAL = os.environ.get("AGENT_PLAN_REQUIRE_APPROVAL", "true").lower() in ("1", "true", "yes")
 # 确认点挂起超时（秒）：子 agent 挂起等用户答复，超时按拒绝处理走熔断路径
 AGENT_CONFIRM_TIMEOUT = int(os.environ.get("AGENT_CONFIRM_TIMEOUT", "300"))
+# R1 待确认流水线计划暂存 TTL（秒）：Lead 计划先行登记（planstate.py），超时未确认即过期
+AGENT_PLAN_TTL = int(os.environ.get("AGENT_PLAN_TTL", "300"))
 
 # === 阶段四：执行游标 + 并行委派（plan §8.8）===
 # 并行委派 worker 上限（按子 agent 分组并发；当前单 agent 自动退化为串行）
@@ -313,6 +315,9 @@ PLANNER_ENABLED = os.environ.get("PLANNER_ENABLED", "true").lower() in ("1", "tr
 PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "") or LLM_MODEL
 # LLM 升级触发阈值：历史样本数达到该值且规则与历史冲突时才需 LLM 权衡（§9.5 触发③）
 PLANNER_MIN_HISTORY = int(os.environ.get("PLANNER_MIN_HISTORY", "5"))
+# §3.2 planner 合并优先级（merge_plan_params）："user"=用户/Lead 明确指定优先、planner 只补缺；
+# "planner"=规划值覆盖（旧行为，供回归对照）
+PLANNER_PRIORITY = os.environ.get("PLANNER_PRIORITY", "user")
 
 # === Review Agent：审核-反思-重跑闭环（plan §10，阶段六）===
 # 总开关：false 时 review 不注册进 AGENTS、信号不派发（人工复核/手动重审端点仍可用）

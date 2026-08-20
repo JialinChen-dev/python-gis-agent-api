@@ -70,6 +70,15 @@ export function triggerReview(taskId) {
   })
 }
 
+// 手动生成/重新生成报告：POST /api/v1/llm/report（同步跑一次，幂等覆盖 result_data.report）
+export function generateReport(taskId) {
+  return request('/api/v1/llm/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ task_id: taskId }),
+  })
+}
+
 // 参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选，空则全量）
 // 返回数据库参照库实际存在的省份/区域候选 {provinces, names, pairs}，供表单下拉级联
 export function fetchRefCandidates(module) {

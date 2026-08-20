@@ -32,7 +32,11 @@ const steps = computed(() => {
       else if (stage === 'done' || status === 'success') state = 'done'
       else state = 'running'
     }
-    // validate / report：当前无后端实现，恒为占位
+    // validate：当前无后端实现，恒为占位
+    // report：任务 result_data.report 存在即完成（plan §13）
+    if (s.key === 'report') {
+      state = t?.result_data?.report ? 'done' : 'pending'
+    }
     return { ...s, state }
   })
 })

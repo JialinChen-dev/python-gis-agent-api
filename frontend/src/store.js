@@ -164,6 +164,9 @@ export const store = reactive({
   ],
   aiThinking: false,
 
+  // ---- 跨节点追问（report_qa）：ResultNode「追问」写入，AiChatNode watch 消费跳转到对话 ----
+  pendingQuestion: null,
+
   // ---- 对话记忆（长期记忆：MySQL 会话持久化）----
   conversationId: loadConvId(),
   conversations: [],

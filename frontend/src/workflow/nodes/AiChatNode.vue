@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import config from '../../config'
 import {
@@ -91,6 +91,19 @@ function scrollBottom() {
   })
 }
 
+// ---- 跨节点追问（ResultNode「追问」）----
+// ResultNode 报告面板把追问文本写入 store.pendingQuestion，本节点 watch 到后跳转并发送
+watch(
+  () => store.pendingQuestion,
+  (q) => {
+    if (q) {
+      const text = store.pendingQuestion
+      store.pendingQuestion = null
+      send({ text })
+    }
+  }
+)
+
 // ---- 对话记忆（长期记忆：恢复/历史/摘要）----
 onMounted(() => {
   restoreConversation()
@@ -134,8 +147,9 @@ async function onHistoryCommand(cmd) {
   }
 }
 
-async function send() {
-  const text = input.value.trim()
+async function send(payload) {
+  // 支持跨节点追问（ResultNode「追问」→ store.pendingQuestion）：payload.text 为预填消息
+  const text = (payload?.text ?? input.value).trim()
   if (!text || store.aiThinking) return
   input.value = ''
   store.messages.push({ role: 'user', content: text })

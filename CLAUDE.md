@@ -8,7 +8,7 @@ Django + DRF 单体内应用，用于遥感影像处理算法服务（由 FastAP
 
 - `config/` — Django 项目配置、URL 路由、数据库路由（`db_router.py`）
 - `apps/core/` — 公共库：`BaseViewSet`、`BaseProcessSerializer`、`TaskResult` 模型、Celery 配置、`FileStorage`、异常处理器、分页、多光谱波段映射、TIF 元数据（`tiff_meta.py`）
-- `apps/agent/` — 智能体逻辑层（多智能体架构，app 注册名 `llm`）：`agents/`（子智能体注册表：`llm_param` **Lead 主编排** LLM 参数解析 + `vlm_vector` VLM 矢量精修）、`tools/`（工具注册表，6+5+2 工具：含 `orchestrator_tools.py` 委派/挂起工具）、`util/`（llm_client/vision/context/cancel/summarize/precheck/confirm/execstate 通用层）；对话记忆（Conversation/Message，`agent` 字段隔离 + `status` 编排状态机）+ Lead 双循环编排（计划循环 + SSE 执行循环，阶段四起并行委派 + execstate 跨会话游标）+ 阶段零 precheck。详见 AGENTS.md「LLM 扩展：多智能体架构」「LLM 扩展：Lead 双循环编排」
+- `apps/agent/` — 智能体逻辑层（多智能体架构，app 注册名 `llm`）：`agents/`（子智能体注册表：`llm_param` **Lead 主编排** LLM 参数解析 + `vlm_vector` VLM 矢量精修 + `planner` 参数规划 + `review` 审核闭环 + `report` AI 报告生成 + `lead` 主 agent）、`tools/`（工具注册表，6+5+2 工具：含 `orchestrator_tools.py` 委派/挂起工具）、`util/`（llm_client/vision/context/cancel/summarize/precheck/confirm/execstate 通用层）；对话记忆（Conversation/Message，`agent` 字段隔离 + `status` 编排状态机）+ Lead 双循环编排（计划循环 + SSE 执行循环，阶段四起并行委派 + execstate 跨会话游标）+ 阶段零 precheck。详见 AGENTS.md「LLM 扩展：多智能体架构」「LLM 扩展：Lead 双循环编排」
 - `apps/llm/` — **遗留死代码目录（勿改）**，`service.py` 未注册；实际逻辑在 `apps/agent/`（app label=`llm`）
 - `apps/imagery/` — 影像目录（PostGIS）：`ImageRecord` 模型 + `search_catalog()` 检索 + `dispatch_to_workflow()` 派发算法，替代影像推荐与工作流调用共用
 - `apps/<module>/` — 11 个算法模块，每个固定结构：`views.py`、`urls.py`、`serializers.py`、`tasks.py`、`algorithms/algorithm.py`
@@ -89,6 +89,8 @@ docker compose exec django python manage.py <command>
   POST confirm            → 确认点上行（body `confirm_id`+`approved`+可选 `feedback`，恢复挂起的子 agent）
   POST cancel             → 停止当前对话（body `conversation_id`+可选 `scope` round|loop）：写入 Redis 取消令牌（`apps/agent/util/cancel.py`），执行中的 parse/精修链路轮询命中即抛 `LlmCancelled` → 返回 200 `{"cancelled":true}`（前端「停止」按钮：`AbortController` + cancel 端点，详见 AGENTS.md「LLM 扩展：对话停止」）
   POST precheck           → 阶段零：上传 TIF 质量预检 + 大气校正选型（同步两段式降级确认，见下）
+  POST review             → 手动重审（body `{task_id}`，同步跑一次审核，auto_rerun=False）
+  POST report             → 手动生成/重新生成报告（body `{task_id}`，同步跑一次 report agent，幂等覆盖 `result_data.report`，详见 AGENTS.md「LLM 扩展：报告 Agent」）
   GET/POST/DELETE conversations → 对话记忆（短期滑动窗口 + 长期 MySQL 会话）
 ```
 

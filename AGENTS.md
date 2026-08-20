@@ -4,7 +4,7 @@
 
 - **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
 - 后端各功能实现细节见 `docs/后端功能实现详解.md`（技术栈/写法/流程），随代码演进同步维护。
-- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿——llm_param 不属于 Lead，Lead 全新构建为所有子 agent 上层，决策-执行-感知主循环 + 参数审核门 + 直属工具，§13 报告 Agent（AI 报告生成+交互式问答）方案定稿——独立 report 子包、自动信号链+手动触发、问答全走 Lead、task brief 上下文注入、VLM 仅提供视觉描述辅助归因、模块知识卡替代 RAG），实施前先读该文档。
+- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿——llm_param 不属于 Lead，Lead 全新构建为所有子 agent 上层，决策-执行-感知主循环 + 参数审核门 + 直属工具，§13 报告 Agent（AI 报告生成+交互式问答）已实施——独立 report 子包、自动信号链+手动触发、问答全走 Lead、task brief 上下文注入、VLM 仅提供视觉描述辅助归因、模块知识卡替代 RAG），实施前先读该文档。
 
 ## 架构
 
@@ -442,6 +442,46 @@ normal/suspicious/abnormal 三分 + 结构化建议，绝不输出数值）→ �
   可选省份细分）、P4 加权收敛、P5 region bbox 子图重跑、P6 建议校验复用模块 JSON Schema
   （`_module_schema`/`_schema_ok`/`_serializer_default`）、P8 审核结论落库回灌历史、UX3 编排层
   `degradations` 聚合随 parse/done 下发（`_run_parallel_delegation` 返回含 degradations）。
+
+## LLM 扩展：报告 Agent（AI 报告生成 + 交互式问答，plan §13，阶段八）
+
+**Report Agent（`apps/agent/agents/report/`，第 6 个 agent，A6 交付定位）**：把任务执行结果（统计/
+渲染/审核结论）整理成用户可读的**四段式报告**（`result_data["report"]`）。**确定性编排 + 单次 LLM**
+（仿 review agent，不用 run_tool_loop）：素材装载 → 历史同模块对比 → 单次 `chat_completion` → 落库。
+report 只编排素材 + 生成文本，**不判定、不重跑、不新建任务、不改任务状态**；VLM 仅对结果渲染图返回
+一段描述辅助归因（不直接介入报告判定）。
+
+- **四段式结构**（`result_data["report"]`）：`summary`（一句话结论）/ `spatial_desc`（空间分布与形态）/
+  `confidence`（置信度与依据）/ `appendix[]`（附表）/ `sections[]`（可扩展小节）` + `visual_desc`（VLM
+  描述或 null）/ `generated_at`；保存走 `add_stage_event("report", agent="report")` 审计，零迁移。
+- **工具**（`apps/agent/tools/report_tools.py`，`allowed_agents=("report",)`）：`load_result_summary`
+  （复用 `review_tools.load_task_statistics` + result_files 清单 + review_data 摘要 + 可选 VLM 视觉描述，
+  `REPORT_VLM_ENABLED` 守卫，失败返回 None 绝不抛）/ `save_report`（落 `result_data["report"]`）/
+  `retrieve_history`（查同 module REVIEWED/SUCCESS 终态历史 report 摘要，`_shorten_report` 截断）。
+- **task_brief（§13.6）**：`prompts.py` 代码层拼装（零 LLM）——`{user_intent, module, params, region,
+  plan_steps, agent_trace, review}`，≤2k，不整段复制 Lead 上下文；`knowledge_cards.py` 11 模块静态知识卡
+  注入 system prompt（确定性，替代 RAG，§13.6 关键决策⑥），未知模块回退「默认」。
+- **闭环载体 = Celery 信号链**（`apps/agent/tasks/report.py`）：`register_signals()` 仿 review 的
+  `_stash_prev_status`（pre_save）+ `_maybe_dispatch_report`（post_save），`_reportable(instance, prev)`
+  守卫：终态（REVIEWED，或 SUCCESS 且无 review_data、审核无进行中）才触发 `dispatch_report.delay`
+  （`REPORT_ENABLED`/`REPORT_TASK_HOOK` 守卫）；Celery 不可用 → 同步降级；任何异常降级返回保留现有数据。
+- **手动端点**：`POST /api/v1/llm/report`（body `{task_id}`，同步跑 `run_task_report_impl` 幂等重生成，
+  响应经 `task.to_dict` 含 `result_data.report`）；`ReportTriggerSerializer`。
+- **report_qa 交互问答（§13.7，Lead 内）**：`lead/agent.py` `_run_persistent` 新增 `report_qa` 意图分支
+  （`classify.py VALID_INTENTS` 已含）——由会话 assistant 消息 `data["lead_direct"]` 定位最近终态任务 →
+  打包 `result_data.report` + 统计 + review_data 注入单次 LLM 回答（`REPORT_QA_MAX_TOKENS` 预算）；文本/
+  视觉分流（`_VISUAL_KEYWORDS` 启发式 + 渲染图 `_result_visual_desc` → vision_chat 描述注入归因），
+  判失败默认文本路径；复用 `Conversation(agent="lead")`，无新端点。
+- **配置**（`config/settings.py`，REVIEW 块之后）：`REPORT_ENABLED`（true）/ `REPORT_MODEL`（回退
+  LLM_MODEL）/ `REPORT_TASK_HOOK`（true）/ `REPORT_VLM_ENABLED`（true）/ `REPORT_MAX_TOKENS`（2048，
+  生成）/ `REPORT_QA_MAX_TOKENS`（2048，问答）。
+- **前端**（`frontend/src/`）：`ResultNode.vue`「AI 报告」面板（四段式 + 小节/附表 + 重新生成按钮调用
+  `generateReport` + 追问输入框设置 `store.pendingQuestion`）；`AiChatNode.vue` `send(payload)` 支持
+  跨节点追问 + `watch(store.pendingQuestion)` 自动发送 report_qa；`api.js` `generateReport(taskId)` →
+  `POST /api/v1/llm/report`；`StageTimeline.vue` report 阶段存在即标记完成。
+- **边界红线（用户确认）**：report 生成/问答任一环节失败 → 保留已有数据 + notice，绝不阻断任务主链路、
+  不熔断吞掉 `LlmCancelled`（`except LlmCancelled: raise`）；report 为纯文本+图片附件，不改任务
+  status/review_data。
 
 ## 任务生命周期
 

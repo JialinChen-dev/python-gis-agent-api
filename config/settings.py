@@ -191,6 +191,10 @@ LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
 LLM_TIMEOUT_RETRIES = int(os.environ.get("LLM_TIMEOUT_RETRIES", "2"))
 # parse 接口失败时是否回灌校验错误重试一次
 LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
+# 文本链路对 qwen 系列关闭思考模式（enable_thinking=false）：qwen3 系列默认思考会输出
+# reasoning_content 抢占 max_tokens 预算、单次调用耗时翻倍；与视觉链路 LLM_VISION_DISABLE_THINKING 对齐。
+# 非 qwen 模型（本地 vLLM/其它兼容服务）不注入，避免未知字段报错。
+LLM_DISABLE_THINKING = os.environ.get("LLM_DISABLE_THINKING", "true").lower() == "true"
 # 本地地名参照表开关（查表优先，避免模型猜地名）
 LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() == "true"
 

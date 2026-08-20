@@ -97,7 +97,10 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   SSL 验证失败（`unable to get local issuer certificate`）。LLM/VLM/Embedding 均为公网 API，应直连；此设置不影响
   本地/api 调用（本机无代理）。**超时重试**：`_chat` 对 `requests.RequestException` 做 `LLM_TIMEOUT_RETRIES`（默认 2，
   0=关闭）次小退避重试（重试前再查取消令牌）——dashscope 对大上下文 agentic 调用常见单次读超时，不重试会假性降级为 parse。
-  其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。
+  其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。**关思考模式（响应加速）**：文本链路
+  `chat_completion` 对 qwen 系列注入 `enable_thinking=false`（`LLM_DISABLE_THINKING`，默认 true，与视觉链路
+  `LLM_VISION_DISABLE_THINKING` 对齐）——qwen3 系列默认思考会输出 reasoning_content 抢占 `max_tokens` 预算并让
+  单次调用耗时翻倍（实测可降 60-70%）；非 qwen 模型（本地 vLLM 等）不注入避免未知字段报错。
 - **多轮增量参数修改**：`_run_tool_loop(messages, module, prev_module, prev_params)` 从最近一条
   `mode=parse` 的 assistant 消息 `data` 取出上轮 `(module, params)`（`_last_parse_result`），
   以 system 消息「上一轮已确认的参数」注入（`_prev_params_message`）。规则：**以最新一轮对话为准**
@@ -301,8 +304,8 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 关键配置：`VECTOR_REFINE_MODEL`（默认 `qwen3-vl-plus`，精修路径独立模型）、
   `VECTOR_REFINE_FORCE_TOOL_CHOICE`（默认 `required`，每轮强制调工具 + 末轮指定 finalize 收敛）、
   `VECTOR_REFINE_MAX_TOKENS`（默认 4096，精修独立 token 预算）、
-  `VECTOR_REFINE_MAX_STEPS`（默认 10，工具循环轮数上限）、
-  `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长）、
+  `VECTOR_REFINE_MAX_STEPS`（默认 10，工具循环轮数上限；本机 .env 已收紧为 5 加速收敛）、
+  `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长；本机 .env 已收紧为 1024）、
   `VECTOR_REFINE_PREVIEW_SIDE`（1024，前端决策预览图边长）、`VECTOR_REFINE_CACHE_TTL`（3600）。
   `LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen
   系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）。

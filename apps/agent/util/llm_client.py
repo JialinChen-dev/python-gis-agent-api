@@ -24,6 +24,20 @@ class LlmCancelled(LlmError):
     """用户点击「停止」取消本轮对话（cancel_check 命中）。"""
 
 
+def _should_disable_thinking(model):
+    """是否对当前文本模型关 thinking：仅配置开启且模型名以 qwen 开头时注入 enable_thinking=false。
+
+    与视觉链路 vision.py:_should_disable_thinking 对齐：qwen3 系列默认思考会输出
+    reasoning_content 抢占 max_tokens 预算并显著拉长单次调用耗时（实测 60-70%）。
+    非 qwen 模型（本地 vLLM/其它兼容服务）不注入，避免兼容服务因未知字段报错。
+    """
+    return bool(
+        getattr(settings, "LLM_DISABLE_THINKING", True)
+        and model
+        and str(model).lower().startswith("qwen")
+    )
+
+
 def _endpoint(base_url=None) -> str:
     base = (base_url or settings.LLM_BASE_URL or "").rstrip("/")
     if not base:
@@ -133,6 +147,9 @@ def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, 
         "temperature": temperature,
         "max_tokens": max_tokens or settings.LLM_MAX_TOKENS,
     }
+    if _should_disable_thinking(payload["model"]):
+        # DashScope compatible-mode 顶层字段；避免 qwen3 思考模式耗尽输出预算/拉长耗时
+        payload["enable_thinking"] = False
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice or "auto"

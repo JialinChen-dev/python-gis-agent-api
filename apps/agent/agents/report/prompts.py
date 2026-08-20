@@ -85,6 +85,24 @@ def _fmt_brief(brief):
     return "\n".join(lines) if lines else "无"
 
 
+def _compact_report(report):
+    """把 result_data['report'] 压成可注入问答的短文本（防撑爆上下文）。"""
+    if not isinstance(report, dict):
+        return "无"
+    parts = [
+        report.get("summary") or "",
+        report.get("spatial_desc") or "",
+        report.get("confidence") or "",
+    ]
+    sections = report.get("sections") or []
+    if sections:
+        parts.append("。".join(
+            f"{s.get('heading', '')}:{s.get('content', '')}" for s in sections if isinstance(s, dict)
+        ))
+    text = "\n".join(p for p in parts if p)
+    return text[:2400] + ("…" if len(text) > 2400 else "") or "无"
+
+
 def build_report_system_prompt(module):
     """系统提示词：角色 + 四段式输出约束 + 模块知识卡。"""
     card = knowledge_cards.get_knowledge_card(module)

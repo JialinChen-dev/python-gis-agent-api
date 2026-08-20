@@ -311,6 +311,8 @@ class LeadAgent(BaseAgent):
                 data, text = self._direct(convo, message, cancel_check)
             elif intent == "search":
                 data, text = self._search()
+            elif intent == "report_qa":
+                data, text = self._report_qa(convo, message, cancel_check)
             else:
                 data, text = self._parse(
                     convo, message, module, tif_path,
@@ -346,6 +348,138 @@ class LeadAgent(BaseAgent):
         if notices:
             result["notices"] = notices
         return result
+
+    # ---------------- report_qa：报告结果交互追问（plan §13.7） ----------------
+    _VISUAL_KEYWORDS = ("图", "红色", "绿色", "蓝色", "这块", "区域", "显示", "轮廓", "边界", "上面")
+
+    def _report_qa(self, convo, message, cancel_check):
+        """针对已完成任务的结果/报告做交互问答（文本/视觉分流）。
+
+        1. 定位目标任务：最近一条 assistant 消息 data 里的 task_id（lead_direct 建任务）；
+           未找到 → 提示用户先执行任务。
+        2. 打包上下文：result_data['report'] + 统计（load_task_statistics）+ review_data。
+        3. 文本/视觉分流：消息含视觉关键词 → render_overlay_polygon(≤512px) + vision_chat
+           描述注入证据；否则纯文本。VLM 失败 → 降级纯文本路径（绝不阻断）。
+        返回 (data, text)。
+        """
+        from apps.agent.tools.review_tools import load_task_statistics
+        from apps.foundation.models import TaskResult
+
+        task_id = self._latest_task_id(convo)
+        if task_id is None:
+            text = "请先执行一个算法任务，我再针对它的结果/报告回答你的追问。"
+            return {"mode": "report_qa", "task_id": None}, text
+
+        try:
+            task = TaskResult.objects.get(id=task_id)
+        except TaskResult.DoesNotExist:
+            text = f"任务 {task_id} 不存在或已被清理。"
+            return {"mode": "report_qa", "task_id": task_id}, text
+
+        report = (task.result_data or {}).get("report")
+        stats = load_task_statistics(task)
+        review = task.review_data or {}
+
+        # 视觉分流：仅当你明确的视觉诉求（图中/某区域/颜色）且该任务有输入 TIF 可渲染
+        visual_desc = None
+        if any(k in message for k in self._VISUAL_KEYWORDS):
+            visual_desc = self._result_visual_desc(task, cancel_check)
+
+        system_prompt = (
+            "你是遥感影像处理结果的答疑助手。用户针对一项已完成任务的报告/结果提问。"
+            "请基于下方提供的报告、统计、审核结论与（可选）图片视觉描述，用中文简洁、准确地回答；"
+            "只依据素材中客观存在的事实，不编造数值或结论；素材不足就说'数据不足以判断'。"
+        )
+        from ..report import prompts as report_prompts
+
+        user_parts = [f"用户追问：{message}"]
+        if isinstance(report, dict):
+            user_parts.append("【报告】\n" + report_prompts._compact_report(report))
+        user_parts.append("【统计】\n" + (report_prompts._fmt_stats(stats) or "无"))
+        if review:
+            user_parts.append(
+                "【审核】verdict=" + str(review.get("verdict", "未知"))
+                + "；conclusion=" + str(review.get("conclusion") or "无")
+                + "；reason=" + str(review.get("reason") or "无")
+            )
+        user_parts.append("【视觉描述】" + (visual_desc or "（未提供/不适用）"))
+        ctx = build_context(convo, system_prompt)
+        messages = ctx["messages"] + [
+            {"role": "user", "content": "\n".join(user_parts)},
+        ]
+        msg = chat_completion(
+            messages,
+            temperature=0.3,
+            max_tokens=int(getattr(settings, "REPORT_QA_MAX_TOKENS", 2048)),
+            cancel_check=cancel_check,
+        )
+        text = (msg.get("content") or "（未能生成回答）") if isinstance(msg, dict) else "（未能生成回答）"
+        return {
+            "mode": "report_qa",
+            "task_id": task_id,
+            "module": task.module,
+            "report": report,
+            "visual_desc": visual_desc,
+        }, text
+
+    def _latest_task_id(self, convo):
+        """从会话最近 assistant 消息 data 提取最近建的任务 id（lead_direct 优先）。"""
+        try:
+            msgs = (
+                ConversationMessage.objects.filter(
+                    conversation=convo, role="assistant",
+                ).order_by("-created_at", "-id")[:20]
+            )
+        except Exception:  # noqa: BLE001 —— 查询失败按无任务处理（防御）
+            return None
+        for m in msgs:
+            data = m.data or {}
+            if not isinstance(data, dict):
+                continue
+            for d in data.get("lead_direct") or []:
+                if isinstance(d, dict) and d.get("task_id"):
+                    return d["task_id"]
+            if data.get("task_id"):
+                return data["task_id"]
+        return None
+
+    def _result_visual_desc(self, task, cancel_check):
+        """结果渲染图（≤512px，原图+面叠加）→ VLM 描述；失败/无 TIF → None（降级文本路径）。"""
+        if not getattr(settings, "REPORT_VLM_ENABLED", True):
+            return None
+        from apps.agent.tools.review_tools import _first_tif, _load_result_polygons
+        from apps.agent.util.vision import vision_chat
+        from apps.foundation.geo.raster import render_overlay_polygon, render_thumbnail
+
+        tif_path = _first_tif(task.input_files)
+        if not tif_path:
+            return None
+        polygons = _load_result_polygons(task.result_files)
+        try:
+            jpeg = (
+                render_overlay_polygon(tif_path, polygons, max_dim=512)
+                if polygons else render_thumbnail(tif_path, max_dim=512)
+            )
+        except Exception:  # noqa: BLE001
+            jpeg = None
+        if not jpeg:
+            return None
+        import base64
+
+        messages = [
+            {"role": "system", "content": "用 2~4 句中文客观描述遥感结果图中呈现的空间特征与可疑区域。"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "请描述这张结果图。"},
+                {"type": "image_url",
+                 "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"}},
+            ]},
+        ]
+        try:
+            out = vision_chat(messages, cancel_check=cancel_check)
+            content = (out.get("content") or "") if isinstance(out, dict) else ""
+            return content.strip() or None
+        except Exception:  # noqa: BLE001 —— VLM 失败降级纯文本
+            return None
 
     # ---------------- kb / direct / search ----------------
     def _kb(self, convo, message, notices, cancel_check):

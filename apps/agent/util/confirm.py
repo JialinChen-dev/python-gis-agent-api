@@ -39,8 +39,13 @@ def _timeout() -> int:
     return getattr(settings, "AGENT_CONFIRM_TIMEOUT", 300)
 
 
-def create_confirm(conversation_id, agent, question, options=None) -> str:
-    """登记一个确认点，返回 confirm_id（Redis 失败也返回 id，仅降级内存）。"""
+def create_confirm(conversation_id, agent, question, options=None,
+                   content=None) -> str:
+    """登记一个确认点，返回 confirm_id（Redis 失败也返回 id，仅降级内存）。
+
+    `content`：可选附加内容 dict（如 VLM 精修确认的原面/精修面预览图 base64），
+    经 payload 传给前端渲染与 /confirm 重展示；可不传（兼容旧调用，无破坏）。
+    """
     confirm_id = uuid.uuid4().hex
     payload = {
         "confirm_id": confirm_id,
@@ -48,6 +53,7 @@ def create_confirm(conversation_id, agent, question, options=None) -> str:
         "agent": agent,
         "question": str(question or ""),
         "options": list(options or []),
+        "content": dict(content) if isinstance(content, dict) else None,
         "created_at": time.time(),
     }
     try:

@@ -70,6 +70,15 @@ export function triggerReview(taskId) {
   })
 }
 
+// 手动生成/重新生成报告：POST /api/v1/llm/report（同步跑一次，幂等覆盖 result_data.report）
+export function generateReport(taskId) {
+  return request('/api/v1/llm/report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ task_id: taskId }),
+  })
+}
+
 // 参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选，空则全量）
 // 返回数据库参照库实际存在的省份/区域候选 {provinces, names, pairs}，供表单下拉级联
 export function fetchRefCandidates(module) {
@@ -94,7 +103,9 @@ export function refineVector({ module, tifFile, province, areaName, refPolygons,
 // multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
 // signal：AbortController.signal，用于点击「停止」时中止请求
 // approvedPlan：Lead 计划确认后重发（跳过计划段直接执行）
-export function parseParams({ module, message, history, files, conversationId, tifFile, signal, approvedPlan }) {
+// approvedWorkflow：WorkflowTool 固定流水线计划确认后重发（R1，mode=plan_workflow 时带
+//   {workflow_id, inputs} 重发 → 后端真正启动流水线返回 run_id）
+export function parseParams({ module, message, history, files, conversationId, tifFile, tifRef, signal, approvedPlan, approvedWorkflow }) {
   const form = new FormData()
   if (module) form.append('module', module)
   form.append('message', message)
@@ -102,7 +113,9 @@ export function parseParams({ module, message, history, files, conversationId, t
   if (files?.length) form.append('files', JSON.stringify(files))
   if (conversationId != null) form.append('conversation_id', String(conversationId))
   if (tifFile) form.append('tif_file', tifFile)
+  if (tifRef) form.append('tif_ref', tifRef)
   if (approvedPlan) form.append('approved_plan', JSON.stringify(approvedPlan))
+  if (approvedWorkflow) form.append('approved_workflow', JSON.stringify(approvedWorkflow))
   return request('/api/v1/llm/parse', { method: 'POST', body: form, signal })
 }
 
@@ -121,13 +134,14 @@ export function cancelParse({ conversationId, scope = 'round' }) {
 // 事件：plan / agent_started / agent_finished / agent_confirm_request / agent_trace / done
 // workflowRunId：WorkflowTool 模式（可选）——提供时后端走流水线执行（事件含 workflow_started）
 // onEvent：每收到一个事件回调 {event, ...payload}；signal 用于「停止」中止
-export async function streamExecution({ conversationId, plan, workflowRunId, message, tifFile, signal, onEvent }) {
+export async function streamExecution({ conversationId, plan, workflowRunId, message, tifFile, tifRef, signal, onEvent }) {
   const form = new FormData()
   form.append('conversation_id', String(conversationId))
   if (plan) form.append('plan', JSON.stringify(plan))
   if (workflowRunId) form.append('workflow_run_id', workflowRunId)
   if (message) form.append('message', message)
   if (tifFile) form.append('tif_file', tifFile)
+  if (tifRef) form.append('tif_ref', tifRef)
   const res = await fetch('/api/v1/llm/stream', { method: 'POST', body: form, signal })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))

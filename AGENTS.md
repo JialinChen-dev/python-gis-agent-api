@@ -4,7 +4,7 @@
 
 - **每次代码/配置/流程修改完成后，必须同步更新本文档（AGENTS.md）和全局 `~/.claude/CLAUDE.md`**，确保文档始终反映最新架构与约定。
 - 后端各功能实现细节见 `docs/后端功能实现详解.md`（技术栈/写法/流程），随代码演进同步维护。
-- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿——llm_param 不属于 Lead，Lead 全新构建为所有子 agent 上层，决策-执行-感知主循环 + 参数审核门 + 直属工具），实施前先读该文档。
+- 多智能体（apps/agent）重构规划见 [多智能体架构规划.md](D:/桌面/api-v2/docs/多智能体架构规划.md)（§1~§7 已完成，§8 Lead 阶段二~三已实施，§9 planner Agent 已实施，§10 Review 审核-反思-重跑闭环方案定稿+已实施，§12 Lead 主 Agent 重构方案定稿——llm_param 不属于 Lead，Lead 全新构建为所有子 agent 上层，决策-执行-感知主循环 + 参数审核门 + 直属工具，§13 报告 Agent（AI 报告生成+交互式问答）已实施——独立 report 子包、自动信号链+手动触发、问答全走 Lead、task brief 上下文注入、VLM 仅提供视觉描述辅助归因、模块知识卡替代 RAG），实施前先读该文档。
 
 ## 架构
 
@@ -75,7 +75,8 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
 - 大小上限取 `settings.MAX_UPLOAD_SIZE_MB`（与 nginx `client_max_body_size` 对齐），扩展名限 `.tif/.tiff`
 - **`ref` 用于 file_refs 免二次上传**：前端 `store.submit()` 对预览过的大文件把 `__previewRef` 放入 `file_refs` multipart 字段提交 `process`，后端 `BaseProcessSerializer.validate_file_refs` 校验路径必须在 `MEDIA_ROOT/preview/` 目录内（防任意文件读取），`_save_files` 把 ref 落盘文件**复制进任务 uploads 目录**与 `input_files` 统一生命周期（`input_files` 与 `file_refs` 至少提供其一）
 - 预览落盘文件成功保留、失败即删；未消费的过期预览文件由 `cleanup` 端点按 `TEMP_TTL_MINUTES` 统一清理
-- **上传文件刷新恢复**（`frontend/src/store.js`）：上传后 `onFilesChanged` → `ensureUploadRefs` 对**每个**新文件自动调 preview（失败静默，无 ref 的文件照常直接上传）；`saveUploads` 把 `{name, size, ref, bounds, width, height, url}` 持久化到 localStorage（`ai_workflow_uploads`，data URL 累计超 3.5MB 预算丢弃 url 保留 ref，配额满整体降级仅存 ref）。页面载入 `restoreUploads()` 恢复文件列表（无 raw File，`__previewRef` 走 file_refs 免二次上传；`tif_file` 各取用点一律 `instanceof File` 判断，恢复条目自动跳过 VLM 精修/对话 tif_file 链路）；`resetWorkflow` 清空持久化；`submit` 遇 `file_refs` 错误提示「预览文件可能已过期，请重新上传」（预览文件 TTL 内可恢复，超 TTL 需重传）
+- **上传文件刷新恢复**（`frontend/src/store.js`）：上传后 `onFilesChanged` → `ensureUploadRefs` 对**每个**新文件自动调 preview（失败静默，无 ref 的文件照常直接上传）；`saveUploads` 把 `{name, size, ref, bounds, width, height, url}` 持久化到 localStorage（`ai_workflow_uploads`，data URL 累计超 3.5MB 预算丢弃 url 保留 ref，配额满整体降级仅存 ref）。页面载入 `restoreUploads()` 恢复文件列表（无 raw File，`__previewRef` 走 file_refs 免二次上传）；`resetWorkflow` 清空持久化；`submit` 遇 `file_refs` 错误提示「预览文件可能已过期，请重新上传」（预览文件 TTL 内可恢复，超 TTL 需重传）
+- **恢复条目进对话/精修链路（tif_ref，新增）**：恢复条目无 raw File，`tif_file` 各取用点原一律 `instanceof File` 判断 → 恢复条目自动跳过 VLM 精修/对话 tif_file 链路，导致**带 TIF 的 parse 收不到影像 → 计划卡不弹但 L1 审核照跑**。修复：`parse`/`stream` 的 `ParseRequestSerializer`/`StreamRequestSerializer` 新增可选 `tif_ref`（preview 落盘 TIF 路径，校验同 `file_refs` 仅允许 `MEDIA_ROOT/preview/` 目录内既有 `.tif`，与 `tif_file` 二选一）；`views.py`/`stream_views.py` 在无 `tif_file` 时把 `tif_ref` 直接作为 `tif_path` 复用（不落盘，preview TTL 内有效）。前端 `store.js:resolveTifPayload()` 统一解析：新上传条目（有 raw File）发 `tif_file`，恢复条目（`__previewRef`）发 `tif_ref`；`send()`/`approveWorkflow`/`approveAndExecute`/`startWorkflowExecution` 均按 `vectorRefineEnabled` 透传。**恢复条目因此不再跳过 Lead 计划卡**（任何带 TIF 的 parse 先弹计划待确认）。
 - **渲染真彩色波段选择（防偏蓝）**：`apps/foundation/geo/raster.py:_pick_rgb_band_idx` 决定渲染波段——前 3 波段 colorinterp 标注 R,G,B（普通照片/RGB TIF）→ 保持 1,2,3；多光谱影像按 `get_spectral_bands` 取 `[red, green, blue]`（S2/Landsat→4,3,2，GF→3,2,1），未知回退 1,2,3；拉伸为**逐波段独立 2%~98% 百分位**（`_percentile_stretch`，跨波段合并拉伸会压扁色差加重偏蓝）。任务结果 TIF→JPEG base64 渲染（`models.py` to_dict）与 `render_overlay_polygon` 底图共用同一管线；前端 `ResultViewer.vue:decodeTiff` 对 3/4 波段且无 RGB photometric 标注（t262≠2）的影像不做客户端解码（GF 按 B,G,R 存储会偏蓝），解码失败统一回退服务端缩略图
 
 ## API 约定
@@ -95,7 +96,12 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
 - **LLM 请求直连（不走系统代理）**：`apps/agent/util/llm_client.py:_chat` 与 `apps/agent/agents/llm_param/rag.py:embed_texts` 的所有 requests 调用显式传
   `proxies={"http": None, "https": None}`。原因：部分机器启用了系统代理（如本地抓包/加速软件），代理返回自身证书导致
   SSL 验证失败（`unable to get local issuer certificate`）。LLM/VLM/Embedding 均为公网 API，应直连；此设置不影响
-  其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。
+  本地/api 调用（本机无代理）。**超时重试**：`_chat` 对 `requests.RequestException` 做 `LLM_TIMEOUT_RETRIES`（默认 2，
+  0=关闭）次小退避重试（重试前再查取消令牌）——dashscope 对大上下文 agentic 调用常见单次读超时，不重试会假性降级为 parse。
+  其他业务（如 `clip_connectfunc/tasks.py` 回调仍走默认代理行为）。**关思考模式（响应加速）**：文本链路
+  `chat_completion` 对 qwen 系列注入 `enable_thinking=false`（`LLM_DISABLE_THINKING`，默认 true，与视觉链路
+  `LLM_VISION_DISABLE_THINKING` 对齐）——qwen3 系列默认思考会输出 reasoning_content 抢占 `max_tokens` 预算并让
+  单次调用耗时翻倍（实测可降 60-70%）；非 qwen 模型（本地 vLLM 等）不注入避免未知字段报错。
 - **多轮增量参数修改**：`_run_tool_loop(messages, module, prev_module, prev_params)` 从最近一条
   `mode=parse` 的 assistant 消息 `data` 取出上轮 `(module, params)`（`_last_parse_result`），
   以 system 消息「上一轮已确认的参数」注入（`_prev_params_message`）。规则：**以最新一轮对话为准**
@@ -154,10 +160,13 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   `delegate_to_agent_executor`（`DelegateToAgentTool` 的注入 executor，从 AGENTS 注册表取
   子 agent 并组装入参，天然可并发调用）、`generate_unified_reply`（Lead 生成自然语言统一回复，
   替代 `build_result_text` 模板直答，失败降级模板拼接）、`build_agents_catalog`（派生可委派目录）。
-- **计划循环**（`POST /parse` 复用）：带 `tif_file` 且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且
-  无 `approved_plan` → Lead 首轮决策附计划返回 `mode="plan"` + `awaiting_approval=true` +
-  `Conversation.status=planning`；降级（决策失败/无可委派子 agent）→ 回退旧路径 parse（不返回
-  空计划，§8.10「未确认计划不执行子 agent」）。
+- **计划循环**（`POST /parse` 复用）：带 `tif_file`（或 `tif_ref`，preview 落盘 TIF 免二次上传）
+  且 `AGENT_PLAN_REQUIRE_APPROVAL=true` 且无 `approved_plan` → **恒进入计划确认**返回
+  `mode="plan"` + `awaiting_approval=true` + `Conversation.status=planning`；Lead 首轮决策给出
+  委派 steps 则用之；steps 为空（模型判定无可委派子 agent）→ **兜底通用编排计划**（planner
+  影像参数规划 + vlm_vector 参照面精修，与 `run_main_loop` 有 TIF 时实际委派步骤一致，
+  `_parse` 内生成，§8.10「未确认计划不执行子 agent」）；无 `tif_file`/`tif_ref` → 不弹计划
+  直接 parse。
 - **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
   跳过 `lead_decide`（避免多余 LLM 调用）直接走 parse 分支 → 跑工具循环拿模块/参数上下文 →
   `execute_plan` 委派（阶段四起并行）→ 返回 `agent_trace` + Lead 统一回复；状态 executing →
@@ -181,12 +190,15 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   超时按拒绝走熔断 + notice）。
 - **前端**（`frontend/src/`）：`api.js` 新增 `streamExecution`（SSE 事件流消费）、
   `confirmPoint`、`parseParams` 支持 `approvedPlan`、`cancelParse` 支持 `scope`；
-  `store.js` 新增 Lead 编排状态（`plan`/`executing`/`execProgress`/`execTrace`/
-  `leadConfirmPending`）+ 动作（`applyPlan`/`approveAndExecute`/`handleStreamEvent`/
-  `answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue` 计划卡片（步骤列表 + 「确认执行」
-  按钮）+ 执行进度条（`execProgress` 驱动）+ 停止键停执行循环；`LeadConfirmDialog.vue`
-  确认点弹窗（question/options/反馈输入框，确认/拒绝作答）；`loadConversation` 恢复会话时
-  重建计划卡片（mode=plan 的 assistant 消息）。
+  `store.js` 新增 Lead 编排状态（`plan`/`pendingWorkflow`/`executing`/`execProgress`/
+  `execTrace`/`leadConfirmPending`）+ 动作（`applyPlan`/`applyWorkflowPlan`/`approveAndExecute`/
+  `approveWorkflow`/`handleStreamEvent`/`answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue`
+  计划卡片（步骤列表 + 「确认执行」按钮）+ **固定流水线计划卡片（`pendingWorkflow`，R1
+  |=`plan_workflow`：确认 → `onApproveWorkflow`（带 `approved_workflow={workflow_id, inputs}`
+  重发，启动后自动接续 /stream）+ 修改提示走对话）** + 执行进度条（`execProgress` 驱动）+
+  停止键停执行循环；`LeadConfirmDialog.vue` 确认点弹窗（question/options/反馈输入框 +
+  R2 VLM 精修确认 content 原面/精修面渲染图并排对比）；`loadConversation` 恢复会话时重建
+  `pendingWorkflow`/计划卡片（mode=plan_workflow / mode=plan 的 assistant 消息）。
 - **跨会话执行游标（阶段四，`apps/agent/util/execstate.py`）**：Redis key
   `llm:exec:{agent}:{conversation_id}`（内存降级 `_MEM_EXEC`）。`begin_exec`（fresh active → busy
   供 409；stale/终态 → 接管复用进度）、`is_busy`/`get_exec`/`touch_exec`/`append_trace`/`mark_done`/
@@ -296,8 +308,8 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - 关键配置：`VECTOR_REFINE_MODEL`（默认 `qwen3-vl-plus`，精修路径独立模型）、
   `VECTOR_REFINE_FORCE_TOOL_CHOICE`（默认 `required`，每轮强制调工具 + 末轮指定 finalize 收敛）、
   `VECTOR_REFINE_MAX_TOKENS`（默认 4096，精修独立 token 预算）、
-  `VECTOR_REFINE_MAX_STEPS`（默认 10，工具循环轮数上限）、
-  `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长）、
+  `VECTOR_REFINE_MAX_STEPS`（默认 10，工具循环轮数上限；本机 .env 已收紧为 5 加速收敛）、
+  `VECTOR_REFINE_MAX_RENDER_SIDE`（2048，VLM 输入渲染图边长；本机 .env 已收紧为 1024）、
   `VECTOR_REFINE_PREVIEW_SIDE`（1024，前端决策预览图边长）、`VECTOR_REFINE_CACHE_TTL`（3600）。
   `LLM_VISION_MAX_TOKENS`（默认 2048）、`LLM_VISION_DISABLE_THINKING`（默认 true，仅对 qwen
   系列注入 `enable_thinking=false`，避免思考内容抢占预算导致 VLM 未调 finalize_polygon）。
@@ -320,8 +332,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   （`PlannerAgent._llm_plan`：模型可调感知工具补充证据，JSON 文本输出 {params, reasons}，
   白名单校验后回灌）。兜底：LLM 失败 → 回退规则结果；规则也失败 → 跳过规划（仅 LLM 参数执行）。
 - **白名单 registry（§9.6 `PLANNABLE_PARAMS`）**：白名单外字段一律拒绝（防客户端/LLM 注入），
-  `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `{**llm_params, **plan_params}`
-  （规划值优先，`merge_plan_params` 只过滤 plan_params、保留 LLM 合法参数如 province/area_name）。
+  `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `merge_plan_params`（只过滤
+  plan_params、保留 LLM 合法参数如 province/area_name）。**合并优先级 §3.2**：默认
+  `PLANNER_PRIORITY="user"` 用户/Lead 明确指定优先、planner 只补缺；`"planner"` 保留旧规划值
+  覆盖行为供回归对照。planner 通过 `intent_text` 感知用户原始需求原文（`_planner_system_prompt`
+  注入「以用户指定为准」，来源：固定流水线 plan 节点 `intent_text:{var inputs.requirement}` /
+  通用主循环 `_build_todo` 带 message / `_resolve_agent_inputs` 回退 ctx）。
 - **双指令（§9.3 `PlannerAgent.run`）**：`instruction="plan"`（感知+决策+确认点）→
   `{plan_params, reasons, confidence, degraded, skipped}`；`instruction="execute"` →
   `{task_id, status, plan_params, merged_params}`。execute 优先读 plan 步骤暂存
@@ -347,7 +363,8 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   planner（确认点）；`_resolve_agent_inputs` 对 planner 补全 tif_path/params/conversation_id；
   `delegate_to_agent_executor` 对 planner 按任务描述兜底推断 instruction（含「执行」→ execute）。
 - **配置（§9.8）**：`PLANNER_ENABLED`（默认 true，总开关）、`PLANNER_MODEL`（默认回退
-  `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）。
+  `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）、
+  `PLANNER_PRIORITY`（默认 "user"，§3.2 合并优先级；"planner" 回归对照）。
 
 ## LLM 扩展：WorkflowTool 工作流工具（tool-based workflow，Lead 直属）
 
@@ -369,7 +386,7 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `vars[node_id]` + 模板引用 `{"ref_agent": node_id}`/`{"var": "node.field"}` + `if` 条件跳过 +
   **resume 缓存命中判定**（同 id+hash 且结果在 → 复用发 cache_hit 事件）+ 单步异常熔断降级
   继续 + LlmCancelled 上抛）、`resume.py`（`load_for_resume` 会话一致防串用 + `mark_queued`
-  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，规划值优先）合并建任务。
+  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，用户优先，见 §9.6）合并建任务。
 - **工具（`apps/agent/tools/workflow_tools.py`，`allowed_agents=("lead",)`，薄壳 + executor
   构造注入同 DelegateToAgentTool 模式；executor 在 `agents/lead/orchestrate.py`）**：
   `start_workflow(workflow_id, inputs)`（注册表白名单 + input_schema 双重校验 → journal 登记
@@ -377,11 +394,30 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   （journal/execstate 状态摘要，Lead 感知用）、`resume_workflow(run_id, inputs_override?)`
   （恢复排队，未改步骤缓存复用）。`cancel_workflow` 不加工具：复用 `POST /llm/cancel?scope=loop`。
 - **Lead 集成（`agents/lead/`）**：`agent.py` 新增 **workflow 分支 `_try_workflow`**（run() 在
-  lead_decide 前置；模型判定匹配已知流水线 → 调 start_workflow → `_persist_workflow` 落
-  user/assistant 消息，assistant `data` 含 `{mode:"workflow", run_id, workflow_id}`；未匹配 →
-  返回 None 回退常规编排）；`prompts.py` 新增 `_workflow_system_prompt(catalog)`（注入
-  workflow_catalog：id/描述/input_schema 精简版，规则：匹配 → start_workflow，不匹配不调工具）；
-  `__init__.py` 装配 3 个 workflow 工具（workflow_id 枚举从注册表派生防伪造）。
+  lead_decide 前置；模型判定匹配已知流水线 → **产出计划提案**（`mode="plan_workflow"`，
+  **不启动**，见下「R1 计划先行确认门」）→ `_persist_workflow` 落 user/assistant 消息，
+  assistant `data` 含 `{mode:"plan_workflow", workflow_id, inputs, plan, steps,
+  awaiting_approval:true}`（**无 run_id**）；未匹配 → 返回 None 回退常规编排）；**分支
+  诊断日志**：7 个返回 None 分支除异常外全补 `logger.info/warning`（门槛开关/catalog 空/
+  tools 空/模型未调 start_workflow/循环无提案/参数校验失败），runserver 控制台可直接看到
+  workflow 分支为何未匹配；**模型对齐**：工具循环 `chat_completion` 显式传
+  `_orchestrator_model()`（与 lead_decide 同用 LEAD_MODEL/AGENT_ORCHESTRATOR_MODEL/LLM_MODEL
+  链，消除此前固定用 LLM_MODEL 的不对称）；`prompts.py`
+  新增 `_workflow_system_prompt(catalog)`（注入 workflow_catalog：id/描述/input_schema 精简版，
+  规则：匹配 → start_workflow，不匹配不调工具）；`__init__.py` 装配 3 个 workflow 工具
+  （workflow_id 枚举从注册表派生防伪造）。
+- **R1 计划先行确认门（固定流水线「匹配即启动」改造）**：`_try_workflow` 调 start_workflow 时
+  **不真正启动、不登记 journal**，仅本地 `validate_inputs` 校验 + 记录提案；收敛后
+  `save_pending_plan`（`apps/agent/util/planstate.py`，Redis `llm:plan_pending:{conversation_id}`
+  TTL=`AGENT_PLAN_TTL` 默认 300 + 内存降级）登记待确认计划 → 返回 `mode="plan_workflow"`。
+  `LeadAgent.run` 新增三入口：① `approved_workflow={workflow_id, inputs}` → `_start_approved_workflow`
+  （`start_workflow_executor` 真正启动 + 复用 `_persist_workflow` 落 run_id + `clear_pending_plan`，
+  前端据此调 /stream）；② approved_workflow.workflow_id 为空 → 确认「按通用编排执行」→
+  `clear_pending_plan` + 走通用 parse（run_main_loop，不启动流水线）；③ 无 approved_workflow 但
+  `load_pending_plan` 存在 → `_revise_workflow_plan`（`_revise_plan_llm` 用 Lead 模型修订）依
+  用户修改意见产出修订后 `{matched, workflow_id?, inputs?, plan?, steps?}` 覆盖保存回
+  `mode="plan_workflow"`；无法匹配固定流水线 → matched=false、steps 置空、plan 明示「按通用编排」。
+  计划提案均置 Conversation.status=planning（`_persist_workflow` 按 mode 判断）。
 - **SSE 执行并入现有 /stream（`apps/api/v1/agent/stream_views.py`）**：`StreamRequestSerializer`
   新增可选 `workflow_run_id`（uuid4 hex 校验）；提供时走 **workflow 模式**（忽略 plan）：
   `load_for_resume` 校验 → `begin_exec`（agent="lead"）复用防重/接管 → 后台线程
@@ -394,7 +430,7 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - **配置（`config/settings.py`）**：`WORKFLOW_ENABLED`（默认 true）、`WORKFLOW_JOURNAL_ROOT`
   （默认 `MEDIA_ROOT/workflow_journals`）、`WORKFLOW_JOURNAL_TTL`（默认 604800 = 7 天）、
   `WORKFLOW_CACHE_ENABLED`（默认 true）、`WORKFLOW_MAX_STEPS`（默认 2，Lead workflow 分支
-  工具循环轮数上限）。
+  工具循环轮数上限）、`AGENT_PLAN_TTL`（R1 待确认计划暂存 TTL，默认 300）。
 - **前端最小配合（`frontend/src/`）**：`api.js` `streamExecution` 支持 `workflowRunId`（plan
   可省）；`store.js` 新增 `workflowRunId` 状态 + `startWorkflowExecution(runId)`（assistant
   消息 data 含 run_id → 自动调 /stream 复用现有 SSE 消费）+ `handleStreamEvent` 新增
@@ -442,6 +478,46 @@ normal/suspicious/abnormal 三分 + 结构化建议，绝不输出数值）→ �
   可选省份细分）、P4 加权收敛、P5 region bbox 子图重跑、P6 建议校验复用模块 JSON Schema
   （`_module_schema`/`_schema_ok`/`_serializer_default`）、P8 审核结论落库回灌历史、UX3 编排层
   `degradations` 聚合随 parse/done 下发（`_run_parallel_delegation` 返回含 degradations）。
+
+## LLM 扩展：报告 Agent（AI 报告生成 + 交互式问答，plan §13，阶段八）
+
+**Report Agent（`apps/agent/agents/report/`，第 6 个 agent，A6 交付定位）**：把任务执行结果（统计/
+渲染/审核结论）整理成用户可读的**四段式报告**（`result_data["report"]`）。**确定性编排 + 单次 LLM**
+（仿 review agent，不用 run_tool_loop）：素材装载 → 历史同模块对比 → 单次 `chat_completion` → 落库。
+report 只编排素材 + 生成文本，**不判定、不重跑、不新建任务、不改任务状态**；VLM 仅对结果渲染图返回
+一段描述辅助归因（不直接介入报告判定）。
+
+- **四段式结构**（`result_data["report"]`）：`summary`（一句话结论）/ `spatial_desc`（空间分布与形态）/
+  `confidence`（置信度与依据）/ `appendix[]`（附表）/ `sections[]`（可扩展小节）` + `visual_desc`（VLM
+  描述或 null）/ `generated_at`；保存走 `add_stage_event("report", agent="report")` 审计，零迁移。
+- **工具**（`apps/agent/tools/report_tools.py`，`allowed_agents=("report",)`）：`load_result_summary`
+  （复用 `review_tools.load_task_statistics` + result_files 清单 + review_data 摘要 + 可选 VLM 视觉描述，
+  `REPORT_VLM_ENABLED` 守卫，失败返回 None 绝不抛）/ `save_report`（落 `result_data["report"]`）/
+  `retrieve_history`（查同 module REVIEWED/SUCCESS 终态历史 report 摘要，`_shorten_report` 截断）。
+- **task_brief（§13.6）**：`prompts.py` 代码层拼装（零 LLM）——`{user_intent, module, params, region,
+  plan_steps, agent_trace, review}`，≤2k，不整段复制 Lead 上下文；`knowledge_cards.py` 11 模块静态知识卡
+  注入 system prompt（确定性，替代 RAG，§13.6 关键决策⑥），未知模块回退「默认」。
+- **闭环载体 = Celery 信号链**（`apps/agent/tasks/report.py`）：`register_signals()` 仿 review 的
+  `_stash_prev_status`（pre_save）+ `_maybe_dispatch_report`（post_save），`_reportable(instance, prev)`
+  守卫：终态（REVIEWED，或 SUCCESS 且无 review_data、审核无进行中）才触发 `dispatch_report.delay`
+  （`REPORT_ENABLED`/`REPORT_TASK_HOOK` 守卫）；Celery 不可用 → 同步降级；任何异常降级返回保留现有数据。
+- **手动端点**：`POST /api/v1/llm/report`（body `{task_id}`，同步跑 `run_task_report_impl` 幂等重生成，
+  响应经 `task.to_dict` 含 `result_data.report`）；`ReportTriggerSerializer`。
+- **report_qa 交互问答（§13.7，Lead 内）**：`lead/agent.py` `_run_persistent` 新增 `report_qa` 意图分支
+  （`classify.py VALID_INTENTS` 已含）——由会话 assistant 消息 `data["lead_direct"]` 定位最近终态任务 →
+  打包 `result_data.report` + 统计 + review_data 注入单次 LLM 回答（`REPORT_QA_MAX_TOKENS` 预算）；文本/
+  视觉分流（`_VISUAL_KEYWORDS` 启发式 + 渲染图 `_result_visual_desc` → vision_chat 描述注入归因），
+  判失败默认文本路径；复用 `Conversation(agent="lead")`，无新端点。
+- **配置**（`config/settings.py`，REVIEW 块之后）：`REPORT_ENABLED`（true）/ `REPORT_MODEL`（回退
+  LLM_MODEL）/ `REPORT_TASK_HOOK`（true）/ `REPORT_VLM_ENABLED`（true）/ `REPORT_MAX_TOKENS`（2048，
+  生成）/ `REPORT_QA_MAX_TOKENS`（2048，问答）。
+- **前端**（`frontend/src/`）：`ResultNode.vue`「AI 报告」面板（四段式 + 小节/附表 + 重新生成按钮调用
+  `generateReport` + 追问输入框设置 `store.pendingQuestion`）；`AiChatNode.vue` `send(payload)` 支持
+  跨节点追问 + `watch(store.pendingQuestion)` 自动发送 report_qa；`api.js` `generateReport(taskId)` →
+  `POST /api/v1/llm/report`；`StageTimeline.vue` report 阶段存在即标记完成。
+- **边界红线（用户确认）**：report 生成/问答任一环节失败 → 保留已有数据 + notice，绝不阻断任务主链路、
+  不熔断吞掉 `LlmCancelled`（`except LlmCancelled: raise`）；report 为纯文本+图片附件，不改任务
+  status/review_data。
 
 ## 任务生命周期
 

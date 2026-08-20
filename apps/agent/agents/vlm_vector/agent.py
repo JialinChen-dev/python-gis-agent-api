@@ -354,6 +354,14 @@ class VlmVectorAgent(BaseAgent):
                                       orig_render=orig_render, refined_render=refined_render)
             result = _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=False,
                                     orig_render=orig_render, refined_render=refined_render)
+            # R2 §2.2 精修确认门：有 confirm_handler（执行循环委派路径）且未降级时，
+            # Lead 带预览图询问用户精修面是否符合要求——approved 才让结果进入下行建任务。
+            if confirm_handler is not None and not result.get("degraded"):
+                result = self._confirm_refine(
+                    module, tif_path, result, orig_geojson, polys, intent_text,
+                    forward_tif_path=str(tif_path),
+                    confirm_handler=confirm_handler, cancel_check=cancel_check,
+                )
             if cache_ttl > 0:
                 # 写 key 必须与读 key 一致（原面集 GeoJSON）——此前误用 len(polys)（整数且循环后可变）
                 # 导致缓存永不命中，红线#3b 重复付费推理防护失效
@@ -371,6 +379,73 @@ class VlmVectorAgent(BaseAgent):
             return _vector_result(orig_geojson, orig_geojson, steps[0], state["actions"], degraded=True,
                                   reason=f"VLM 调用失败：{exc}",
                                   orig_render=orig_render, refined_render=orig_render)
+
+
+# ---------------- 精修确认门（R2 §2.2） ----------------
+    def _confirm_refine(self, module, tif_path, result, orig_geojson, refined_polys,
+                        intent_text, *, forward_tif_path, confirm_handler, cancel_check,
+                        max_rounds=2):
+        """精修后 Lead 带预览图询问（仅当 confirm_handler 注入时触发）。
+
+        - ok（符合）→ 保持精修结果，进入下行建任务；
+        - 带 feedback → 以当前精修面为起点、反馈追加进意图重精修（递归 self.run，
+          confirm_handler=None 免内层再问），本轮再问，≤ max_rounds；
+        - 明确否决且无反馈 → 回原参照面（degraded），流水线继续不中断。
+        """
+        def _count(fc_str):
+            try:
+                return len(json.loads(fc_str or "{}").get("features", []))
+            except (json.JSONDecodeError, TypeError):
+                return "?"
+
+        for _round in range(max_rounds):
+            n_orig = _count(result.get("orig_polygons"))
+            n_ref = _count(result.get("refined_polygons"))
+            question = (
+                f"VLM 参照矢量面精修完成：面数 {n_orig} → {n_ref}，"
+                f"置信度 {result.get('confidence', '?')}。精修后的参照面是否符合要求？"
+            )
+            answer = confirm_handler(
+                question,
+                ["符合，继续执行", "不符合，重新精修", "放弃精修，用原面"],
+                content={
+                    "kind": "vector_refine_confirm",
+                    "orig_render": result.get("orig_render"),
+                    "refined_render": result.get("refined_render"),
+                    "orig_count": n_orig,
+                    "refined_count": n_ref,
+                    "confidence": result.get("confidence"),
+                },
+            )
+            if answer.get("ok"):
+                return result
+            feedback = (answer.get("feedback") or "").strip()
+            if not feedback:
+                # 用户明确否决（选了重精修/放弃但无反馈文本）→ 回原参照面，继续执行不中断
+                return _vector_result(
+                    result.get("orig_polygons"), result.get("orig_polygons"),
+                    result.get("steps"), result.get("actions"), degraded=True,
+                    reason="用户否决精修，采用原参照面",
+                    orig_render=result.get("orig_render"),
+                    refined_render=result.get("orig_render"),
+                )
+            # 带反馈 → 以当前精修面为参照起点重新精修
+            start_gdf = None
+            try:
+                from apps.foundation.geo.ref_vector import refine_vector_to_gdf
+                start_gdf = refine_vector_to_gdf(
+                    result.get("refined_polygons"), forward_tif_path,
+                )
+            except Exception:  # noqa: BLE001 —— 参照面重建失败则保持当前结果
+                start_gdf = None
+            if start_gdf is None or not len(start_gdf):
+                return result
+            result = self.run(
+                module=module, tif_path=tif_path, ref_gdf_4326=start_gdf,
+                intent_text=f"{intent_text}\n用户补充要求：{feedback}",
+                cancel_check=cancel_check, confirm_handler=None,
+            )
+        return result
 
 
 def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,

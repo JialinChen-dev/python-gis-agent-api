@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { ref, watch, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { store, answerLeadConfirm } from '../../store'
 
@@ -33,6 +33,14 @@ function onClose() {
   // 关闭弹窗视为拒绝（SSE 侧按拒绝 + notice 处理）
   store.leadConfirmPending.visible = false
 }
+
+// ---- R2 VLM 精修确认门：content.kind === 'vector_refine_confirm' 时渲染原面/精修面对比 ----
+const content = computed(() => store.leadConfirmPending?.content || null)
+const isRefineConfirm = computed(() => content.value?.kind === 'vector_refine_confirm')
+const confText = computed(() => {
+  const c = content.value?.confidence
+  return { high: '高', medium: '中', low: '低' }[c] || c || ''
+})
 </script>
 
 <template>
@@ -46,6 +54,22 @@ function onClose() {
   >
     <div class="lead-confirm-body">
       <div class="question">{{ store.leadConfirmPending?.question || '子智能体需要您确认' }}</div>
+
+      <!-- R2 VLM 精修确认：原面 / 精修面 渲染图并排对比 -->
+      <div class="refine-preview" v-if="isRefineConfirm">
+        <div class="rv-item">
+          <div class="rv-label">原参照面（{{ content.orig_count }} 面）</div>
+          <img v-if="content.orig_render" class="rv-img" :src="content.orig_render" alt="原参照面" />
+          <div v-else class="rv-empty">无预览</div>
+        </div>
+        <div class="rv-item">
+          <div class="rv-label">精修面（{{ content.refined_count }} 面）</div>
+          <img v-if="content.refined_render" class="rv-img" :src="content.refined_render" alt="精修面" />
+          <div v-else class="rv-empty">无预览</div>
+        </div>
+      </div>
+      <div class="rv-conf" v-if="isRefineConfirm && confText">置信度：{{ confText }}</div>
+
       <div class="options" v-if="store.leadConfirmPending?.options?.length">
         <el-tag v-for="(o, i) in store.leadConfirmPending.options" :key="i" size="small" effect="plain" class="opt-tag">
           {{ o }}
@@ -72,6 +96,12 @@ function onClose() {
 <style scoped>
 .lead-confirm-body { font-size: 13px; }
 .question { font-size: 14px; color: var(--ink); line-height: 1.6; margin-bottom: 10px; }
+.refine-preview { display: flex; gap: 10px; margin-bottom: 8px; }
+.rv-item { flex: 1; min-width: 0; }
+.rv-label { font-size: 12px; color: var(--ink-3); margin-bottom: 4px; }
+.rv-img { width: 100%; border: 1px solid var(--line); border-radius: 6px; }
+.rv-empty { height: 60px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); font-size: 12px; border: 1px dashed var(--line); border-radius: 6px; }
+.rv-conf { font-size: 12px; color: var(--ink-2); margin-bottom: 10px; }
 .options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .feedback-input { margin-bottom: 14px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }

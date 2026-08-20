@@ -113,7 +113,8 @@ class StreamViewSet(viewsets.ViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理
+        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理。
+        # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
         tif_path = None
         tmp_dir = None
         if tif_file:
@@ -124,6 +125,8 @@ class StreamViewSet(viewsets.ViewSet):
                 for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
             tif_path = str(dest)
+        elif data.get("tif_ref"):
+            tif_path = data["tif_ref"]
 
         # 会话上下文：上一轮解析出的模块/参数/区域（供 vlm_vector 步骤解析参照面）
         prev_module, prev_params = _last_parse_result(convo)
@@ -251,10 +254,11 @@ def _run_workflow_loop(conversation_id, run_id, tif_path, outbox):
 
     def confirm_factory(agent_name, step_id):
         """每节点独立确认点（复用 confirm.py 挂起-恢复 + journal 冗余持久化）。"""
-        def handler(question, options):
+        def handler(question, options, content=None):
             confirm_id = resume_id if (step_id == resume_step and resume_id) else None
             if confirm_id is None:
-                confirm_id = create_confirm(conversation_id, agent_name, question, options)
+                confirm_id = create_confirm(
+                    conversation_id, agent_name, question, options, content=content)
             execstate.set_pending_confirm(conversation_id, agent, confirm_id, step_id)
             wf_journal.set_pending_confirm(run_id, confirm_id, step_id)
             outbox.put(("agent_confirm_request", {
@@ -262,6 +266,7 @@ def _run_workflow_loop(conversation_id, run_id, tif_path, outbox):
                 "agent": agent_name,
                 "question": question,
                 "options": options,
+                "content": content,
             }))
             answer = wait_answer(
                 confirm_id, cancel_check=cancel_check,
@@ -393,16 +398,18 @@ def _run_loop(conversation_id, steps, message, tif_path,
 
     def confirm_factory(agent_name, step_index):
         """为每个步骤构造独立确认点 handler（并行时各自 create_confirm/续期）。"""
-        def handler(question, options):
+        def handler(question, options, content=None):
             confirm_id = resume_id if (step_index == resume_step and resume_id) else None
             if confirm_id is None:
-                confirm_id = create_confirm(conversation_id, agent_name, question, options)
+                confirm_id = create_confirm(
+                    conversation_id, agent_name, question, options, content=content)
             execstate.set_pending_confirm(conversation_id, _AGENT, confirm_id, step_index)
             outbox.put(("agent_confirm_request", {
                 "confirm_id": confirm_id,
                 "agent": agent_name,
                 "question": question,
                 "options": options,
+                "content": content,
             }))
             # 确认挂起期续期游标，避免半死被接管（断开时心跳仍续，靠 cancel 兜底）
             answer = wait_answer(

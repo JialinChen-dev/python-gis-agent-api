@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { store, submit, restoreTask, resetWorkflow, clearHistory, refreshTask, stopPolling } from '../../store'
-import { submitTaskReview, fetchReviewEvidence } from '../../api'
+import { submitTaskReview, fetchReviewEvidence, generateReport } from '../../api'
 
 defineProps({ step: { type: Number, required: true } })
 
@@ -109,6 +109,82 @@ function onClearHistory() {
   clearHistory()
   ElMessage.success('已清空任务历史')
 }
+
+// ---- AI 报告（plan §13：四段式 summary/spatial_desc/confidence/appendix/sections）----
+const report = computed(() => task.value?.result_data?.report || null)
+
+const reportSections = computed(() => (report.value?.sections || []).filter((s) => s?.heading))
+const reportAppendix = computed(() => (report.value?.appendix || []).filter((s) => s?.title))
+
+const reportGenerating = ref(false)
+const reportRegenerable = computed(() => {
+  const s = task.value?.status
+  return s === 'reviewed' || s === 'success'
+})
+
+async function onGenerateReport() {
+  if (!task.value || reportGenerating.value) return
+  reportGenerating.value = true
+  try {
+    await generateReport(task.value.task_id)
+    ElMessage.success('报告已生成')
+    await refreshTask()
+  } catch (e) {
+    ElMessage.error(e.message || '报告生成失败')
+  } finally {
+    reportGenerating.value = false
+  }
+}
+
+// 追问跳转到对话节点：写入 store.pendingQuestion，AiChatNode watch 后发送（report_qa 意图）
+const questionInput = ref('')
+function onAskQuestion() {
+  const text = questionInput.value.trim()
+  if (!text || !task.value) return
+  store.pendingQuestion = text
+  questionInput.value = ''
+  ElMessage.success('已跳转到 AI 对话节点提问')
+}
+
+// 下载报告：把四段式 result_data.report 序列化成 Markdown 文本，浏览器端触发下载（无需后端）。
+// 报告已随任务详情拉到前端，纯前端导出。
+function onDownloadReport() {
+  const r = report.value
+  if (!r || !task.value) {
+    ElMessage.info('暂无报告可下载')
+    return
+  }
+  const lines = []
+  const push = (t) => { if (t) lines.push(String(t).trim()) }
+  push(`# ${task.value.module || ''} 任务报告 #${task.value.task_id}`)
+  push('')
+  push(`> 任务状态：${statusMeta[task.value.status]?.text || task.value.status}`)
+  if (r.generated_at) push(`> 生成时间：${r.generated_at}`)
+  push('')
+  push('## 结论')
+  push(r.summary || '')
+  push('')
+  if (r.spatial_desc) { push('## 空间分布'); push(r.spatial_desc); push('') }
+  if (r.confidence) { push('## 置信度'); push(r.confidence); push('') }
+  ;(r.sections || []).forEach((s) => {
+    if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') }
+  })
+  if ((r.appendix || []).length) {
+    push('## 附表')
+    r.appendix.forEach((a) => {
+      if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') }
+    })
+  }
+  const name = `${task.value.module}-task-${task.value.task_id}-report.md`
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = name
+  document.body.appendChild(a); a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  ElMessage.success('报告已下载')
+}
 </script>
 
 <template>
@@ -189,6 +265,51 @@ function onClearHistory() {
         <el-button v-if="rerunChildId" size="small" @click="followRerun">
           查看第 {{ (reviewData.round ?? 0) + 1 }} 轮重跑结果 #{{ rerunChildId }}
         </el-button>
+      </div>
+    </div>
+
+    <!-- AI 报告（plan §13）：四段式 + 重新生成 + 追问 -->
+    <div v-if="task" class="report-panel">
+      <el-divider content-position="left">AI 报告</el-divider>
+      <template v-if="report">
+        <div class="report-summary">{{ report.summary || '' }}</div>
+        <div v-if="report.spatial_desc" class="report-block">
+          <div class="report-label">空间分布</div>
+          <div class="report-text">{{ report.spatial_desc }}</div>
+        </div>
+        <div v-if="report.confidence" class="report-block">
+          <div class="report-label">置信度</div>
+          <div class="report-text">{{ report.confidence }}</div>
+        </div>
+        <div v-for="(s, i) in reportSections" :key="'s' + i" class="report-block">
+          <div class="report-label">{{ s.heading }}</div>
+          <div class="report-text">{{ s.content }}</div>
+        </div>
+        <div v-if="reportAppendix.length" class="report-block">
+          <div class="report-label">附表</div>
+          <div v-for="(a, i) in reportAppendix" :key="'a' + i" class="report-appendix">
+            <div class="report-app-title">{{ a.title }}</div>
+            <pre class="report-app-content">{{ a.content }}</pre>
+          </div>
+        </div>
+        <div v-if="report.generated_at" class="report-time">生成于 {{ report.generated_at }}</div>
+      </template>
+      <div v-else class="report-empty">
+        该任务暂未生成报告。终态任务（审核通过/成功）会自动生成，也可点击下方按钮手动生成。
+      </div>
+      <div class="report-actions">
+        <el-button
+          size="small" type="primary" plain
+          :loading="reportGenerating" :disabled="!reportRegenerable"
+          @click="onGenerateReport"
+        >{{ report ? '重新生成' : '生成报告' }}</el-button>
+        <el-button size="small" :disabled="!report" @click="onDownloadReport">下载报告</el-button>
+        <el-input
+          v-model="questionInput" size="small" class="report-q-input"
+          placeholder="追问：如「为什么北岸浓度高？」（跳转到 AI 对话）"
+          @keyup.enter="onAskQuestion"
+        />
+        <el-button size="small" :disabled="!questionInput.trim()" @click="onAskQuestion">追问</el-button>
       </div>
     </div>
 
@@ -288,4 +409,23 @@ function onClearHistory() {
 .evidence-img { max-width: 100%; max-height: 320px; display: block; }
 .evidence-empty { color: var(--ink-3); font-size: 12px; }
 .review-input { margin-top: 4px; }
+
+/* AI 报告（plan §13） */
+.report-panel { margin-bottom: 4px; }
+.report-summary { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.6; }
+.report-block { margin-top: 8px; }
+.report-label { font-size: 12px; color: var(--ink-3); margin-bottom: 2px; }
+.report-text { font-size: 13px; color: var(--ink-2); line-height: 1.7; word-break: break-word; }
+.report-appendix { margin-top: 6px; }
+.report-app-title { font-size: 12px; color: var(--ink-2); }
+.report-app-content {
+  margin: 4px 0 0; padding: 8px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 6px;
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 200px;
+}
+.report-time { margin-top: 8px; font-size: 11px; color: var(--ink-3); }
+.report-empty { font-size: 12px; color: var(--ink-3); }
+.report-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.report-q-input { flex: 1; min-width: 0; }
 </style>

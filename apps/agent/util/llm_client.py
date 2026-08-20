@@ -4,6 +4,7 @@
 只需改 LLM_BASE_URL / LLM_MODEL，本文件不动。
 """
 import logging
+import time
 
 import requests
 from django.conf import settings
@@ -21,6 +22,20 @@ class LlmUnconfigured(LlmError):
 
 class LlmCancelled(LlmError):
     """用户点击「停止」取消本轮对话（cancel_check 命中）。"""
+
+
+def _should_disable_thinking(model):
+    """是否对当前文本模型关 thinking：仅配置开启且模型名以 qwen 开头时注入 enable_thinking=false。
+
+    与视觉链路 vision.py:_should_disable_thinking 对齐：qwen3 系列默认思考会输出
+    reasoning_content 抢占 max_tokens 预算并显著拉长单次调用耗时（实测 60-70%）。
+    非 qwen 模型（本地 vLLM/其它兼容服务）不注入，避免兼容服务因未知字段报错。
+    """
+    return bool(
+        getattr(settings, "LLM_DISABLE_THINKING", True)
+        and model
+        and str(model).lower().startswith("qwen")
+    )
 
 
 def _endpoint(base_url=None) -> str:
@@ -60,22 +75,38 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=No
         except LlmCancelled:
             raise
 
-    try:
-        post_kwargs = {
-            "timeout": timeout or settings.LLM_TIMEOUT,
-            # 直连 LLM 服务，不走系统代理：部分机器系统代理（如本地抓包/加速
-            # 软件）会返回自身证书导致 SSL 验证失败（unable to get local issuer）
-            "proxies": {"http": None, "https": None},
-        }
+    post_kwargs = {
+        "timeout": timeout or settings.LLM_TIMEOUT,
+        # 直连 LLM 服务，不走系统代理：部分机器系统代理（如本地抓包/加速
+        # 软件）会返回自身证书导致 SSL 验证失败（unable to get local issuer）
+        "proxies": {"http": None, "https": None},
+    }
+    if cancel_check is not None:
+        # 需要取消轮询时才启用流式读取（边读边检查），保持无取消场景行为不变
+        post_kwargs["stream"] = True
+    # 公网瞬态超时（Read timed out / connect）重试：重上下文 agentic 调用常命中，
+    # 数次小抖动多数能自愈，显著降低编排降级到 parse 的概率。每次重试前再查取消令牌。
+    attempts = max(1, int(getattr(settings, "LLM_TIMEOUT_RETRIES", 0)))
+    resp = None
+    last_exc = None
+    for attempt in range(attempts):
         if cancel_check is not None:
-            # 需要取消轮询时才启用流式读取（边读边检查），保持无取消场景行为不变
-            post_kwargs["stream"] = True
-        resp = requests.post(
-            _endpoint(base_url), json=payload, headers=headers, **post_kwargs,
-        )
-    except requests.RequestException as exc:
-        raise LlmError(f"请求 LLM 失败：{exc}")
-
+            try:
+                if cancel_check():
+                    raise LlmCancelled("用户已停止本轮对话")
+            except LlmCancelled:
+                raise
+        try:
+            resp = requests.post(
+                _endpoint(base_url), json=payload, headers=headers, **post_kwargs,
+            )
+            break
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.5 + attempt * 0.5)  # 0.5s / 1.0s … 小退避
+    if resp is None:
+        raise LlmError(f"请求 LLM 失败：{last_exc}")
     try:
         if cancel_check is not None:
             chunks = []
@@ -116,6 +147,9 @@ def chat_completion(messages, *, tools=None, tool_choice=None, temperature=0.2, 
         "temperature": temperature,
         "max_tokens": max_tokens or settings.LLM_MAX_TOKENS,
     }
+    if _should_disable_thinking(payload["model"]):
+        # DashScope compatible-mode 顶层字段；避免 qwen3 思考模式耗尽输出预算/拉长耗时
+        payload["enable_thinking"] = False
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice or "auto"

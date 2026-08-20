@@ -1,10 +1,11 @@
 <script setup>
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import config from '../../config'
 import {
   store, runActions, applyParseResult, clearParseResult,
-  applyPlan, approveAndExecute, stopExecution, startWorkflowExecution,
+  applyPlan, applyWorkflowPlan, approveAndExecute, approveWorkflow,
+  stopExecution, startWorkflowExecution,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
 } from '../../store'
@@ -39,6 +40,10 @@ function buildParseReply(res) {
   // Lead 计划循环：展示计划描述（计划卡片由 store.plan 渲染，含确认按钮）
   if (res.mode === 'plan') {
     return res.plan || '已生成委派计划，请确认。'
+  }
+  // R1 固定流水线计划：展示计划描述（计划卡片由 store.pendingWorkflow 渲染，含确认/修改）
+  if (res.mode === 'plan_workflow') {
+    return res.plan || '已生成固定流水线计划，请确认或修改。'
   }
   // kb / direct / search 等对话类：直接展示模型回复文本（无参数卡片）
   if (res.mode && res.mode !== 'parse') {
@@ -91,6 +96,19 @@ function scrollBottom() {
   })
 }
 
+// ---- 跨节点追问（ResultNode「追问」）----
+// ResultNode 报告面板把追问文本写入 store.pendingQuestion，本节点 watch 到后跳转并发送
+watch(
+  () => store.pendingQuestion,
+  (q) => {
+    if (q) {
+      const text = store.pendingQuestion
+      store.pendingQuestion = null
+      send({ text })
+    }
+  }
+)
+
 // ---- 对话记忆（长期记忆：恢复/历史/摘要）----
 onMounted(() => {
   restoreConversation()
@@ -134,8 +152,9 @@ async function onHistoryCommand(cmd) {
   }
 }
 
-async function send() {
-  const text = input.value.trim()
+async function send(payload) {
+  // 支持跨节点追问（ResultNode「追问」→ store.pendingQuestion）：payload.text 为预填消息
+  const text = (payload?.text ?? input.value).trim()
   if (!text || store.aiThinking) return
   input.value = ''
   store.messages.push({ role: 'user', content: text })
@@ -152,6 +171,7 @@ async function send() {
       const cid = await ensureConversation()
       const tifRaw = store.uploadFiles[0]?.raw
       const tifFile = tifRaw instanceof File ? tifRaw : null
+      const tifRef = tifFile ? null : (store.uploadFiles[0]?.__previewRef || null)
       const res = await parseParams({
         module: store.moduleLocked ? store.moduleKey : '',
         message: text,
@@ -162,6 +182,7 @@ async function send() {
         files,
         conversationId: cid,
         tifFile: store.vectorRefineEnabled ? tifFile : null,
+        tifRef: store.vectorRefineEnabled ? tifRef : null,
         signal: abort.signal,
       })
       store.conversationId = res.conversation_id || cid
@@ -177,6 +198,9 @@ async function send() {
       })
       if (res.mode === 'plan') {
         applyPlan(res) // Lead 计划循环：填待确认计划卡片（不推算法节点）
+      } else if (res.mode === 'plan_workflow') {
+        // R1 固定流水线计划提案：渲染待确认卡片（无 run_id，不启动），确认/修改再走
+        applyWorkflowPlan(res)
       } else if (res.mode === 'parse') {
         applyParseResult(res)
       } else if (res.mode === 'workflow' && res.run_id) {
@@ -238,6 +262,15 @@ function confirmAndSubmit() {
   }
   clearParseResult()
   store.submit()
+}
+
+// 固定流水线计划确认（R1）：带 approved_workflow 重发 → 启动流水线（run_id）自动接续 /stream
+async function onApproveWorkflow() {
+  const res = await approveWorkflow()
+  if (!res) return
+  store.messages.push({ role: 'ai', content: buildParseReply(res) })
+  scrollBottom()
+  loadConversations() // 刷新历史会话列表的条数
 }
 </script>
 
@@ -314,6 +347,36 @@ function confirmAndSubmit() {
           <el-button size="small" type="primary" :disabled="store.executing" @click="approveAndExecute">
             确认执行
           </el-button>
+        </div>
+      </div>
+
+      <!-- 固定流水线计划卡片（R1，plan_workflow）：确认 → approved_workflow 启动；修改 → 对话输入 -->
+      <div v-if="store.pendingWorkflow" class="plan-card wf-card">
+        <div class="param-title">
+          <span>固定流水线计划</span>
+          <el-tag size="small" effect="plain" :type="store.pendingWorkflow.revised ? 'warning' : 'success'">
+            {{ store.pendingWorkflow.revised ? '已修订，待确认' : '待确认' }}
+          </el-tag>
+        </div>
+        <div class="plan-desc">{{ store.pendingWorkflow.plan }}</div>
+        <div class="plan-step" v-for="(s, i) in store.pendingWorkflow.steps" :key="i">
+          <span class="plan-step-idx">{{ i + 1 }}</span>
+          <span class="plan-step-body">
+            <code class="plan-agent">{{ s.label || s.node }}</code>
+          </span>
+        </div>
+        <div class="plan-actions">
+          <el-button
+            size="small"
+            type="primary"
+            :disabled="store.aiThinking || store.executing"
+            @click="onApproveWorkflow"
+          >
+            {{ store.pendingWorkflow.workflow_id ? '确认执行' : '确认按通用编排执行' }}
+          </el-button>
+        </div>
+        <div class="wf-hint" v-if="store.pendingWorkflow.workflow_id">
+          不满意？直接在下方对话输入修改意见即可（仅修订计划，不会立即执行）。
         </div>
       </div>
 
@@ -487,6 +550,8 @@ function confirmAndSubmit() {
 }
 .plan-task { color: var(--ink); word-break: break-word; }
 .plan-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.wf-card { border-left-color: var(--pine); }
+.wf-hint { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-2); color: var(--ink-3); font-size: 11px; }
 
 /* Lead 执行循环进度条 */
 .exec-card {

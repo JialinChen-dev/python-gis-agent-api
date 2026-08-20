@@ -31,6 +31,7 @@ from .serializers import (
     ParseRequestSerializer,
     PrecheckSerializer,
     RefineBboxRequestSerializer,
+    ReportTriggerSerializer,
     ReviewTriggerSerializer,
 )
 
@@ -90,7 +91,8 @@ class ParseViewSet(viewsets.ViewSet):
         serializer = ParseRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理
+        # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理。
+        # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
         tif_path = None
         tmp_dir = None
         tif_file = data.get("tif_file")
@@ -102,6 +104,8 @@ class ParseViewSet(viewsets.ViewSet):
                 for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
             tif_path = str(dest)
+        elif data.get("tif_ref"):
+            tif_path = data["tif_ref"]
         try:
             result = run_parse(
                 message=data["message"],
@@ -111,6 +115,7 @@ class ParseViewSet(viewsets.ViewSet):
                 conversation_id=data.get("conversation_id") or None,
                 tif_path=tif_path,
                 approved_plan=data.get("approved_plan"),
+                approved_workflow=data.get("approved_workflow"),
             )
         except Conversation.DoesNotExist:
             return Response(
@@ -288,6 +293,26 @@ class ParseViewSet(viewsets.ViewSet):
         serializer.is_valid(raise_exception=True)
         task_id = serializer.validated_data["task_id"]
         task, _review = run_task_review_impl(task_id, auto_rerun=False)
+        if task is None:
+            return Response(
+                {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(task.to_dict(request=request))
+
+    @action(detail=False, methods=["post"])
+    def report(self, request):
+        """手动生成/重新生成报告（plan §13.5 手动触发）：POST /api/v1/llm/report，body {task_id}。
+
+        同步跑一次报告生成并覆盖写 result_data['report']（幂等重生成），供「重新生成」与
+        测试使用。任务不存在 → 404。
+        """
+        from apps.agent.tasks.report import run_task_report_impl
+
+        serializer = ReportTriggerSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        task_id = serializer.validated_data["task_id"]
+        task, _report = run_task_report_impl(task_id)
         if task is None:
             return Response(
                 {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},

@@ -186,8 +186,15 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-plus")
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "30"))
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "1024"))
+# 公网 LLM/Https 请求超时/瞬时抖动的自动重试次数（0=不重试）。orchestrate/lead_decide 等
+# 重上下文 agentic 调用常触发 dashscope Read timed out，重试可显著降低降级到 parse 的概率。
+LLM_TIMEOUT_RETRIES = int(os.environ.get("LLM_TIMEOUT_RETRIES", "2"))
 # parse 接口失败时是否回灌校验错误重试一次
 LLM_RETRY = os.environ.get("LLM_RETRY", "true").lower() == "true"
+# 文本链路对 qwen 系列关闭思考模式（enable_thinking=false）：qwen3 系列默认思考会输出
+# reasoning_content 抢占 max_tokens 预算、单次调用耗时翻倍；与视觉链路 LLM_VISION_DISABLE_THINKING 对齐。
+# 非 qwen 模型（本地 vLLM/其它兼容服务）不注入，避免未知字段报错。
+LLM_DISABLE_THINKING = os.environ.get("LLM_DISABLE_THINKING", "true").lower() == "true"
 # 本地地名参照表开关（查表优先，避免模型猜地名）
 LLM_GAZETTEER_ENABLED = os.environ.get("LLM_GAZETTEER_ENABLED", "true").lower() == "true"
 
@@ -269,6 +276,8 @@ AGENT_DELEGATE_MAX_ROUNDS = int(os.environ.get("AGENT_DELEGATE_MAX_ROUNDS", "3")
 AGENT_PLAN_REQUIRE_APPROVAL = os.environ.get("AGENT_PLAN_REQUIRE_APPROVAL", "true").lower() in ("1", "true", "yes")
 # 确认点挂起超时（秒）：子 agent 挂起等用户答复，超时按拒绝处理走熔断路径
 AGENT_CONFIRM_TIMEOUT = int(os.environ.get("AGENT_CONFIRM_TIMEOUT", "300"))
+# R1 待确认流水线计划暂存 TTL（秒）：Lead 计划先行登记（planstate.py），超时未确认即过期
+AGENT_PLAN_TTL = int(os.environ.get("AGENT_PLAN_TTL", "300"))
 
 # === 阶段四：执行游标 + 并行委派（plan §8.8）===
 # 并行委派 worker 上限（按子 agent 分组并发；当前单 agent 自动退化为串行）
@@ -313,6 +322,9 @@ PLANNER_ENABLED = os.environ.get("PLANNER_ENABLED", "true").lower() in ("1", "tr
 PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "") or LLM_MODEL
 # LLM 升级触发阈值：历史样本数达到该值且规则与历史冲突时才需 LLM 权衡（§9.5 触发③）
 PLANNER_MIN_HISTORY = int(os.environ.get("PLANNER_MIN_HISTORY", "5"))
+# §3.2 planner 合并优先级（merge_plan_params）："user"=用户/Lead 明确指定优先、planner 只补缺；
+# "planner"=规划值覆盖（旧行为，供回归对照）
+PLANNER_PRIORITY = os.environ.get("PLANNER_PRIORITY", "user")
 
 # === Review Agent：审核-反思-重跑闭环（plan §10，阶段六）===
 # 总开关：false 时 review 不注册进 AGENTS、信号不派发（人工复核/手动重审端点仍可用）
@@ -333,6 +345,20 @@ REVIEW_CONVERGENCE_WINDOW = int(os.environ.get("REVIEW_CONVERGENCE_WINDOW", "2")
 REVIEW_VLM_MAX_SIDE = int(os.environ.get("REVIEW_VLM_MAX_SIDE", "1024"))
 # 审核栅格统计降采样边长（内存有界）
 REVIEW_STATS_MAX_SIDE = int(os.environ.get("REVIEW_STATS_MAX_SIDE", "512"))
+
+# === Report Agent：AI 报告生成 + 交互式问答（plan §13，阶段八）===
+# 总开关：false 时 report 不注册进 AGENTS、信号不派发（手动端点仍可用）
+REPORT_ENABLED = os.environ.get("REPORT_ENABLED", "true").lower() in ("1", "true", "yes")
+# 报告生成模型（四段式正文 + visual 追问判答）；未设回退 LLM_MODEL
+REPORT_MODEL = os.environ.get("REPORT_MODEL", "") or LLM_MODEL
+# 任务终态自动入队报告生成（信号钩子）；false = 仅手动触发（POST /llm/report）
+REPORT_TASK_HOOK = os.environ.get("REPORT_TASK_HOOK", "true").lower() in ("1", "true", "yes")
+# VLM 结果图视觉描述辅助归因（仅渲染图 512px，原始 TIF 不外发，红线#3 论证同 review）
+REPORT_VLM_ENABLED = os.environ.get("REPORT_VLM_ENABLED", "true").lower() in ("1", "true", "yes")
+# 报告正文生成 token 预算
+REPORT_MAX_TOKENS = int(os.environ.get("REPORT_MAX_TOKENS", "2048"))
+# report_qa 交互问答回复 token 预算
+REPORT_QA_MAX_TOKENS = int(os.environ.get("REPORT_QA_MAX_TOKENS", "2048"))
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

@@ -245,14 +245,25 @@ def llm_triggers(module, rule_params, metadata=None, histogram=None, history=Non
 
 
 def merge_plan_params(llm_params, plan_params, module):
-    """合并：{**llm_params, **plan_params}（planner 规划值优先，§9.6）。
+    """合并执行参数（§9.6，用户需求对齐修订）：**用户/Lead 提取优先，planner 只补未指定项**。
 
     - `plan_params`（planner 输出）过白名单校验——防 planner/LLM 注入任意参数；
     - `llm_params`（Lead 解析出的算法参数，已过 schema 白名单，如 province/area_name）
       原样保留，不整体过可规划白名单（否则会误剔除合法算法参数）。
+    - 优先级默认 `"user"`：`{**plan_params, **llm_params}`——即用户/Lead**已明确**指定的字段
+      （含 algo/red_band 等）不被 planner 历史众数/影像推断覆盖；planner 只补 `llm_params`
+      未出现的影像驱动字段。`PLANNER_PRIORITY="planner"` 时回退原「规划值优先」`{**llm_params, **plan_params}`。
     返回 (merged, dropped)；dropped 为 plan_params 中被剔除的字段列表。
     """
     valid_plan, dropped = validate_plan_params(module, plan_params or {})
-    merged = dict(llm_params or {})
-    merged.update(valid_plan)
+    base = dict(llm_params or {})
+    if _priority() == "planner":
+        merged = {**base, **valid_plan}
+    else:
+        merged = {**valid_plan, **base}
     return merged, dropped
+
+
+def _priority() -> str:
+    """合并优先级：`PLANNER_PRIORITY`（"user" 默认 | "planner"）。"""
+    return str(getattr(settings, "PLANNER_PRIORITY", "user") or "user").lower()

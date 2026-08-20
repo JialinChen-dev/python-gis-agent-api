@@ -5,6 +5,7 @@ import {
   listConversations, createConversation, getConversation,
   deleteConversation as deleteConversationApi, summarizeConversation,
   refineVector, streamExecution, confirmPoint, cancelParse, uploadPreview,
+  parseParams,
 } from './api'
 import { MODULES, getModule } from './modules'
 import config from './config'
@@ -138,6 +139,9 @@ export const store = reactive({
   // ---- Lead 双循环编排（plan §8：计划循环 + 执行循环）----
   // 待确认委派计划（parse 响应 mode=plan 时填充；确认后进入 SSE 执行循环）
   plan: null,
+  // WorkflowTool 固定流水线待确认计划（parse 响应 mode=plan_workflow 时填充；R1，无 run_id）：
+  // 确认 → approveWorkflow（approved_workflow）真正启动；修改 → 下方对话输入修订
+  pendingWorkflow: null,
   // WorkflowTool 流水线运行号（assistant 消息 mode=workflow 时填充，前端自动接续 /stream）
   workflowRunId: null,
   // 执行循环进行中（SSE /stream 长连接）
@@ -163,6 +167,9 @@ export const store = reactive({
     },
   ],
   aiThinking: false,
+
+  // ---- 跨节点追问（report_qa）：ResultNode「追问」写入，AiChatNode watch 消费跳转到对话 ----
+  pendingQuestion: null,
 
   // ---- 对话记忆（长期记忆：MySQL 会话持久化）----
   conversationId: loadConvId(),
@@ -248,6 +255,14 @@ export function clearParseResult() {
 }
 
 // ---------------- Lead 双循环编排（plan §8）----------------
+// 恢复条目（刷新恢复，无 raw File，仅 __previewRef=preview 落盘 TIF 路径）经 tif_ref 复用
+// TIF 免二次上传；新上传条目（有 raw File）走 tif_file。二者二选一，后端 serializer 同校验。
+function resolveTifPayload() {
+  const first = store.uploadFiles[0] || {}
+  const raw = first.raw
+  if (raw instanceof File) return { tifFile: raw, tifRef: null }
+  return { tifFile: null, tifRef: first.__previewRef || null }
+}
 // applyPlan：parse 响应 mode=plan 时填充待确认计划（不填参数卡片、不推算法节点）
 export function applyPlan(res) {
   if (!res || res.mode !== 'plan') return
@@ -257,6 +272,79 @@ export function applyPlan(res) {
     awaiting_approval: res.awaiting_approval,
   }
   store.parseResult = null
+}
+
+// applyWorkflowPlan：WorkflowTool 固定流水线计划提案（parse 响应 mode=plan_workflow，R1）。
+// 无 run_id → 仅登记待确认计划（含 workflow_id/inputs/plan/steps），前端据此渲染确认卡片，
+// 绝不静默启动；确认/修改走 approveWorkflow / 对话输入。
+export function applyWorkflowPlan(res) {
+  if (!res || res.mode !== 'plan_workflow') return
+  store.pendingWorkflow = {
+    workflow_id: res.workflow_id || '',
+    inputs: res.inputs || {},
+    plan: res.plan,
+    steps: res.steps || [],
+    awaiting_approval: res.awaiting_approval,
+    revised: !!res.revised,
+  }
+  store.parseResult = null
+  store.plan = null
+}
+
+// approveWorkflow：用户确认固定流水线计划（R1）→ 带 approved_workflow 重发 parse 真正启动。
+// 返回 parse 响应（供调用方 buildParseReply 渲染 AI 回复）；workflow_id 为空（确认「按通用
+// 编排执行」）后端回退通用 parse。启动成功返回 mode=workflow+run_id → 自动接续 /stream。
+export async function approveWorkflow() {
+  const wf = store.pendingWorkflow
+  if (!wf || store.executing) {
+    if (!wf) ElMessage.info('暂无待确认的固定流水线计划')
+    return null
+  }
+  if (store.aiThinking) return null
+  const confirmText = '确认执行该固定流水线计划'
+  const cid = await ensureConversation()
+  const { tifFile, tifRef } = resolveTifPayload()
+  store.messages.push({ role: 'user', content: confirmText })
+  store.aiThinking = true
+  try {
+    const res = await parseParams({
+      module: store.moduleLocked ? store.moduleKey : '',
+      message: confirmText,
+      conversationId: cid,
+      tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
+      approvedWorkflow: { workflow_id: wf.workflow_id || '', inputs: wf.inputs || {} },
+    })
+    store.conversationId = res.conversation_id || cid
+    store.contextPercent = res.context_percent ?? store.contextPercent
+    if (res.summary_triggered) {
+      store.summaryTriggered = true
+      store.messages.push({ role: 'system', content: '系统已将较早对话压缩为摘要，以保持上下文高效。' })
+    }
+    ;(res.notices || []).forEach((n) => store.messages.push({ role: 'system', content: `⚠ ${n}` }))
+    if (res.mode === 'workflow' && res.run_id) {
+      // 流水线已启动：清掉计划卡片，自动接续 SSE 执行
+      store.pendingWorkflow = null
+      store.workflowRunId = res.run_id
+      store.messages.push({ role: 'system', content: `⏳ 工作流「${res.workflow_id}」已启动，正在接续执行…` })
+      startWorkflowExecution(res.run_id)
+    } else if (res.mode === 'plan_workflow') {
+      // 后端仍返回待确认（罕见）：覆盖展示
+      applyWorkflowPlan(res)
+    } else if (res.mode === 'plan') {
+      applyPlan(res)
+    } else if (res.mode === 'parse') {
+      applyParseResult(res)
+    } else {
+      clearParseResult()
+    }
+    return res
+  } catch (e) {
+    store.messages.push({ role: 'system', content: `⚠ 确认操作失败：${e.message}` })
+    return null
+  } finally {
+    store.aiThinking = false
+  }
 }
 
 // handleStreamEvent：处理 SSE /stream 事件流（进度 / 轨迹 / 确认点 / 完成）
@@ -284,11 +372,13 @@ export function handleStreamEvent(ev) {
     }
     case 'agent_confirm_request':
       // 确认点：弹窗询问用户（LeadConfirmDialog.vue 消费）
+      // content：可选扩展（R2 VLM 精修确认门）——orig/refined 预览图 base64 + 面数/置信度
       store.leadConfirmPending = {
         visible: true,
         confirmId: ev.confirm_id,
         question: ev.question,
         options: ev.options || [],
+        content: ev.content || null,
         resolve: null,
       }
       break
@@ -326,13 +416,13 @@ export async function approveAndExecute() {
   store.execTrace = []
   store.execProgress = { current: 0, total: p.steps.length, agent: '', task: '' }
   store.plan = null // 清掉计划卡片，进入执行
-  const tifRaw = store.uploadFiles[0]?.raw
-  const tifFile = tifRaw instanceof File ? tifRaw : null
+  const { tifFile, tifRef } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       plan: { steps: p.steps },
       tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })
@@ -367,13 +457,13 @@ export async function startWorkflowExecution(runId) {
   store.executing = true
   store.execTrace = []
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
-  const tifRaw = store.uploadFiles[0]?.raw
-  const tifFile = tifRaw instanceof File ? tifRaw : null
+  const { tifFile, tifRef } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       workflowRunId: runId,
       tifFile: store.vectorRefineEnabled ? tifFile : null,
+      tifRef: store.vectorRefineEnabled ? tifRef : null,
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })
@@ -433,12 +523,18 @@ export async function loadConversation(id) {
     return { role: 'user', content: m.content }
   })
   if (msgs.length) store.messages = msgs
-  // 重建参数卡片 / 委派计划卡片 / WorkflowTool 运行：取最后一条 assistant 消息
+  // 重建参数卡片 / 委派计划卡片 / 固定流水线计划 / WorkflowTool 运行：取最后一条 assistant 消息
   store.parseResult = null
   store.plan = null
+  store.pendingWorkflow = null
   store.workflowRunId = null
   for (let i = msgs.length - 1; i >= 0; i--) {
     const d = msgs[i]._data
+    if (d?.mode === 'plan_workflow') {
+      // R1 固定流水线计划（跨刷新恢复）：重建待确认卡片（无 run_id，需重新确认/修改）
+      applyWorkflowPlan(d)
+      break
+    }
     if (d?.mode === 'plan' && d.steps) {
       store.plan = { plan: d.plan, steps: d.steps, awaiting_approval: d.awaiting_approval }
       break
@@ -470,6 +566,7 @@ export async function startNewConversation() {
   store.summaryTriggered = false
   store.parseResult = null
   store.plan = null
+  store.pendingWorkflow = null
   store.workflowRunId = null
   store.executing = false
   store.execAbort = null
@@ -814,6 +911,7 @@ export function resetWorkflow() {
   store.params = defaultParams(store.moduleKey)
   store.parseResult = null
   store.plan = null
+  store.pendingWorkflow = null
   store.executing = false
   store.execAbort = null
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }

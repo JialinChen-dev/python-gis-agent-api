@@ -41,7 +41,7 @@ from .prompts import (
 logger = logging.getLogger(__name__)
 
 # 可委派的子 agent 名（Lead 自身不可委派给自己；§12.2 llm_param 并入，做单轮提取）
-_SUB_AGENT_NAMES = ("vlm_vector", "planner", "llm_param")
+_SUB_AGENT_NAMES = ("vlm_vector", "planner", "llm_param", "report")
 
 
 def build_agents_catalog():

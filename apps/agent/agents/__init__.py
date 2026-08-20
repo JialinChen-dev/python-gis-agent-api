@@ -23,6 +23,7 @@ AGENT_CHOICES = [
     ("vlm_vector", "vlm_vector"),
     ("planner", "planner"),
     ("review", "review"),
+    ("report", "report"),
 ]
 
 

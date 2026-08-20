@@ -321,6 +321,15 @@ class ReviewTriggerSerializer(serializers.Serializer):
     task_id = serializers.IntegerField(help_text="待重审任务 ID")
 
 
+class ReportTriggerSerializer(serializers.Serializer):
+    """手动生成/重新生成报告：POST /api/v1/llm/report（plan §13.5 手动触发）。
+
+    body {task_id}：同步跑一次报告生成并覆盖写 result_data['report']（幂等重生成）。
+    """
+
+    task_id = serializers.IntegerField(help_text="待生成报告的任务 ID")
+
+
 class ConversationMessageSerializer(serializers.ModelSerializer):
     class Meta:
         model = ConversationMessage

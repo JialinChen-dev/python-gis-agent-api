@@ -31,6 +31,7 @@ from .serializers import (
     ParseRequestSerializer,
     PrecheckSerializer,
     RefineBboxRequestSerializer,
+    ReportTriggerSerializer,
     ReviewTriggerSerializer,
 )
 
@@ -288,6 +289,26 @@ class ParseViewSet(viewsets.ViewSet):
         serializer.is_valid(raise_exception=True)
         task_id = serializer.validated_data["task_id"]
         task, _review = run_task_review_impl(task_id, auto_rerun=False)
+        if task is None:
+            return Response(
+                {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(task.to_dict(request=request))
+
+    @action(detail=False, methods=["post"])
+    def report(self, request):
+        """手动生成/重新生成报告（plan §13.5 手动触发）：POST /api/v1/llm/report，body {task_id}。
+
+        同步跑一次报告生成并覆盖写 result_data['report']（幂等重生成），供「重新生成」与
+        测试使用。任务不存在 → 404。
+        """
+        from apps.agent.tasks.report import run_task_report_impl
+
+        serializer = ReportTriggerSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        task_id = serializer.validated_data["task_id"]
+        task, _report = run_task_report_impl(task_id)
         if task is None:
             return Response(
                 {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},

@@ -334,6 +334,20 @@ REVIEW_VLM_MAX_SIDE = int(os.environ.get("REVIEW_VLM_MAX_SIDE", "1024"))
 # 审核栅格统计降采样边长（内存有界）
 REVIEW_STATS_MAX_SIDE = int(os.environ.get("REVIEW_STATS_MAX_SIDE", "512"))
 
+# === Report Agent：AI 报告生成 + 交互式问答（plan §13，阶段八）===
+# 总开关：false 时 report 不注册进 AGENTS、信号不派发（手动端点仍可用）
+REPORT_ENABLED = os.environ.get("REPORT_ENABLED", "true").lower() in ("1", "true", "yes")
+# 报告生成模型（四段式正文 + visual 追问判答）；未设回退 LLM_MODEL
+REPORT_MODEL = os.environ.get("REPORT_MODEL", "") or LLM_MODEL
+# 任务终态自动入队报告生成（信号钩子）；false = 仅手动触发（POST /llm/report）
+REPORT_TASK_HOOK = os.environ.get("REPORT_TASK_HOOK", "true").lower() in ("1", "true", "yes")
+# VLM 结果图视觉描述辅助归因（仅渲染图 512px，原始 TIF 不外发，红线#3 论证同 review）
+REPORT_VLM_ENABLED = os.environ.get("REPORT_VLM_ENABLED", "true").lower() in ("1", "true", "yes")
+# 报告正文生成 token 预算
+REPORT_MAX_TOKENS = int(os.environ.get("REPORT_MAX_TOKENS", "2048"))
+# report_qa 交互问答回复 token 预算
+REPORT_QA_MAX_TOKENS = int(os.environ.get("REPORT_QA_MAX_TOKENS", "2048"))
+
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(
     "WATER_AUTO_WATERBODY_PATH",

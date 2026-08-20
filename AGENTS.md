@@ -181,12 +181,15 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   超时按拒绝走熔断 + notice）。
 - **前端**（`frontend/src/`）：`api.js` 新增 `streamExecution`（SSE 事件流消费）、
   `confirmPoint`、`parseParams` 支持 `approvedPlan`、`cancelParse` 支持 `scope`；
-  `store.js` 新增 Lead 编排状态（`plan`/`executing`/`execProgress`/`execTrace`/
-  `leadConfirmPending`）+ 动作（`applyPlan`/`approveAndExecute`/`handleStreamEvent`/
-  `answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue` 计划卡片（步骤列表 + 「确认执行」
-  按钮）+ 执行进度条（`execProgress` 驱动）+ 停止键停执行循环；`LeadConfirmDialog.vue`
-  确认点弹窗（question/options/反馈输入框，确认/拒绝作答）；`loadConversation` 恢复会话时
-  重建计划卡片（mode=plan 的 assistant 消息）。
+  `store.js` 新增 Lead 编排状态（`plan`/`pendingWorkflow`/`executing`/`execProgress`/
+  `execTrace`/`leadConfirmPending`）+ 动作（`applyPlan`/`applyWorkflowPlan`/`approveAndExecute`/
+  `approveWorkflow`/`handleStreamEvent`/`answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue`
+  计划卡片（步骤列表 + 「确认执行」按钮）+ **固定流水线计划卡片（`pendingWorkflow`，R1
+  |=`plan_workflow`：确认 → `onApproveWorkflow`（带 `approved_workflow={workflow_id, inputs}`
+  重发，启动后自动接续 /stream）+ 修改提示走对话）** + 执行进度条（`execProgress` 驱动）+
+  停止键停执行循环；`LeadConfirmDialog.vue` 确认点弹窗（question/options/反馈输入框 +
+  R2 VLM 精修确认 content 原面/精修面渲染图并排对比）；`loadConversation` 恢复会话时重建
+  `pendingWorkflow`/计划卡片（mode=plan_workflow / mode=plan 的 assistant 消息）。
 - **跨会话执行游标（阶段四，`apps/agent/util/execstate.py`）**：Redis key
   `llm:exec:{agent}:{conversation_id}`（内存降级 `_MEM_EXEC`）。`begin_exec`（fresh active → busy
   供 409；stale/终态 → 接管复用进度）、`is_busy`/`get_exec`/`touch_exec`/`append_trace`/`mark_done`/

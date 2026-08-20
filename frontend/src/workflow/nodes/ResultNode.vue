@@ -145,6 +145,46 @@ function onAskQuestion() {
   questionInput.value = ''
   ElMessage.success('已跳转到 AI 对话节点提问')
 }
+
+// 下载报告：把四段式 result_data.report 序列化成 Markdown 文本，浏览器端触发下载（无需后端）。
+// 报告已随任务详情拉到前端，纯前端导出。
+function onDownloadReport() {
+  const r = report.value
+  if (!r || !task.value) {
+    ElMessage.info('暂无报告可下载')
+    return
+  }
+  const lines = []
+  const push = (t) => { if (t) lines.push(String(t).trim()) }
+  push(`# ${task.value.module || ''} 任务报告 #${task.value.task_id}`)
+  push('')
+  push(`> 任务状态：${statusMeta[task.value.status]?.text || task.value.status}`)
+  if (r.generated_at) push(`> 生成时间：${r.generated_at}`)
+  push('')
+  push('## 结论')
+  push(r.summary || '')
+  push('')
+  if (r.spatial_desc) { push('## 空间分布'); push(r.spatial_desc); push('') }
+  if (r.confidence) { push('## 置信度'); push(r.confidence); push('') }
+  ;(r.sections || []).forEach((s) => {
+    if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') }
+  })
+  if ((r.appendix || []).length) {
+    push('## 附表')
+    r.appendix.forEach((a) => {
+      if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') }
+    })
+  }
+  const name = `${task.value.module}-task-${task.value.task_id}-report.md`
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = name
+  document.body.appendChild(a); a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  ElMessage.success('报告已下载')
+}
 </script>
 
 <template>
@@ -263,6 +303,7 @@ function onAskQuestion() {
           :loading="reportGenerating" :disabled="!reportRegenerable"
           @click="onGenerateReport"
         >{{ report ? '重新生成' : '生成报告' }}</el-button>
+        <el-button size="small" :disabled="!report" @click="onDownloadReport">下载报告</el-button>
         <el-input
           v-model="questionInput" size="small" class="report-q-input"
           placeholder="追问：如「为什么北岸浓度高？」（跳转到 AI 对话）"

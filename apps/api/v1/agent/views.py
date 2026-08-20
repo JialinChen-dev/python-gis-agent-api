@@ -112,6 +112,7 @@ class ParseViewSet(viewsets.ViewSet):
                 conversation_id=data.get("conversation_id") or None,
                 tif_path=tif_path,
                 approved_plan=data.get("approved_plan"),
+                approved_workflow=data.get("approved_workflow"),
             )
         except Conversation.DoesNotExist:
             return Response(

@@ -111,6 +111,13 @@ class ParseRequestSerializer(serializers.Serializer):
         required=False, allow_null=True,
         help_text='用户确认的委派计划（含 steps 列表），提供后跳过计划段直接执行',
     )
+    approved_workflow = serializers.JSONField(
+        required=False, allow_null=True,
+        help_text=(
+            '可选（R1 计划先行确认）：用户确认的固定流水线 {"workflow_id", "inputs"}，'
+            '提供后启动工作流并返回 run_id；workflow_id 为空表确认「按通用编排执行」→ 走通用 parse',
+        ),
+    )
 
     allowed_extensions = [".tif", ".tiff"]
     max_upload_size_mb = 2048

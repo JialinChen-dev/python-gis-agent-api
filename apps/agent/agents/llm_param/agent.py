@@ -686,11 +686,16 @@ def extract_single_shot(message, *, module=None, prev_module=None, prev_params=N
 
 
 def run_parse(message, history=None, module=None, files=None, conversation_id=None,
-              tif_path=None, approved_plan=None):
-    """对外入口（模块级，兼容旧调用）：委派给 Lead 主智能体单例（§12 Lead=唯一对话出口）。"""
+              tif_path=None, approved_plan=None, approved_workflow=None):
+    """对外入口（模块级，兼容旧调用）：委派给 Lead 主智能体单例（§12 Lead=唯一对话出口）。
+
+    approved_workflow：R1 确认的固定流水线（含 workflow_id/inputs）→ 启动；workflow_id 为空
+    表确认「按通用编排执行」→ 走通用 parse。
+    """
     from ..lead.agent import run_lead_parse
 
     return run_lead_parse(
         message, history=history, module=module, files=files,
         conversation_id=conversation_id, tif_path=tif_path, approved_plan=approved_plan,
+        approved_workflow=approved_workflow,
     )

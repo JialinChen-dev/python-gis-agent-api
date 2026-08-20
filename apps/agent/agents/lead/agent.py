@@ -38,6 +38,7 @@ from .prompts import (
 )
 from . import rag
 from .orchestrate import (
+    _orchestrator_chat,
     execute_plan,
     generate_unified_reply,
     lead_decide,
@@ -47,6 +48,7 @@ from .orchestrate import (
     resume_workflow_executor,
     start_workflow_executor,
 )
+from ...util.planstate import clear_pending_plan, load_pending_plan, save_pending_plan
 
 logger = logging.getLogger(__name__)
 
@@ -120,18 +122,43 @@ class LeadAgent(BaseAgent):
 
     def run(self, message, history=None, module=None, files=None,
             conversation_id=None, tif_path=None, approved_plan=None,
-            cancel_check=None):
+            approved_workflow=None, cancel_check=None):
         """Lead 对话入口：lead_decide → 分发 → parse（计划循环+参数门+主循环）。
 
         - approved_plan：用户确认的委派计划，提供后跳过 lead_decide 直接 parse；
+        - approved_workflow：用户确认的**固定流水线**（含 workflow_id/inputs，前端在
+          收到 `mode="plan_workflow"` 计划后带此重发）→ 真正启动工作流（R1 §1.3）；
+        - 待确认计划存在且本轮非确认 → 不启动，Lead 依用户说法修订计划（R1 §1.3）；
         - 返回 dict（含 conversation_id/context_percent/notices 等），语义同旧 run_parse。
         """
         context = _classify_context(conversation_id)
-        if approved_plan:
+
+        # R1 批准固定流水线：确认后真正启动（复用 _persist_workflow 落 run_id）
+        if approved_workflow:
+            launched = self._try_approved_launch(
+                message, conversation_id, approved_workflow, cancel_check=cancel_check,
+            )
+            if launched is not None:
+                return launched
+            # workflow_id 为空 → 确认「按通用编排执行」：清挂起计划，回落常规编排
+            clear_pending_plan(conversation_id) if conversation_id else None
+            if not conversation_id:
+                conversation_id = Conversation.objects.create(agent=_AGENT).id
+            cancel.clear(conversation_id, agent=_AGENT)
+            intent, notice = "parse", None
+            decision = {"intent": "parse", "awaiting_approval": False}
+        elif load_pending_plan(conversation_id) if conversation_id else None:
+            # R1 修订固定流水线：有待确认计划且本轮非确认 → 不启动，Lead 依修改意见修订
+            return self._revise_workflow_plan(
+                message, conversation_id,
+                load_pending_plan(conversation_id), tif_path,
+                cancel_check=cancel_check,
+            )
+        elif approved_plan:
             intent, notice, decision = "parse", None, None
         else:
-            # WorkflowTool 分支（§6/§7）：模型判定匹配已知流水线 → start_workflow 返回
-            # run_id；未匹配（返回 None）→ 回退常规 lead_decide 编排
+            # WorkflowTool 分支（§6/§7）：模型判定匹配已知流水线 → 产出**计划提案**
+            # （mode="plan_workflow"，不启动）；未匹配（返回 None）→ 回退常规编排
             wf_result = self._try_workflow(
                 message, conversation_id, tif_path,
                 cancel_check=cancel_check,
@@ -152,16 +179,20 @@ class LeadAgent(BaseAgent):
 
     # ---------------- WorkflowTool 分支（docs/WorkflowTool工作流工具方案.md §5 ①-②）----------------
     def _try_workflow(self, message, conversation_id, tif_path, cancel_check=None):
-        """模型判定匹配已知流水线 → 调 start_workflow；返回含 run_id 的 assistant 结果。
+        """模型判定匹配已知流水线 → 产出**计划提案**（mode="plan_workflow"，不启动）。
 
-        - 工具循环（≤ WORKFLOW_MAX_STEPS）：start/query/resume 三工具，executor 注入
-          （start_workflow_executor 等，轻量登记 journal，执行走 SSE）；
-        - 模型未调 start_workflow → 返回 None（Lead 回退常规编排，多一轮 LLM 换取
-          匹配判定准确，方案 §11 token 收益在流水线场景净省）；
-        - 启动成功 → `_persist_workflow` 落 user/assistant 消息（data 含 run_id），
-          前端识别 run_id 自动调 /stream 接续执行。
+        R1（固定流水线计划先行 §1.2）：
+        - 工具循环（≤ WORKFLOW_MAX_STEPS）：start/query/resume 三工具；
+        - 模型调 start_workflow 时**不真正启动、不登记 journal**，仅本地校验 inputs 并记录
+          提案（workflow_id+inputs）；
+        - 循环收敛且提案非空 → 组装计划文案 + 节点 steps，`save_pending_plan` 登记待确认计划，
+          `_persist_workflow` 落 mode="plan_workflow"（**无 run_id**），前端据此等确认/修改，
+          绝不静默启动；批准经 `approved_workflow`（`_start_approved_workflow`）才真正启动；
+        - 模型未调 start_workflow / 提案为空 → 返回 None（Lead 回退常规编排，多一轮 LLM
+          换取匹配判定准确）。
         """
-        from apps.agent.workflow import workflow_catalog
+        from apps.agent.workflow import get_workflow, workflow_catalog
+        from apps.agent.workflow.compiler import validate_inputs
 
         if not getattr(settings, "WORKFLOW_ENABLED", True):
             return None
@@ -189,7 +220,7 @@ class LeadAgent(BaseAgent):
         ]
         max_steps = int(getattr(settings, "WORKFLOW_MAX_STEPS", 2) or 2)
         wf_ctx = {"conversation_id": conversation_id, "tif_path": tif_path}
-        started = None  # (run_id, workflow_id)
+        proposal = None  # (workflow_id, inputs) —— 待确认计划，非 run_id
         text = None
 
         try:
@@ -200,7 +231,7 @@ class LeadAgent(BaseAgent):
                                       cancel_check=cancel_check)
                 tool_calls = msg.get("tool_calls") or []
                 if not tool_calls:
-                    if started is None:
+                    if proposal is None:
                         return None  # 模型未选择流水线 → 回退常规流程
                     text = (msg.get("content") or "").strip() or None
                     break
@@ -212,9 +243,18 @@ class LeadAgent(BaseAgent):
                         args = {}
                     messages.append(self._assistant(tc))
                     if name == "start_workflow":
-                        out = start_workflow_executor(args, wf_ctx)
-                        if out.get("run_id"):
-                            started = (out["run_id"], out["workflow_id"])
+                        # R1：仅校验 + 记提案，不启动（批准经 approved_workflow 才真正启动）
+                        group_id = args.get("workflow_id")
+                        spec = get_workflow(group_id)
+                        if spec is None:
+                            out = {"error": f"未知工作流 {group_id}"}
+                        else:
+                            err = validate_inputs(spec.get("input_schema"), args.get("inputs") or {})
+                            if err:
+                                out = {"error": f"工作流参数校验失败：{err}"}
+                            else:
+                                proposal = (group_id, dict(args.get("inputs") or {}))
+                                out = {"ok": True, "message": "已登记流水线计划，等待用户确认后启动（不立即执行）"}
                     elif name == "query_workflow":
                         out = query_workflow_executor(args, wf_ctx)
                     elif name == "resume_workflow":
@@ -228,18 +268,34 @@ class LeadAgent(BaseAgent):
             logger.warning("workflow 分支不可用，回退常规编排: %s", exc)
             return None
 
-        if started is None:
+        if proposal is None:
             return None
-        run_id, workflow_id = started
-        text = text or f"已启动工作流「{workflow_id}」，正在执行中，稍后为您汇报结果。"
+        workflow_id, inputs = proposal
+        spec = get_workflow(workflow_id)
+        steps = [
+            {
+                "node": n.id,
+                "label": getattr(n, "agent", None) or getattr(n, "module", None) or n.id,
+            }
+            for n in (spec or {}).get("nodes") or []
+        ]
+        plan_text = (text or "").strip() or (
+            f"将按固定流水线「{workflow_id}」执行：{' → '.join(s['label'] for s in steps) or workflow_id}"
+        )
         data = {
-            "mode": "workflow",
-            "run_id": run_id,
+            "mode": "plan_workflow",
             "workflow_id": workflow_id,
-            "status": "queued",
+            "inputs": inputs,
+            "plan": plan_text,
+            "steps": steps,
+            "awaiting_approval": True,
             "conversation_id": conversation_id,
         }
-        return self._persist_workflow(conversation_id, message, text, data, cancel_check)
+        save_pending_plan(conversation_id, {
+            "workflow_id": workflow_id, "inputs": inputs,
+            "plan": plan_text, "steps": steps,
+        })
+        return self._persist_workflow(conversation_id, message, plan_text, data, cancel_check)
 
     def _persist_workflow(self, conversation_id, message, text, data, cancel_check):
         """workflow 启动结果的持久化（user + assistant 消息，data 含 run_id）。
@@ -252,6 +308,11 @@ class LeadAgent(BaseAgent):
             if convo.agent != _AGENT:
                 convo.agent = _AGENT
                 convo.save(update_fields=["agent", "updated_at"])
+            # R1：待确认流水线计划 → 状态置 planning（批准启动 /stream 时再转 executing）
+            if data.get("mode") == "plan_workflow" and not data.get("run_id"):
+                if convo.status != "planning":
+                    convo.status = "planning"
+                    convo.save(update_fields=["status", "updated_at"])
             user_content = build_user_content(message, None)
             ConversationMessage.objects.create(
                 conversation=convo, role="user",
@@ -284,6 +345,164 @@ class LeadAgent(BaseAgent):
         if sm.get("failed"):
             result["notices"] = [sm.get("error", "上下文自动压缩失败")]
         return result
+
+    # ---------------- R1 计划先行：批准启动 / 修订计划（scheme §1.3）----------------
+    def _try_approved_launch(self, message, conversation_id, approved_workflow,
+                             cancel_check=None):
+        """确认固定流水线后尝试启动。workflow_id 为空 → 确认「按通用编排」返回 None；
+        否则真正启动返回 launch 结果 dict。"""
+        approved = approved_workflow or {}
+        if not approved.get("workflow_id"):
+            return None
+        return self._start_approved_workflow(
+            message, conversation_id, approved, cancel_check=cancel_check,
+        )
+
+    def _start_approved_workflow(self, message, conversation_id, approved_workflow,
+                                 cancel_check=None):
+        """用户确认固定流水线计划（approved_workflow 含 workflow_id/inputs）→ 真正启动。
+
+        复用 start_workflow_executor（登记 journal）+ `_persist_workflow`（落 run_id）；
+        前端拿到 run_id 后自动调 /stream 执行。inputs 缺失时从挂起计划补齐并按确认启动；
+        启动成功 `clear_pending_plan`。
+        """
+        if not conversation_id:
+            conversation_id = Conversation.objects.create(agent=_AGENT).id
+        cancel.clear(conversation_id, agent=_AGENT)
+
+        pending = load_pending_plan(conversation_id) or {}
+        approved = approved_workflow or {}
+        workflow_id = approved.get("workflow_id") or pending.get("workflow_id")
+        inputs = dict(approved.get("inputs") or pending.get("inputs") or {})
+        wf_ctx = {"conversation_id": conversation_id, "tif_path": None}
+        result = start_workflow_executor(
+            {"workflow_id": workflow_id, "inputs": inputs}, wf_ctx,
+        )
+        if result.get("error"):
+            clear_pending_plan(conversation_id)
+            return {
+                "mode": "parse",
+                "reply": f"流水线启动失败：{result['error']}",
+                "error": result["error"],
+                "conversation_id": conversation_id,
+            }
+        clear_pending_plan(conversation_id)
+        text = f"已确认并启动工作流「{result['workflow_id']}」，正在执行中，稍后为您汇报结果。"
+        data = {
+            "mode": "workflow",
+            "run_id": result["run_id"],
+            "workflow_id": result["workflow_id"],
+            "status": result.get("status") or "queued",
+            "conversation_id": conversation_id,
+        }
+        return self._persist_workflow(conversation_id, message, text, data, cancel_check)
+
+    def _revise_workflow_plan(self, message, conversation_id, pending, tif_path,
+                              cancel_check=None):
+        """用户对待确认计划提出修改 → **不启动**，Lead 依意见修订计划后再呈现等待确认。
+
+        与固定流水线节点无法对应 → 计划 steps 置空 + plan 明示「按通用编排执行」，仍待确认；
+        确认后走既有通用 _parse/run_main_loop（不启动流水线）。修订结果 `save_pending_plan`
+        覆盖原计划。
+        """
+        if not conversation_id:
+            conversation_id = Conversation.objects.create(agent=_AGENT).id
+        cancel.clear(conversation_id, agent=_AGENT)
+
+        revised = self._revise_plan_llm(message, pending, cancel_check)
+        matched = bool(revised.get("matched"))
+        wf_id = revised.get("workflow_id") if matched else None
+        inputs = {**(pending.get("inputs") or {}), **(revised.get("inputs") or {})}
+        steps = list(revised.get("steps") or []) if matched else []
+        base_plan = (revised.get("plan") or pending.get("plan") or "").strip()
+        plan_text = (
+            "按您的最新意见修订计划，需您确认后启动。\n" if matched
+            else "当前固定流水线无法匹配您的修改要求，确认后将按通用编排执行。\n"
+        ) + base_plan
+        data = {
+            "mode": "plan_workflow",
+            "workflow_id": wf_id,
+            "inputs": inputs,
+            "plan": plan_text,
+            "steps": steps,
+            "awaiting_approval": True,
+            "revised": True,
+            "conversation_id": conversation_id,
+        }
+        save_pending_plan(conversation_id, {
+            "workflow_id": wf_id, "inputs": inputs,
+            "plan": plan_text, "steps": steps,
+        })
+        return self._persist_workflow(conversation_id, message, plan_text, data, cancel_check)
+
+    def _revise_plan_llm(self, message, pending, cancel_check):
+        """LLM 修订固定流水线计划：喂待确认计划 + 用户修改意见，输出修订后
+        {matched, workflow_id?, inputs?, plan?, steps?}。LLM 失败回退原计划（仍待确认）。"""
+        from apps.agent.workflow import workflow_catalog
+
+        catalog = workflow_catalog()
+        wf_lines = "\n".join(
+            f"- {w['id']}：{w['name']}——{w.get('description') or ''}"
+            for w in catalog
+        )
+        system = (
+            "你是遥感影像平台的流水线编排器（Lead）。现在有一份**待确认的固定流水线计划**"
+            "，用户提出了修改意见。请判断：修改后的需求是否仍能匹配一条标准流水线？\n"
+            "可用固定流水线：\n" + (wf_lines or "（当前无可用固定流水线）") + "\n\n"
+            "只输出 JSON：{\"matched\": true/false, \"workflow_id\": \"匹配的流水线 id，"
+            "无法匹配则为 null\", \"inputs\": {修订后的关键输入}，\"plan\": \"一句话计划描述\"，"
+            "\"steps\": [节点简述]}\n"
+            "规则：用户要求与任何固定流水线的节点都无法对应时 matched=false、workflow_id=null，"
+            "并在 plan 里说明需按通用编排执行。"
+        )
+        user = (
+            f"待确认计划：\n{pending.get('plan')}\n"
+            f"工作流：{pending.get('workflow_id')}\n"
+            f"输入：{json.dumps(pending.get('inputs') or {}, ensure_ascii=False)}\n\n"
+            f"用户修改意见：{message}"
+        )
+        raw = _orchestrator_chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            cancel_check=cancel_check,
+        )
+        data = self._parse_json(raw)
+        if not isinstance(data, dict) or "matched" not in data:
+            logger.warning("Lead 计划修订 LLM 解析失败，回退原计划待确认")
+            return {
+                "matched": True,
+                "workflow_id": pending.get("workflow_id"),
+                "inputs": pending.get("inputs"),
+                "plan": pending.get("plan"),
+                "steps": pending.get("steps"),
+            }
+        return {
+            "matched": bool(data.get("matched")),
+            "workflow_id": data.get("workflow_id"),
+            "inputs": data.get("inputs") if isinstance(data.get("inputs"), dict) else {},
+            "plan": data.get("plan") or "",
+            "steps": data.get("steps") if isinstance(data.get("steps"), list) else [],
+        }
+
+    @staticmethod
+    def _parse_json(raw):
+        """宽松解析模型 JSON（剥代码块/取首对大括号）；失败返回 None。"""
+        if not raw:
+            return None
+        text = raw.strip()
+        if text.startswith("```"):
+            text = text.strip("`").lstrip("json").strip()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        try:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start != -1 and end > start:
+                return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
+        return None
 
     # ---------------- 全持久化主分发 ----------------
     def _run_persistent(self, conversation_id, message, module, files, intent="parse",
@@ -562,6 +781,9 @@ class LeadAgent(BaseAgent):
             "module": module,
             "params": params,
             "region": extracted.get("region"),
+            # §3.1 planner 感知用户原始需求
+            "message": message,
+            "intent_text": message,
         }
 
         try:
@@ -619,9 +841,10 @@ class LeadAgent(BaseAgent):
 
 
 def run_lead_parse(message, history=None, module=None, files=None, conversation_id=None,
-                   tif_path=None, approved_plan=None):
+                   tif_path=None, approved_plan=None, approved_workflow=None):
     """对外入口（模块级，兼容旧调用）：委派给 Lead 主智能体单例。"""
     return get_agent("lead").run(
         message, history=history, module=module, files=files,
         conversation_id=conversation_id, tif_path=tif_path, approved_plan=approved_plan,
+        approved_workflow=approved_workflow,
     )

@@ -320,8 +320,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   （`PlannerAgent._llm_plan`：模型可调感知工具补充证据，JSON 文本输出 {params, reasons}，
   白名单校验后回灌）。兜底：LLM 失败 → 回退规则结果；规则也失败 → 跳过规划（仅 LLM 参数执行）。
 - **白名单 registry（§9.6 `PLANNABLE_PARAMS`）**：白名单外字段一律拒绝（防客户端/LLM 注入），
-  `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `{**llm_params, **plan_params}`
-  （规划值优先，`merge_plan_params` 只过滤 plan_params、保留 LLM 合法参数如 province/area_name）。
+  `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `merge_plan_params`（只过滤
+  plan_params、保留 LLM 合法参数如 province/area_name）。**合并优先级 §3.2**：默认
+  `PLANNER_PRIORITY="user"` 用户/Lead 明确指定优先、planner 只补缺；`"planner"` 保留旧规划值
+  覆盖行为供回归对照。planner 通过 `intent_text` 感知用户原始需求原文（`_planner_system_prompt`
+  注入「以用户指定为准」，来源：固定流水线 plan 节点 `intent_text:{var inputs.requirement}` /
+  通用主循环 `_build_todo` 带 message / `_resolve_agent_inputs` 回退 ctx）。
 - **双指令（§9.3 `PlannerAgent.run`）**：`instruction="plan"`（感知+决策+确认点）→
   `{plan_params, reasons, confidence, degraded, skipped}`；`instruction="execute"` →
   `{task_id, status, plan_params, merged_params}`。execute 优先读 plan 步骤暂存
@@ -347,7 +351,8 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   planner（确认点）；`_resolve_agent_inputs` 对 planner 补全 tif_path/params/conversation_id；
   `delegate_to_agent_executor` 对 planner 按任务描述兜底推断 instruction（含「执行」→ execute）。
 - **配置（§9.8）**：`PLANNER_ENABLED`（默认 true，总开关）、`PLANNER_MODEL`（默认回退
-  `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）。
+  `LLM_MODEL`，规划决策模型可独立）、`PLANNER_MIN_HISTORY`（默认 5，LLM 升级历史阈值）、
+  `PLANNER_PRIORITY`（默认 "user"，§3.2 合并优先级；"planner" 回归对照）。
 
 ## LLM 扩展：WorkflowTool 工作流工具（tool-based workflow，Lead 直属）
 
@@ -369,7 +374,7 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `vars[node_id]` + 模板引用 `{"ref_agent": node_id}`/`{"var": "node.field"}` + `if` 条件跳过 +
   **resume 缓存命中判定**（同 id+hash 且结果在 → 复用发 cache_hit 事件）+ 单步异常熔断降级
   继续 + LlmCancelled 上抛）、`resume.py`（`load_for_resume` 会话一致防串用 + `mark_queued`
-  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，规划值优先）合并建任务。
+  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，用户优先，见 §9.6）合并建任务。
 - **工具（`apps/agent/tools/workflow_tools.py`，`allowed_agents=("lead",)`，薄壳 + executor
   构造注入同 DelegateToAgentTool 模式；executor 在 `agents/lead/orchestrate.py`）**：
   `start_workflow(workflow_id, inputs)`（注册表白名单 + input_schema 双重校验 → journal 登记
@@ -377,11 +382,25 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   （journal/execstate 状态摘要，Lead 感知用）、`resume_workflow(run_id, inputs_override?)`
   （恢复排队，未改步骤缓存复用）。`cancel_workflow` 不加工具：复用 `POST /llm/cancel?scope=loop`。
 - **Lead 集成（`agents/lead/`）**：`agent.py` 新增 **workflow 分支 `_try_workflow`**（run() 在
-  lead_decide 前置；模型判定匹配已知流水线 → 调 start_workflow → `_persist_workflow` 落
-  user/assistant 消息，assistant `data` 含 `{mode:"workflow", run_id, workflow_id}`；未匹配 →
-  返回 None 回退常规编排）；`prompts.py` 新增 `_workflow_system_prompt(catalog)`（注入
-  workflow_catalog：id/描述/input_schema 精简版，规则：匹配 → start_workflow，不匹配不调工具）；
-  `__init__.py` 装配 3 个 workflow 工具（workflow_id 枚举从注册表派生防伪造）。
+  lead_decide 前置；模型判定匹配已知流水线 → **产出计划提案**（`mode="plan_workflow"`，
+  **不启动**，见下「R1 计划先行确认门」）→ `_persist_workflow` 落 user/assistant 消息，
+  assistant `data` 含 `{mode:"plan_workflow", workflow_id, inputs, plan, steps,
+  awaiting_approval:true}`（**无 run_id**）；未匹配 → 返回 None 回退常规编排）；`prompts.py`
+  新增 `_workflow_system_prompt(catalog)`（注入 workflow_catalog：id/描述/input_schema 精简版，
+  规则：匹配 → start_workflow，不匹配不调工具）；`__init__.py` 装配 3 个 workflow 工具
+  （workflow_id 枚举从注册表派生防伪造）。
+- **R1 计划先行确认门（固定流水线「匹配即启动」改造）**：`_try_workflow` 调 start_workflow 时
+  **不真正启动、不登记 journal**，仅本地 `validate_inputs` 校验 + 记录提案；收敛后
+  `save_pending_plan`（`apps/agent/util/planstate.py`，Redis `llm:plan_pending:{conversation_id}`
+  TTL=`AGENT_PLAN_TTL` 默认 300 + 内存降级）登记待确认计划 → 返回 `mode="plan_workflow"`。
+  `LeadAgent.run` 新增三入口：① `approved_workflow={workflow_id, inputs}` → `_start_approved_workflow`
+  （`start_workflow_executor` 真正启动 + 复用 `_persist_workflow` 落 run_id + `clear_pending_plan`，
+  前端据此调 /stream）；② approved_workflow.workflow_id 为空 → 确认「按通用编排执行」→
+  `clear_pending_plan` + 走通用 parse（run_main_loop，不启动流水线）；③ 无 approved_workflow 但
+  `load_pending_plan` 存在 → `_revise_workflow_plan`（`_revise_plan_llm` 用 Lead 模型修订）依
+  用户修改意见产出修订后 `{matched, workflow_id?, inputs?, plan?, steps?}` 覆盖保存回
+  `mode="plan_workflow"`；无法匹配固定流水线 → matched=false、steps 置空、plan 明示「按通用编排」。
+  计划提案均置 Conversation.status=planning（`_persist_workflow` 按 mode 判断）。
 - **SSE 执行并入现有 /stream（`apps/api/v1/agent/stream_views.py`）**：`StreamRequestSerializer`
   新增可选 `workflow_run_id`（uuid4 hex 校验）；提供时走 **workflow 模式**（忽略 plan）：
   `load_for_resume` 校验 → `begin_exec`（agent="lead"）复用防重/接管 → 后台线程
@@ -394,7 +413,7 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - **配置（`config/settings.py`）**：`WORKFLOW_ENABLED`（默认 true）、`WORKFLOW_JOURNAL_ROOT`
   （默认 `MEDIA_ROOT/workflow_journals`）、`WORKFLOW_JOURNAL_TTL`（默认 604800 = 7 天）、
   `WORKFLOW_CACHE_ENABLED`（默认 true）、`WORKFLOW_MAX_STEPS`（默认 2，Lead workflow 分支
-  工具循环轮数上限）。
+  工具循环轮数上限）、`AGENT_PLAN_TTL`（R1 待确认计划暂存 TTL，默认 300）。
 - **前端最小配合（`frontend/src/`）**：`api.js` `streamExecution` 支持 `workflowRunId`（plan
   可省）；`store.js` 新增 `workflowRunId` 状态 + `startWorkflowExecution(runId)`（assistant
   消息 data 含 run_id → 自动调 /stream 复用现有 SSE 消费）+ `handleStreamEvent` 新增

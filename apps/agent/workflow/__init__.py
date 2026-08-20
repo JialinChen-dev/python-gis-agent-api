@@ -91,6 +91,8 @@ def register_default_workflows():
                  "module": {"var": "parse.module"},
                  "params": {"var": "parse.params"},
                  "instruction": "plan",
+                 # §3.1 planner 感知用户原始需求：用户明确指定算法/参数时以用户为准
+                 "intent_text": {"var": "inputs.requirement"},
              }},
             # 4) 算法执行：LLM 参数 + 规划值合并（规划优先）→ 建任务入队
             {"id": "execute", "type": "task", "module": "leg_occupy_land",

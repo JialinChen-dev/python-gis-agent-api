@@ -251,8 +251,10 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
 _AGENT_KW_WHITELIST = {
     # vlm_vector.run(*, module, tif_path, ref_gdf_4326, intent_text, max_steps, ...)
     "vlm_vector": {"module", "tif_path", "ref_gdf_4326", "intent_text", "max_steps"},
-    # planner.run(*, instruction, module, params, tif_path, conversation_id, intent_text, ...)
-    "planner": {"instruction", "module", "params", "tif_path", "conversation_id", "intent_text"},
+    # planner.run(*, instruction, module, params, tif_path, conversation_id, intent_text,
+    #             refine_result, ...)  —— refine_result=confirm_refine 已确认输出（区域信号）
+    "planner": {"instruction", "module", "params", "tif_path", "conversation_id",
+                "intent_text", "refine_result"},
     "llm_param": {"message", "module", "params", "history"},
     "report": {"task_id", "module"},
 }

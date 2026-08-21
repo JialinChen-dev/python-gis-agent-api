@@ -103,7 +103,7 @@ export function refineVector({ module, tifFile, province, areaName, refPolygons,
 // multipart 上传：附带 tif_file 时后端触发 VLM bbox 精修（解析出粗 bbox 后）
 // signal：AbortController.signal，用于点击「停止」时中止请求
 // approvedPlan：Lead 计划确认后重发（跳过计划段直接执行）
-// approvedWorkflow：WorkflowTool 固定流水线计划确认后重发（R1，mode=plan_workflow 时带
+// approvedWorkflow：WorkflowTool 通用流水线计划确认后重发（R1，mode=plan_workflow 时带
 //   {workflow_id, inputs} 重发 → 后端真正启动流水线返回 run_id）
 export function parseParams({ module, message, history, files, conversationId, tifFile, tifRef, signal, approvedPlan, approvedWorkflow }) {
   const form = new FormData()

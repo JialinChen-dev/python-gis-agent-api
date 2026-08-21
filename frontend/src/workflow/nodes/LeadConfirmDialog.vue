@@ -34,9 +34,12 @@ function onClose() {
   store.leadConfirmPending.visible = false
 }
 
-// ---- R2 VLM 精修确认门：content.kind === 'vector_refine_confirm' 时渲染原面/精修面对比 ----
+// ---- VLM 精修确认门：content.kind ∈ {vector_refine_confirm（对话精修）, refine_confirm（workflow confirm_refine 节点）}
+// 时渲染原面/精修面对比 ----
 const content = computed(() => store.leadConfirmPending?.content || null)
-const isRefineConfirm = computed(() => content.value?.kind === 'vector_refine_confirm')
+const isRefineConfirm = computed(() =>
+  ['vector_refine_confirm', 'refine_confirm'].includes(content.value?.kind),
+)
 const confText = computed(() => {
   const c = content.value?.confidence
   return { high: '高', medium: '中', low: '低' }[c] || c || ''

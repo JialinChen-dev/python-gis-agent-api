@@ -139,7 +139,7 @@ export const store = reactive({
   // ---- Lead 双循环编排（plan §8：计划循环 + 执行循环）----
   // 待确认委派计划（parse 响应 mode=plan 时填充；确认后进入 SSE 执行循环）
   plan: null,
-  // WorkflowTool 固定流水线待确认计划（parse 响应 mode=plan_workflow 时填充；R1，无 run_id）：
+  // WorkflowTool 通用流水线待确认计划（parse 响应 mode=plan_workflow 时填充；R1，无 run_id）：
   // 确认 → approveWorkflow（approved_workflow）真正启动；修改 → 下方对话输入修订
   pendingWorkflow: null,
   // WorkflowTool 流水线运行号（assistant 消息 mode=workflow 时填充，前端自动接续 /stream）
@@ -274,7 +274,7 @@ export function applyPlan(res) {
   store.parseResult = null
 }
 
-// applyWorkflowPlan：WorkflowTool 固定流水线计划提案（parse 响应 mode=plan_workflow，R1）。
+// applyWorkflowPlan：WorkflowTool 通用流水线计划提案（parse 响应 mode=plan_workflow，R1）。
 // 无 run_id → 仅登记待确认计划（含 workflow_id/inputs/plan/steps），前端据此渲染确认卡片，
 // 绝不静默启动；确认/修改走 approveWorkflow / 对话输入。
 export function applyWorkflowPlan(res) {
@@ -291,17 +291,17 @@ export function applyWorkflowPlan(res) {
   store.plan = null
 }
 
-// approveWorkflow：用户确认固定流水线计划（R1）→ 带 approved_workflow 重发 parse 真正启动。
+// approveWorkflow：用户确认通用流水线计划（R1）→ 带 approved_workflow 重发 parse 真正启动。
 // 返回 parse 响应（供调用方 buildParseReply 渲染 AI 回复）；workflow_id 为空（确认「按通用
 // 编排执行」）后端回退通用 parse。启动成功返回 mode=workflow+run_id → 自动接续 /stream。
 export async function approveWorkflow() {
   const wf = store.pendingWorkflow
   if (!wf || store.executing) {
-    if (!wf) ElMessage.info('暂无待确认的固定流水线计划')
+    if (!wf) ElMessage.info('暂无待确认的 AI 工作流计划')
     return null
   }
   if (store.aiThinking) return null
-  const confirmText = '确认执行该固定流水线计划'
+  const confirmText = '确认执行该 AI 工作流计划'
   const cid = await ensureConversation()
   const { tifFile, tifRef } = resolveTifPayload()
   store.messages.push({ role: 'user', content: confirmText })
@@ -523,7 +523,7 @@ export async function loadConversation(id) {
     return { role: 'user', content: m.content }
   })
   if (msgs.length) store.messages = msgs
-  // 重建参数卡片 / 委派计划卡片 / 固定流水线计划 / WorkflowTool 运行：取最后一条 assistant 消息
+  // 重建参数卡片 / 委派计划卡片 / 通用流水线计划 / WorkflowTool 运行：取最后一条 assistant 消息
   store.parseResult = null
   store.plan = null
   store.pendingWorkflow = null
@@ -531,7 +531,7 @@ export async function loadConversation(id) {
   for (let i = msgs.length - 1; i >= 0; i--) {
     const d = msgs[i]._data
     if (d?.mode === 'plan_workflow') {
-      // R1 固定流水线计划（跨刷新恢复）：重建待确认卡片（无 run_id，需重新确认/修改）
+      // R1 通用流水线计划（跨刷新恢复）：重建待确认卡片（无 run_id，需重新确认/修改）
       applyWorkflowPlan(d)
       break
     }

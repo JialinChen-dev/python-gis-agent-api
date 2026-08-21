@@ -314,6 +314,11 @@ WORKFLOW_JOURNAL_TTL = int(os.environ.get("WORKFLOW_JOURNAL_TTL", "604800"))
 WORKFLOW_CACHE_ENABLED = os.environ.get("WORKFLOW_CACHE_ENABLED", "true").lower() in ("1", "true", "yes")
 # Lead workflow 分支工具循环轮数上限（start/query/resume 交互）
 WORKFLOW_MAX_STEPS = int(os.environ.get("WORKFLOW_MAX_STEPS", "2"))
+# 流水线内 review 节点轮询算法任务终态的超时（秒）：超时该节点 degraded（审核仍由信号链兜底）
+WORKFLOW_TASK_WAIT_TIMEOUT = int(os.environ.get("WORKFLOW_TASK_WAIT_TIMEOUT", "600"))
+# review 节点轮询间隔（秒）：2s 起指数退避，至 WORKFLOW_TASK_POLL_INTERVAL_MAX 封顶
+WORKFLOW_TASK_POLL_INTERVAL_MIN = int(os.environ.get("WORKFLOW_TASK_POLL_INTERVAL_MIN", "2"))
+WORKFLOW_TASK_POLL_INTERVAL_MAX = int(os.environ.get("WORKFLOW_TASK_POLL_INTERVAL_MAX", "10"))
 
 # === planner Agent：参数规划 + 算法执行（plan §9，阶段五）===
 # 总开关：false 时 planner 不注册进 AGENTS（Lead 无法委派，走旧链路）

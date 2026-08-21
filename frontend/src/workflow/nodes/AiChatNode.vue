@@ -41,9 +41,9 @@ function buildParseReply(res) {
   if (res.mode === 'plan') {
     return res.plan || '已生成委派计划，请确认。'
   }
-  // R1 固定流水线计划：展示计划描述（计划卡片由 store.pendingWorkflow 渲染，含确认/修改）
+  // R1 通用流水线计划：展示计划描述（计划卡片由 store.pendingWorkflow 渲染，含确认/修改）
   if (res.mode === 'plan_workflow') {
-    return res.plan || '已生成固定流水线计划，请确认或修改。'
+    return res.plan || '已生成 AI 工作流计划，请确认或修改。'
   }
   // kb / direct / search 等对话类：直接展示模型回复文本（无参数卡片）
   if (res.mode && res.mode !== 'parse') {
@@ -199,7 +199,7 @@ async function send(payload) {
       if (res.mode === 'plan') {
         applyPlan(res) // Lead 计划循环：填待确认计划卡片（不推算法节点）
       } else if (res.mode === 'plan_workflow') {
-        // R1 固定流水线计划提案：渲染待确认卡片（无 run_id，不启动），确认/修改再走
+        // R1 通用流水线计划提案：渲染待确认卡片（无 run_id，不启动），确认/修改再走
         applyWorkflowPlan(res)
       } else if (res.mode === 'parse') {
         applyParseResult(res)
@@ -264,7 +264,7 @@ function confirmAndSubmit() {
   store.submit()
 }
 
-// 固定流水线计划确认（R1）：带 approved_workflow 重发 → 启动流水线（run_id）自动接续 /stream
+// 通用流水线计划确认（R1）：带 approved_workflow 重发 → 启动流水线（run_id）自动接续 /stream
 async function onApproveWorkflow() {
   const res = await approveWorkflow()
   if (!res) return
@@ -350,10 +350,10 @@ async function onApproveWorkflow() {
         </div>
       </div>
 
-      <!-- 固定流水线计划卡片（R1，plan_workflow）：确认 → approved_workflow 启动；修改 → 对话输入 -->
+      <!-- 通用流水线计划卡片（R1，plan_workflow）：确认 → approved_workflow 启动；修改 → 对话输入 -->
       <div v-if="store.pendingWorkflow" class="plan-card wf-card">
         <div class="param-title">
-          <span>固定流水线计划</span>
+          <span>AI 工作流计划</span>
           <el-tag size="small" effect="plain" :type="store.pendingWorkflow.revised ? 'warning' : 'success'">
             {{ store.pendingWorkflow.revised ? '已修订，待确认' : '待确认' }}
           </el-tag>

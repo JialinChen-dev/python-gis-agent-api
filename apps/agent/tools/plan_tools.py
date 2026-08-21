@@ -108,6 +108,192 @@ class CalcHistogramTool(Tool):
         return result
 
 
+class CalcImageQualityTool(Tool):
+    """影像质量粗评（云量/条带/有效像元，plan §9.4 一图一策）。
+
+    启发式（降采样像素亮度/白度→云、行均值突变→条带、无效像元占比），
+    用于触发「质量异常升级 LLM」（云量>20% 或有效像元<60%）。
+    """
+
+    name = "calc_image_quality"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "评估当前影像质量：云量占比（亮白像元启发）、条带占比（行均值突变）、"
+                "有效像元/无数据占比与质量分（0~100）。云量高或有效像元少时算法结果"
+                "可能失真，规划应考虑降级策略。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "metric": {
+                        "type": "string",
+                        "enum": ["cloud", "stripe", "valid_pixel", "all"],
+                        "description": "关注的指标（缺省 all=全部）",
+                    },
+                },
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        from apps.foundation.geo.image_stats import calc_quality
+
+        tif_path = _ctx_tif_path(ctx)
+        if not tif_path:
+            return {"error": "当前没有可感知的 TIF 影像（未上传或已清理）"}
+        metric = str(args.get("metric") or "all").lower()
+        if metric not in ("cloud", "stripe", "valid_pixel", "all"):
+            metric = "all"
+        try:
+            result = calc_quality(str(tif_path), metric=metric)
+        except Exception as exc:  # noqa: BLE001 —— 感知失败降级，绝不阻断
+            logger.warning("calc_image_quality 失败: %s", exc, exc_info=True)
+            return {"error": f"影像质量评估失败：{exc}"}
+        if result is None:
+            return {"error": "无法计算影像质量指标"}
+        return result
+
+
+class CalcRegionStatsTool(Tool):
+    """区域统计（参照矢量面优先，plan §9.4 一图一策）。
+
+    区域内逐波段 mean/std/min/max/百分位/直方图，供规划仲裁参照面区域的地物量级
+    （如水体宽度/植被密度异质度 → min_polygon/algo/波段）；参照面 >20 个回落 bbox 包络。
+    """
+
+    name = "calc_region_stats"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "统计影像指定区域（参照矢量面 GeoJSON 或 bbox）内的逐波段分布："
+                "均值/标准差/最值/百分位/直方图，并给出区域占全片比例。参照面优先，"
+                "面数过多或只给 bbox 时按 bbox 包络统计。用于了解目标区域地物量级。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "refine_geojson": {
+                        "type": "object",
+                        "description": "参照/精修矢量面 GeoJSON（FeatureCollection/Feature/几何），"
+                                       "缺省用上下文已确认区域",
+                    },
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "可选 bbox [minlon, minlat, maxlon, maxlat]，"
+                                       "无参照面时按此统计",
+                    },
+                    "bands": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "可选 1-based 波段号列表，缺省统计前若干波段",
+                    },
+                },
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        from apps.foundation.geo.image_stats import calc_region_stats
+
+        tif_path = _ctx_tif_path(ctx)
+        if not tif_path:
+            return {"error": "当前没有可感知的 TIF 影像（未上传或已清理）"}
+        bbox = args.get("bbox")
+        if bbox is not None and (not isinstance(bbox, (list, tuple)) or len(bbox) != 4):
+            return {"error": "bbox 须为 [minlon, minlat, maxlon, maxlat]"}
+        refine_geojson = (args.get("refine_geojson")
+                          or ctx.get("refine_geojson") or None)
+        bands = args.get("bands")
+        try:
+            result = calc_region_stats(
+                str(tif_path), bbox_4326=bbox, refine_geojson=refine_geojson,
+                bands=bands,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("calc_region_stats 失败: %s", exc, exc_info=True)
+            return {"error": f"区域统计失败：{exc}"}
+        if result is None:
+            return {"error": "无法计算区域统计（缺波段/裁剪失败/无有效像素）"}
+        return result
+
+
+class CalcFluxIndexTool(Tool):
+    """光谱指数分布（NDVI/NDWI/MNDWI/EVI，plan §9.4 一图一策）。
+
+    指数分布 mean/std/分位/直方图，供规划判断地物活度/水体强度（如 vgt_des 植被
+    指数 → minimum 阈值；water_auto 水体指数 → 连通口径）。
+    """
+
+    name = "calc_flux_index"
+    allowed_agents = ("planner",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description=(
+                "计算影像光谱指数（NDVI/NDWI/MNDWI/EVI）的分布统计：均值/标准差/"
+                "最值/百分位/直方图与有效像素占比，可选按 bbox 统计。波段号可用参数"
+                "显式指定，缺省按传感器自动推断近红外/红/绿/蓝/短波红外。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "index_type": {
+                        "type": "string",
+                        "enum": ["NDVI", "NDWI", "MNDWI", "EVI"],
+                        "description": "指数类型，缺省 NDVI",
+                    },
+                    "red_band": {"type": "integer", "description": "红波段 1-based 号（缺省自动推断）"},
+                    "green_band": {"type": "integer", "description": "绿波段 1-based 号（缺省自动推断）"},
+                    "nir_band": {"type": "integer", "description": "近红外 1-based 号（缺省自动推断）"},
+                    "blue_band": {"type": "integer", "description": "蓝波段 1-based 号（EVI 需要）"},
+                    "swir_band": {"type": "integer", "description": "短波红外 1-based 号（MNDWI 需要）"},
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "可选 bbox [minlon, minlat, maxlon, maxlat]",
+                    },
+                },
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        from apps.foundation.geo.image_stats import calc_flux_index
+
+        tif_path = _ctx_tif_path(ctx)
+        if not tif_path:
+            return {"error": "当前没有可感知的 TIF 影像（未上传或已清理）"}
+        bbox = args.get("bbox")
+        if bbox is not None and (not isinstance(bbox, (list, tuple)) or len(bbox) != 4):
+            return {"error": "bbox 须为 [minlon, minlat, maxlon, maxlat]"}
+        try:
+            result = calc_flux_index(
+                str(tif_path), index_type=args.get("index_type") or "NDVI",
+                bbox_4326=bbox,
+                red_band=args.get("red_band"), green_band=args.get("green_band"),
+                nir_band=args.get("nir_band"), blue_band=args.get("blue_band"),
+                swir_band=args.get("swir_band"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("calc_flux_index 失败: %s", exc, exc_info=True)
+            return {"error": f"指数计算失败：{exc}"}
+        if result is None:
+            return {"error": "无法计算光谱指数（缺必要波段或裁剪失败）"}
+        return result
+
+
 class ListHistoricalTasksTool(Tool):
     """查同模块历史任务参数（TaskResult，MySQL），供规则/LLM 推断参数分布。
 

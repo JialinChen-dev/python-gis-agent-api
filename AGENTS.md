@@ -21,7 +21,7 @@
 `apps/agent/` 按 §2 目录结构拆分为三层，子智能体各自装配独立工具集、上下文按 `agent` 字段隔离：
 
 - `agents/` — 子智能体注册表（`__init__.py` 唯一事实源 `AGENTS`/`get_agent`）：`agents/base.py` BaseAgent（工具按权限装配 + 模型绑定 property + 通用工具循环 `run_tool_loop` + confirm_handler 挂起拦截）；子包 `agents/llm_param/`（LLM 参数解析，含 agent/classify/prompts/schemas/rag/validate/orchestrate——**Lead 主编排**）、`agents/vlm_vector/`（VLM 矢量精修，含 agent/prompts）、`agents/planner/`（参数规划+算法执行，含 agent/rules）、`agents/review/`（**审核-反思-建议**，含 agent/rules/prompts，见「LLM 扩展：审核-反思-重跑闭环」）。`AppConfig.ready()` 装载子包并 `validate_registry()` 做启动 fail-fast 校验。
-- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `plan_tools.py`（planner 的 4 工具）+ `review_tools.py`（review 的 4 工具）+ `orchestrator_tools.py`（`delegate_to_agent` 委派工具 + `request_user_confirm` 通用挂起工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调/委派 executor/规则回调/prompt 构造）经构造注入。
+- `tools/` — 工具注册表（`__init__.py` TOOLS/`get_tools_for_agent` 按 `allowed_agents` 过滤；`base.py` Tool 基类）+ `param_tools.py`（llm_param 的 6 工具）+ `vector_tools.py`（vlm_vector 的 5 工具）+ `plan_tools.py`（planner 的 6 工具）+ `review_tools.py`（review 的 4 工具）+ `orchestrator_tools.py`（`delegate_to_agent` 委派工具 + `request_user_confirm` 通用挂起工具）+ `gazetteer.py`。**tools 禁反向依赖 agents**，agent 侧数据（MODULES/schema/提取回调/委派 executor/规则回调/prompt 构造）经构造注入。
 - `util/` — 纯通用层：llm_client（`chat_completion` 支持 `model` 覆盖参数，供编排模型）/vision/context/cancel（Redis key 带 agent 前缀 `llm:cancel:{agent}:{id}`，支持 `scope="round|loop"`）/confirm（**确认点挂起-恢复**，Redis key `llm:confirm:*`）/summarize/precheck（原 precheck+recommend+rules+atmos 并入）。
 - `models.py` — `Conversation.agent` 字段（choices 由 `AGENTS` 注册表派生，migration 0002）+ `Conversation.status` **编排状态机**（active/planning/approved/executing/done/cancelled，migration 0003），上下文按 `?agent=` 过滤隔离；`bbox_refine` 复用 agent="vlm_vector" 会话。
 - 跨智能体协作经注册表 `get_agent("vlm_vector").run(...)`，不直接 import 内部模块。
@@ -367,11 +367,14 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   展示「min_polygon=1200（原因：…）等 N 项 AI 规划参数」→ 用户确认/附反馈；feedback → 重规划
   （LLM 升级触发④，最多 `_MAX_PLAN_ROUNDS`=2 轮）；拒绝且无反馈 → 放弃规划走 skipped；
   无 confirm_handler（同步路径）→ 跳过确认直接返回。LlmCancelled 上抛、其余异常熔断降级。
-- **工具集（§9.4 `tools/plan_tools.py`，仅 planner 可装配）**：`inspect_metadata`（复用
-  `tiff_meta.read_tif_metadata`）/ `calc_histogram`（`foundation/geo/histogram.py` 新建，
+- **工具集（§9.4 `tools/plan_tools.py`，仅 planner 可装配）**：6 个感知工具——`inspect_metadata`
+  （复用 `tiff_meta.read_tif_metadata`）/ `calc_histogram`（`foundation/geo/histogram.py` 新建，
   rasterio out_shape 降采样，~1s）/ `list_historical_tasks`（查 TaskResult 同模块历史参数，
-  P2 质量过滤只统计 REVIEWED/SUCCESS）/ `execute_algorithm`（**execute 权限**：调
-  `foundation/tasks/task_factory.create_task_and_enqueue` 建任务入队）。
+  P2 质量过滤只统计 REVIEWED/SUCCESS）/ `calc_image_quality`（`foundation/geo/image_stats.py`
+  新建，云量/条带/有效像元启发 + quality_score）/ `calc_region_stats`（bbox/refine_geojson
+  区域 per-band mean/std/百分位/histogram，面数 ≤20 超限按 bbox 包络）/ `calc_flux_index`
+  （NDVI/NDWI/MNDWI/EVI 指数分布，bbox 裁切）。`execute_algorithm` 已收归 Lead 直属
+  （§12.4 裁剪：调 `foundation/tasks/task_factory.create_task_and_enqueue` 建任务入队）。
 - **公共任务工厂（§9.4 抽自 BaseViewSet.process）**：`apps/foundation/tasks/task_factory.py`
   的 `create_task_and_enqueue(module_name, params, input_files, file_refs, enqueue=...)` 统一
   创建 TaskResult + 保存输入文件（UploadedFile 或已落盘路径字符串）+ bbox 规整 + 入队。

@@ -409,7 +409,7 @@ class PlannerAgent(BaseAgent):
             feedback = final["feedback"] if final else None
             triggers = rules.llm_triggers(
                 module_key, rule_params, metadata=metadata, histogram=histogram,
-                history=history, feedback=feedback,
+                history=history, feedback=feedback, quality=quality,
             )
             if triggers:
                 llm_out = self._llm_plan(

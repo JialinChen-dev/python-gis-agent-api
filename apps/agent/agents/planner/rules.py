@@ -36,6 +36,11 @@ PLANNABLE_PARAMS = {
     "leg_ena": {
         "min_polygon_area": {"type": "int", "min": 10, "max": 100000},
     },
+    # vgt_des（与 apps/api/v1/modules/vgt_des/serializers.py ALGO 枚举保持同步）：
+    # algo 决定输入 TIF 数（runtask=2 双时相 / indextask=1 单时相），串联动检/单时相选型。
+    "vgt_des": {
+        "algo": {"type": "str", "enum": ("runtask", "indextask")},
+    },
 }
 
 # 直方图破碎度 → min_polygon 字段映射（各模块字段名不同）
@@ -203,13 +208,15 @@ def _history_mode(module, history, key):
 
 
 def llm_triggers(module, rule_params, metadata=None, histogram=None, history=None,
-                 feedback=None):
+                 feedback=None, quality=None):
     """LLM 升级触发判断（§9.5，任一命中返回非空触发理由列表）。
 
     ① 规则未命中（无历史/直方图无信号且规则未产出任何字段）；
     ② 多字段耦合（water_auto 的 algo 与 red/nir 联动，规则不产 algo）；
     ③ 历史样本 ≥ PLANNER_MIN_HISTORY 且规则与历史冲突（规则建议 ≠ 历史众数）；
-    ④ 用户确认点 feedback 提出修改建议。
+    ④ 用户确认点 feedback 提出修改建议；
+    ⑤ 影像质量异常（云量 >20% 或有效像元 <60%）→ 升级 LLM 提示质量影响与降级策略
+      （L0 不硬编码算法结论，怕拍脑袋）。
     """
     triggers = []
     specs = PLANNABLE_PARAMS.get(module) or {}
@@ -241,6 +248,19 @@ def llm_triggers(module, rule_params, metadata=None, histogram=None, history=Non
     # ④ 用户反馈
     if feedback:
         triggers.append(f"用户反馈修改建议：{feedback}")
+
+    # ⑤ 影像质量异常（云量 >20% 或有效像元 <60%）→ 升级 LLM 权衡质量影响与降级策略
+    if isinstance(quality, dict):
+        cloud = quality.get("cloud_ratio")
+        valid = quality.get("valid_ratio")
+        if cloud is not None and cloud > 0.20:
+            triggers.append(
+                f"影像云量偏高（{cloud:.0%}），算法结果可能失真，需 LLM 权衡参数与降级策略"
+            )
+        elif valid is not None and valid < 0.60:
+            triggers.append(
+                f"影像有效像元不足（{valid:.0%}），无数据/坏像元占比高，需 LLM 权衡参数与降级策略"
+            )
     return triggers
 
 

@@ -424,6 +424,8 @@ def _maybe_dispatch_review(sender, instance, **kwargs):
             return
         if not getattr(settings, "REVIEW_TASK_HOOK", True):
             return
+        if (instance.result_data or {}).get("_workflow_run_id"):
+            return  # WorkflowTool 流水线内任务：由 review 节点同步负责，免信号链双跑
         prev = getattr(instance, "_prev_status", None)
         if prev == TaskResult.Status.SUCCESS:
             return  # 状态未迁移到 SUCCESS（审核/复核自身的保存）

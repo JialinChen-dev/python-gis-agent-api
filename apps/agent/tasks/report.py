@@ -99,6 +99,8 @@ def _maybe_dispatch_report(sender, instance, **kwargs):
             return
         if not getattr(settings, "REPORT_TASK_HOOK", True):
             return
+        if (instance.result_data or {}).get("_workflow_run_id"):
+            return  # WorkflowTool 流水线内任务：由 report 节点同步负责，免信号链双跑
         prev = getattr(instance, "_prev_status", None)
         if not _reportable(instance, prev):
             return

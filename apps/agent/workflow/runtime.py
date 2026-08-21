@@ -332,8 +332,8 @@ def _run_task_node(node, resolved, ctx, conversation_id, *, run_id):
     """task 节点：LLM 参数 + planner 规划值合并（规划优先）→ create_task_and_enqueue。
 
     resolved 来自 params 模板解析：{module, params, plan_params, refine_vector, ...}。
-    run_id 预留：execute 成功后打 `_workflow_run_id` 标记（步骤 2 落地），
-    抑制审核/报告信号链对该任务双跑。
+    建任务成功后打 `_workflow_run_id` 标记 → 审核/报告信号链跳过该任务
+    （由本流水线的 review/report 节点同步负责，防双跑）。
     """
     from apps.foundation.tasks.task_factory import create_task_and_enqueue
 
@@ -362,6 +362,8 @@ def _run_task_node(node, resolved, ctx, conversation_id, *, run_id):
         input_files = [tif_path]
     try:
         task_id = create_task_and_enqueue(module, merged, input_files=input_files)
+        if run_id:
+            _mark_workflow_run(task_id, run_id)
     except Exception as exc:  # noqa: BLE001 —— 建任务失败熔断该步
         logger.warning("workflow task 建任务失败: %s", exc)
         return {"skipped": True, "degraded": True, "error": f"创建算法任务失败：{exc}"}
@@ -660,6 +662,27 @@ def _valid_task_id(task_id) -> bool:
     if isinstance(task_id, str):
         return bool(task_id.strip())
     return isinstance(task_id, int) and task_id > 0
+
+
+def _mark_workflow_run(task_id, run_id) -> None:
+    """建任务后写 result_data["_workflow_run_id"]=run_id（信号链双跑守卫）。
+
+    标记只写 execute 节点直建的任务；review 生成的重跑子任务不继承标记
+    （子任务仍由信号链继续审核/报告）。
+    """
+    from apps.foundation.models import TaskResult
+
+    try:
+        task = TaskResult.objects.filter(id=task_id).first()
+        if task is None:
+            return
+        rd = dict(task.result_data or {})
+        if rd.get("_workflow_run_id") != run_id:
+            rd["_workflow_run_id"] = run_id
+            task.result_data = rd
+            task.save(update_fields=["result_data"])
+    except Exception:  # noqa: BLE001 —— 标记失败不阻断主链路
+        logger.warning("workflow 标记任务 %s 失败（run=%s）", task_id, run_id)
 
 
 def _release_workflow_marker(task_id):

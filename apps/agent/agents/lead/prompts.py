@@ -61,8 +61,9 @@ def _search_placeholder() -> str:
 def _workflow_system_prompt(catalog) -> str:
     """workflow 分支 system prompt：注入 workflow_catalog（id/描述/input_schema 精简版）。
 
-    模型只做「启动决策」：需求匹配已知流水线 → 调 start_workflow；不匹配 → 不调用
-    任何工具、直接回复普通文本（Lead 回退常规编排）。
+    R2（通用多态流水线）：catalog 只含一条 `algorithm_pipeline`（8 节点，11 模块通用）。
+    模型只做「启动决策」：用户确要发起遥感算法检测（附 TIF）→ 调 start_workflow；
+    普通问答/闲聊/无检测需求 → 不调用任何工具、直接回复普通文本（Lead 回退常规编排）。
     """
     lines = [
         "你是遥感影像处理平台的流水线编排器（Lead）。当用户需求**匹配下列标准流水线**时，"
@@ -80,12 +81,20 @@ def _workflow_system_prompt(catalog) -> str:
         lines.append(f"- {w['id']}：{w['name']} —— {w['description']}（输入：{prop_text}）")
     lines.extend([
         "",
+        "该流水线由代码层自动编排 8 个步骤（无需你逐一委派子智能体）：",
+        "参数提取（LLM 解析检测参数并锁定算法模块）→ 参数确认（弹窗请用户确认模块与参数）→ "
+        "VLM 参照矢量面勾画/精修 → 精修面确认（弹窗对比原面/精修面）→ 影像参数规划（算法/最小"
+        "图斑/波段等，自动感知影像质量与已确认区域）→ 算法执行（创建任务）→ 结果审核 → 生成报告。"
+        "其中「参数确认」「精修面确认」两处会经 Lead 弹窗向用户确认后才继续；算法模块由参数提取"
+        "锁定，规划器只路由影像相关参数，审核/报告自动完成。",
+        "",
         "规则：",
-        "1. 用户描述检测需求且与流水线覆盖场景吻合（含省份/区域等输入要素）→ 调 start_workflow，"
-        "inputs 从用户消息中提取（省份/区域/需求原文；refine_enabled 缺省 true）；",
+        "1. 用户描述遥感检测需求（检测…/分析…/提取…等，需影像算法处理）→ 调 start_workflow，"
+        "inputs 从用户消息与上下文提取：requirement=需求原文（必填）；"
+        "module=用户明确点名的算法模块（如「水域连通性」），否则省略；refine_enabled 缺省 true；",
         "2. 用户询问某流水线运行进度 → 调 query_workflow(run_id)；要求重跑/续跑 → 调 "
         "resume_workflow(run_id, 可选 inputs_override)；",
-        "3. 普通对话、参数询问、知识问答、不匹配任何流水线 → 不调用工具，直接正常回答。",
+        "3. 普通对话、参数询问、知识问答、无检测需求 → 不调用工具，直接正常回答。",
     ])
     return "\n".join(lines)
 

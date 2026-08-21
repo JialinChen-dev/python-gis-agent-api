@@ -288,10 +288,14 @@ class LeadAgent(BaseAgent):
             return None
         workflow_id, inputs = proposal
         spec = get_workflow(workflow_id)
+        # 计划卡 steps：优先节点 label（中文展示名），缺省回退 agent 名/模块名
         steps = [
             {
                 "node": n.id,
-                "label": getattr(n, "agent", None) or getattr(n, "module", None) or n.id,
+                "label": (getattr(n, "label", None)
+                          or getattr(n, "agent", None)
+                          or getattr(n, "module", None)
+                          or n.id),
             }
             for n in (spec or {}).get("nodes") or []
         ]

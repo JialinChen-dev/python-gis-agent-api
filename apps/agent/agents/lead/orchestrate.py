@@ -245,12 +245,84 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
     return result
 
 
+# 各子 agent run() 的关键字参数白名单：LLM 计划 steps 的 inputs 常带自由字段
+# （area_name/target_type/analysis_type 等），直接 **kw 透传会撞上 run() 不接受
+# 的 kwargs → TypeError → 委派整体 ok:false。白名单过滤未知字段（不误伤既有流程）。
+_AGENT_KW_WHITELIST = {
+    # vlm_vector.run(*, module, tif_path, ref_gdf_4326, intent_text, max_steps, ...)
+    "vlm_vector": {"module", "tif_path", "ref_gdf_4326", "intent_text", "max_steps"},
+    # planner.run(*, instruction, module, params, tif_path, conversation_id, intent_text, ...)
+    "planner": {"instruction", "module", "params", "tif_path", "conversation_id", "intent_text"},
+    "llm_param": {"message", "module", "params", "history"},
+    "report": {"task_id", "module"},
+}
+
+# 支持 confirm_handler 确认点的子 agent（委派时透传确认回调；report/review 无确认点）
+_CONFIRM_HANDLER_AGENTS = {"vlm_vector", "planner", "llm_param"}
+
+
+def _agent_extra_intent(agent_name, kw):
+    """把 LLM 计划 steps inputs 的自由字段（area_name 等区域/目标语义）并入 intent_text。
+
+    白名单外的字段不直接透传（防 TypeError）；其中含区域/目标语义的字段对
+    vlm_vector 从零勾画、planner 规划有感知价值，拼进 intent_text 一并注入。
+    """
+    extra = []
+    for k, v in (kw or {}).items():
+        if not isinstance(v, str) or not v.strip():
+            continue
+        if k == "intent_text":
+            continue
+        if agent_name == "vlm_vector" and k in ("area_name", "areaname", "target_type", "name", "province"):
+            extra.append(f"{k}={v.strip()}")
+    return "；".join(extra)
+
+
+def _normalize_module_key(candidate):
+    """把 steps inputs.module（可能为中文 display name / lead_decide 语义改写）归一化为模块 key。
+
+    问题来源：lead_decide 生成计划时把模块写成自然语言描述（如 clip_connectfunc →
+    "水域连通性分析"），而非模块 key。模彳格的 key 会让 vlm_vector 参照解析、planner
+    规划、以及任务 import 全部用错误的模块名 → 参考查询失败/降级、"后端算法未执行"。
+    这里先做精确（key/label）对齐，再做子串/反向包含兜底；无法判定返回 None，由
+    ctx.module（parse 阶段已确认的权威 key）兜底。与 llm_param.schemas.MODULES 同源。
+    """
+    from ..llm_param.schemas import MODULES
+
+    if not isinstance(candidate, str):
+        return None
+    name = candidate.strip()
+    if not name:
+        return None
+    for m in MODULES:
+        if name == m["key"]:
+            return m["key"]
+    for m in MODULES:
+        if name == (m.get("label") or ""):
+            return m["key"]
+    for m in MODULES:
+        hay = f"{m['key']} {m.get('label', '')} {m.get('desc', '')}"
+        if name in hay:
+            return m["key"]
+    for m in MODULES:
+        if m["key"] in name or (m.get("label") and m["label"] in name):
+            return m["key"]
+    return None
+
+
 def _resolve_agent_inputs(agent_name, inputs, ctx):
-    """组装子 agent 入参：inputs + 上下文补全（迁移自 llm_param + llm_param extractor）。"""
+    """组装子 agent 入参：inputs + 上下文补全（迁移自 llm_param + llm_param extractor）。
+
+    LLM 计划 steps 的 inputs 常含自由字段（area_name/target_type/analysis_type 等），
+    这些字段不直接透传（白名单过滤防 run() TypeError），区域/目标语义并入 intent_text
+    供 vlm_vector 从零勾画与 planner 规划感知（见 _agent_extra_intent）。
+    """
     kw = dict(inputs or {})
-    module = kw.get("module") or ctx.get("module")
-    if "module" in ctx and not kw.get("module"):
-        kw["module"] = ctx["module"]
+    # 模块 key 权威真源：ctx.module（parse 阶段已确认）优先；ctx 缺失才归一化 steps 的
+    # candidate（可能是中文名）。确保下游拿到 key，避免 vlm_vector/planner/execute 用错模块名。
+    module = ctx.get("module") or _normalize_module_key(kw.get("module"))
+    if module:
+        kw["module"] = module
     if "tif_path" in ctx and not kw.get("tif_path") and agent_name in ("vlm_vector", "planner"):
         kw["tif_path"] = ctx["tif_path"]
     if agent_name == "planner":
@@ -267,15 +339,36 @@ def _resolve_agent_inputs(agent_name, inputs, ctx):
             )
     if agent_name == "vlm_vector" and "ref_gdf_4326" not in kw:
         kw["ref_gdf_4326"] = _resolve_ref_gdf(module, kw, ctx)
+
+    # ---- 白名单过滤：未知字段不直接透传（防 run() TypeError），区域语义并入 intent_text ----
+    whitelist = _AGENT_KW_WHITELIST.get(agent_name)
+    if whitelist is not None:
+        extra = _agent_extra_intent(agent_name, kw)
+        kw = {k: v for k, v in kw.items() if k in whitelist}
+        if extra and agent_name in ("vlm_vector", "planner"):
+            existing = (kw.get("intent_text") or "").strip()
+            kw["intent_text"] = f"{existing}\n{extra}".strip() if existing else extra
     return kw
 
 
 def _resolve_ref_gdf(module, kw, ctx):
-    """查询 vlm_vector 的参照面 GDF；无模块/无 model_type/查询失败返回 None。"""
+    """查询 vlm_vector 的参照面 GDF；无模块/无 model_type/查询失败返回 None。
+
+    查询做**逐级放宽**的语义兜底（LLM 提取的区域名如"永定河"在参照库中未必逐字
+    命中，参照库常仅含单省数据）：
+      1) 精确：province+area_name 原值查（逐字精确匹配，红线语义不变）；
+      2) 候选归一化：province/area_name 各自对候选库归一化（全角/空白/后缀/包含）
+         匹配后查；
+      3) 影像范围相交：丢弃区域过滤，仅按 model_type + 与影像范围相交查
+         ——单省参照库时"永定河→北京河流参照"经此命中（用户语义推断省兜底）；
+      4) 全失败 → None（vlm_vector 走从零勾画）。
+    """
     if not module:
         return None
     try:
-        from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_vector
+        from apps.foundation.geo.ref_vector import (
+            REF_MODEL_TYPES, normalize_ref_value, query_ref_candidates, query_ref_vector,
+        )
     except Exception:  # noqa: BLE001
         return None
     model_type = REF_MODEL_TYPES.get(module)
@@ -293,11 +386,46 @@ def _resolve_ref_gdf(module, kw, ctx):
         or params.get("areaname") or ""
     ).strip() or None
     tif_path = kw.get("tif_path") or ctx.get("tif_path")
+
+    def _try(_province, _area_name):
+        try:
+            return query_ref_vector(model_type, _province, _area_name, tif_path)
+        except Exception:  # noqa: BLE001 —— 该档未命中，继续放宽
+            return None
+
+    # 1) 精确
+    gdf = _try(province, area_name)
+    if gdf is not None:
+        return gdf
+    logger.info(
+        "委派 vlm_vector 参照面精确查询未命中（province=%r, area_name=%r），尝试候选归一化",
+        province, area_name,
+    )
+
+    # 2) 候选归一化（province/area_name 各自对候选库匹配）
     try:
-        return query_ref_vector(model_type, province, area_name, tif_path)
-    except Exception as exc:  # noqa: BLE001 —— 查询失败不阻断委派
-        logger.warning("委派 vlm_vector 参照面查询失败: %s", exc)
-        return None
+        cands = query_ref_candidates(model_type=model_type)
+        if cands.get("provinces") or cands.get("names"):
+            p2 = normalize_ref_value(province, cands.get("provinces") or []) if province else None
+            n2 = normalize_ref_value(area_name, cands.get("names") or []) if area_name else None
+            if p2 or n2:
+                gdf = _try(p2, n2)
+                if gdf is not None:
+                    logger.info("参照面候选归一化命中: province=%r, area_name=%r", p2, n2)
+                    return gdf
+    except Exception as exc:  # noqa: BLE001 —— 候选查询失败不阻断委派
+        logger.warning("委派 vlm_vector 参照面候选查询失败: %s", exc)
+
+    # 3) 影像范围相交（单省参照库时"永定河→北京河流参照"经此命中）
+    gdf = _try(None, None)
+    if gdf is not None:
+        logger.info(
+            "参照面按影像范围相交命中（model_type=%r，丢弃区域过滤）",
+            model_type,
+        )
+        return gdf
+    logger.warning("委派 vlm_vector 参照面全部查询失败，走从零勾画")
+    return None
 
 
 def delegate_to_agent_executor(args, ctx):
@@ -325,7 +453,12 @@ def delegate_to_agent_executor(args, ctx):
             kw["instruction"] = "execute" if any(w in task for w in ("执行", "execute")) else "plan"
 
         if cancel_check or confirm_handler:
-            result = agent.run(**kw, cancel_check=cancel_check, confirm_handler=confirm_handler)
+            # confirm_handler 仅对支持它的子 agent 透传（report/review 无确认点，
+            # 硬传会 TypeError → 委派整体降级）。cancel_check 全支持。
+            if agent_name in _CONFIRM_HANDLER_AGENTS:
+                kw["confirm_handler"] = confirm_handler
+            kw["cancel_check"] = cancel_check
+            result = agent.run(**kw)
         else:
             result = agent.run(**kw)
         elapsed = round(time.time() - started, 2)
@@ -335,6 +468,13 @@ def delegate_to_agent_executor(args, ctx):
             "elapsed": elapsed,
             "summary": _extract_summary(agent_name, result),
         })
+        # 执行参数回传：vlm_vector 的精修/勾画面（refined_polygons）与 planner 的
+        # 规划参数（plan_params）须随 trace 进执行层（_run_loop Lead 直属执行兜底），
+        # 否则 vlm_vector 从零勾画的区域永远到不了算法（缺参照面 / 缺 province）。
+        if agent_name == "vlm_vector" and isinstance(result, dict) and result.get("refined_polygons"):
+            trace_entry["refined_polygons"] = result["refined_polygons"]
+        if agent_name == "planner" and isinstance(result, dict) and result.get("plan_params"):
+            trace_entry["plan_params"] = result["plan_params"]
         if isinstance(result, dict) and (result.get("degraded") or result.get("skipped")):
             ctx.setdefault("degradations", []).append({
                 "agent": agent_name,

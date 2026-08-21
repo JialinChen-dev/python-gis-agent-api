@@ -341,11 +341,15 @@ def _establish_context(convo, plan_steps, cancel_check):
     msgs = [{"role": "system", "content": _system_prompt()}]
     msgs.append({"role": "user", "content": last_user.content})
     # 计划步骤中若有 module，作为初始模块提示（缺省让 select_module 决定）
+    # 步骤 inputs.module 常是 lead_decide 写的中文 display name（如 clip_connectfunc→
+    # "水域连通性分析"），归一化回模块 key 再提示，避免 select_module 误判；归一化失败留 None。
+    from apps.agent.agents.lead.orchestrate import _normalize_module_key
+
     module = None
     for s in plan_steps or []:
         m = (s.get("inputs") or {}).get("module")
         if m:
-            module = m
+            module = _normalize_module_key(m) or module
             break
     try:
         result = param_agent._run_tool_loop(msgs, module, cancel_check=cancel_check)
@@ -353,6 +357,29 @@ def _establish_context(convo, plan_steps, cancel_check):
     except Exception as exc:  # noqa: BLE001 —— 上下文建立失败不阻断执行循环
         logger.warning("stream 上下文建立失败: %s", exc)
         return None, None
+
+
+def _infer_default_province(module):
+    """参照模块默认省份推断：单省参照库时回填唯一省份（如"永定河→北京市"）。
+
+    执行参数缺 province 时，算法（clip_connectfunc 等）按参照库 model_type 查询河流
+    参照矢量必须带 province。若参照库仅含一个省份（常见单省部署），直接回填该省，
+    避免"水资源过度开发检测必须提供 province"必挂。多省/无候选返回 None（不臆断）。
+    """
+    if not module:
+        return None
+    try:
+        from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_candidates
+        model_type = REF_MODEL_TYPES.get(module)
+        if not model_type:
+            return None
+        cands = query_ref_candidates(model_type=model_type)
+        provinces = cands.get("provinces") or []
+        if len(provinces) == 1:
+            return provinces[0]
+    except Exception:  # noqa: BLE001 —— 推断失败不阻断执行
+        logger.warning("回填默认省份失败（模块 %s）", module, exc_info=True)
+    return None
 
 
 def _run_loop(conversation_id, steps, message, tif_path,
@@ -373,7 +400,8 @@ def _run_loop(conversation_id, steps, message, tif_path,
     convo.save(update_fields=["status", "updated_at"])
 
     # 若无既有 parse 结果（如直接从计划确认进入执行循环），先用最近 user 消息跑
-    # 工具循环建立 module/params 上下文（供 vlm_vector 参照面解析），自足不依赖前置 parse
+    # 工具循环建立 module/params 上下文（供 vlm_vector 参照面解析 + 执行兜底），
+    # 自足不依赖前置 parse
     if not prev_module:
         prev_module, prev_params = _establish_context(convo, steps, cancel_check)
 
@@ -433,6 +461,50 @@ def _run_loop(conversation_id, steps, message, tif_path,
         confirm_factory=confirm_factory,
         skip_indices=done,
     )
+    ctx["agent_trace"] = out.get("agent_trace") or ctx.get("agent_trace") or []
+
+    # ---- Lead 直属执行兜底（§12.4/§12.6）：委派完成后，若 module + TIF 已知，
+    # ---- 就创建算法任务执行（planner/vlm_vector 只规划/精修，不建任务）。
+    # ---- 这是用户确认计划后"出结果"的关键：无此步骤则执行循环只跑委派、永不建任务。
+    module = prev_module or ctx.get("module")
+    params = prev_params or {}
+    if module and tif_path:
+        from apps.agent.agents.lead.orchestrate import _execute_lead_direct
+
+        # 合并 planner 规划参数（优先执行参数），保证执行参数完整
+        exec_params = dict(params)
+        plan_params = {}
+        refined_polygons = None
+        for t in ctx.get("agent_trace") or []:
+            if t.get("agent") == "planner" and isinstance(t.get("plan_params"), dict):
+                plan_params = {**plan_params, **t["plan_params"]}
+            # vlm_vector 从零勾画/精修的面 → params.refine_vector，让算法用上 VLM 画的区域
+            if t.get("agent") == "vlm_vector" and t.get("refined_polygons"):
+                refined_polygons = t["refined_polygons"]
+        if plan_params:
+            exec_params = {**exec_params, **plan_params}
+        if refined_polygons:
+            exec_params["refine_vector"] = refined_polygons
+            # 参照面已由 VLM 视觉提供，province 不再必需（算法优先用 refine_vector 覆写）
+            exec_params.setdefault("province", _infer_default_province(module))
+        elif not exec_params.get("province"):
+            # 无 VLM 面：回填语义省份（单省参照库时"永定河→北京市"），否则算法缺参照必挂
+            exec_params.setdefault("province", _infer_default_province(module))
+        direct = _execute_lead_direct(module, exec_params, tif_path, ctx,
+                                      cancel_check=cancel_check, round_no=1)
+        if direct is not None:
+            ctx.setdefault("lead_direct", []).append(direct)
+            if isinstance(direct, dict) and direct.get("task_id"):
+                event_sink("lead_exec", {
+                    "agent": "lead", "task": "执行算法任务",
+                    "module": module, "task_id": direct["task_id"], "status": direct.get("status", "pending"),
+                })
+            elif isinstance(direct, dict) and (direct.get("degraded") or direct.get("skipped")):
+                out.setdefault("degradations", []).append({
+                    "agent": "lead", "task": "执行算法任务",
+                    "reason": str(direct.get("reason") or direct.get("error") or "降级/跳过")[:300],
+                    "impact": "该步骤结果不可作为最终依据（降级路径）",
+                })
 
     # 最终 trace：游标保留全部（旧的已完成 + 本轮），按 index 升序
     final_state = execstate.get_exec(conversation_id, _AGENT)

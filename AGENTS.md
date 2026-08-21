@@ -181,6 +181,20 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   409 防并发双流；stale/终态 → **接管**复用 done_indices/trace/pending_confirm）；`_run_loop` 改调
   `_run_parallel_delegation`（注入 `event_sink` 同步 `append_trace`+`mark_done`、`confirm_factory`
   每步独立确认点且断连复用原 confirm_id 经 `on_poll→touch_exec` 续期心跳）；断连重连跳过已完成步骤。
+- **步骤模块 key 归一化（执行入口防御）**：计划 steps 的 `inputs.module` 常是 lead_decide
+  写的中文 display name / 语义改写（如 clip_connectfunc →「水域连通性分析」），非模块 key，
+  直接委派会让 vlm_vector 参照解析、planner 规划、任务 import 用错模块名 → 参照降级、算法
+  不执行。执行入口 `_resolve_agent_inputs`（`lead/orchestrate.py`）以 **ctx.module（parse 阶段
+  已确认的模块 key）为权威真源**覆盖该值；`_establish_context`（`stream_views.py`）读计划步骤
+  里的模块名时经 `_normalize_module_key`（精确 key/label → 子串/反向包含兜底）归一化，失败留
+  None 交 select_module 决定。
+- **Lead 直属执行兜底（§12.4/§12.6，出结果的关键）**：`_run_loop` 委派完成后，若 module + TIF
+  已知，就 `_execute_lead_direct`（经 `execute_algorithm` 工具 → `create_task_and_enqueue`）创建
+  算法任务执行——planner/vlm_vector 只规划/精修，**不建任务**，无此步骤则执行循环只跑委派、
+  永不产出算法结果。执行参数合并：planner `plan_params` + **vlm_vector `refined_polygons`
+  → `params.refine_vector`**（VLM 勾画面覆写算法参照面）+ **`_infer_default_province` 回填单省
+  （单省参照库时"永定河→北京市"）**，保证 clip_connectfunc 等参照模块不缺 province/参照面。
+  产出任务经 `_perceive` 触发 review 闭环，SSE 推 `lead_exec` 事件（含 task_id/module）。
 - **确认协议**（plan §8.4，`util/confirm.py` + `POST /api/v1/llm/confirm`）：子 agent 调
   `request_user_confirm` 工具 → `BaseAgent.run_tool_loop` 拦截（`confirm_handler` 钩子，不进
   `handle_tool_calls`）→ `create_confirm` 写 Redis key `llm:confirm:{confirm_id}`（TTL=
@@ -267,6 +281,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `VECTOR_REFINE_MAX_STEPS`（默认 10）；provider 拒收 required/指定函数时降级 `"auto"` 重试一次。
   `VECTOR_REFINE_MAX_TOKENS`（默认 4096）为精修路径独立 token 预算。任何失败/超时/超步 →
   熔断回退原参照面（红线#2）。
+  **空参照面从零勾画（永定河场景）**：参照面集为空（None/空 GDF）**不再提前降级**，进入 VLM
+  工具循环**从零勾画**——VLM 基于影像用 `add_vector` 逐个勾画目标区域、`finalize_polygon` 提交；
+  勾画成功返回该面集（非降级），未产出任何区域 → 降级"从零勾画失败"（不阻断主链路）。这使
+  「永定河」这类参照库无逐字匹配的需求也能产出 VLM 视觉矢量面。勾画/精修结果经
+  `delegate_to_agent_executor` 的 `trace_entry["refined_polygons"]` 随 agent_trace 传到执行层
+  （`/stream` Lead 直属执行兜底），作为 `params.refine_vector` 覆写算法参照面。
 - `apps/foundation/ref_vector.py` — `query_ref_vector(model_type, province, area_name, tif_path)`：
   从 PostGIS `s_features` + `common_user_vectors` 按 model_type + province/name + ST_Intersects
   （影像范围）过滤返回 4326 GDF；`refine_vector_to_gdf` 解析任务级精修面 GeoJSON；
@@ -354,8 +374,12 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `foundation/tasks/task_factory.create_task_and_enqueue` 建任务入队）。
 - **公共任务工厂（§9.4 抽自 BaseViewSet.process）**：`apps/foundation/tasks/task_factory.py`
   的 `create_task_and_enqueue(module_name, params, input_files, file_refs, enqueue=...)` 统一
-  创建 TaskResult + 保存输入文件（UploadedFile 或已落盘路径字符串）+ bbox 规整 + 入队
-  `execute_algorithm.delay`；`BaseViewSet.process` 与 planner execute 共用同一公共函数；
+  创建 TaskResult + 保存输入文件（UploadedFile 或已落盘路径字符串）+ bbox 规整 + 入队。
+  **默认入队 `_default_enqueue` 优先解析模块自有任务 `<module>_task`**（与各模块 views.process
+  一致，正确处理各自 run() 签名——如 clip_connectfunc 为
+  `run(tif_path, province, work_dir, bbox, refine_vector)` 非通用签名，通用 `execute_algorithm`
+  硬编码 `input_paths` 会 TypeError），找不到才回退 `execute_algorithm.delay`（apps.foundation.
+  tasks.execute）；`BaseViewSet.process` 与 planner execute 共用同一公共函数；
   `save_input_files`/`resolve_effective_bbox`/`coerce_bbox`/`init_task_stage` 同时供模块 views
   薄包装复用。
 - **委派接线（§9.7）**：`AGENT_CHOICES` 含 planner、`AppConfig.ready()` 装载 planner 子包、

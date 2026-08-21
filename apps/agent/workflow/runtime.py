@@ -208,7 +208,7 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
                     "degraded": True, "error": str(exc),
                     "reason": "步骤执行异常（熔断降级）",
                 }
-            journal.save_result(run_id, node_id, result)
+            journal.save_result(run_id, node_id, _journal_clean(result))
             journal.update_step(run_id, node_id, status="done", hash=step_hash, cache_hit=False)
 
         if cache_hit:
@@ -337,7 +337,10 @@ def _run_task_node(node, resolved, ctx, conversation_id, *, run_id):
     """
     from apps.foundation.tasks.task_factory import create_task_and_enqueue
 
-    module = (resolved or {}).get("module") or _node_attr(node, "module")
+    module = (resolved or {}).get("module")
+    if not module:
+        # parse 未产出模块 → planner 缺省选模块兜底（module_fallback）
+        module = (resolved or {}).get("module_fallback") or _node_attr(node, "module")
     if not module:
         return {"skipped": True, "degraded": True, "error": "缺少模块，无法创建算法任务"}
     base = dict((resolved or {}).get("params") or {})
@@ -402,7 +405,7 @@ def _run_confirm_node(node, resolved, ctx, conversation_id, *, run_id, vars, nod
     handler = confirm_factory("confirm", node_id) if confirm_factory else None
     retry_count = _retry_count(run_id, node_id)
     while True:
-        content = _confirm_content(node, resolved, content_source, vars)
+        content = _confirm_content(node, resolved, content_source, vars, ctx=ctx)
         if handler is None:
             # 同步/无确认通道（测试）：视为批准
             return {**_confirm_passthrough(content_source, vars),
@@ -432,30 +435,34 @@ def _run_confirm_node(node, resolved, ctx, conversation_id, *, run_id, vars, nod
                 "module": (resolved or {}).get("module")}
 
 
-def _confirm_content(node, resolved, content_source, vars):
-    """组装弹窗 content：content_source 含预览图 → refine_confirm；否则 module+params 摘要。"""
+def _confirm_content(node, resolved, content_source, vars, ctx=None):
+    """组装弹窗 content：content_source 含面集 → refine_confirm（预览图 + 面数/置信度）；
+    否则 module+params 摘要（kind=params）。预览图取节点输出已带渲染，resume 从 journal
+    加载被剥离时按需重渲染（_render_geojson_preview）。
+    """
     src = _lookup(vars, content_source) if content_source else None
-    if isinstance(src, dict) and (src.get("orig_render") or src.get("refined_render")):
-        try:
-            n_orig = _count_geojson_features(src.get("orig_polygons"))
-        except Exception:  # noqa: BLE001
-            n_orig = None
-        try:
-            n_ref = _count_geojson_features(src.get("refined_polygons"))
-        except Exception:  # noqa: BLE001
-            n_ref = None
-        return {
-            "kind": "refine_confirm",
-            "orig_render": src.get("orig_render"),
-            "refined_render": src.get("refined_render"),
-            "orig_count": n_orig,
-            "refined_count": n_ref,
-            "confidence": src.get("confidence"),
-            "steps": src.get("steps"),
-            "actions": src.get("actions"),
-            "degraded": bool(src.get("degraded") or src.get("skipped")),
-            "reason": src.get("reason"),
-        }
+    if isinstance(src, dict):
+        preview = _preview_pair(src, ctx)
+        if preview is not None:
+            try:
+                n_orig = _count_geojson_features(src.get("orig_polygons"))
+            except Exception:  # noqa: BLE001
+                n_orig = None
+            try:
+                n_ref = _count_geojson_features(src.get("refined_polygons"))
+            except Exception:  # noqa: BLE001
+                n_ref = None
+            return {
+                "kind": "refine_confirm",
+                **preview,
+                "orig_count": n_orig,
+                "refined_count": n_ref,
+                "confidence": src.get("confidence"),
+                "steps": src.get("steps"),
+                "actions": src.get("actions"),
+                "degraded": bool(src.get("degraded") or src.get("skipped")),
+                "reason": src.get("reason"),
+            }
     module = (resolved or {}).get("module")
     params = (resolved or {}).get("params")
     if module is None and isinstance(src, dict):
@@ -468,6 +475,59 @@ def _confirm_content(node, resolved, content_source, vars):
         "params": _params_summary(params),
         "question": _node_attr(node, "question_template"),
     }
+
+
+def _preview_pair(src, ctx):
+    """原面/精修面预览对：优先节点输出已带渲染图；resume 无渲染 → 按需重渲染。"""
+    if not isinstance(src, dict):
+        return None
+    if not (src.get("refined_polygons") or src.get("orig_polygons")):
+        return None
+    orig_render = src.get("orig_render")
+    refined_render = src.get("refined_render")
+    tif = (ctx or {}).get("tif_path")
+    if (orig_render is None or refined_render is None) and tif:
+        if orig_render is None:
+            orig_render = _render_geojson_preview(tif, src.get("orig_polygons"))
+        if refined_render is None:
+            refined_render = _render_geojson_preview(tif, src.get("refined_polygons"))
+    return {"orig_render": orig_render, "refined_render": refined_render}
+
+
+def _render_geojson_preview(tif_path, geojson):
+    """GeoJSON 面集 → 影像+红面叠加 base64（复用 vlm_vector 渲染器；失败回退无预览）。"""
+    try:
+        from apps.agent.agents.vlm_vector.agent import _render_preview_dataurl
+
+        return _render_preview_dataurl(tif_path, _geojson_polygons(geojson))
+    except Exception:  # noqa: BLE001 —— 渲染失败回退文本（不阻断确认）
+        return None
+
+
+def _geojson_polygons(geojson) -> list:
+    """GeoJSON FeatureCollection（str 或 dict）→ shapely 面列表；失败返回空列表。"""
+    if not geojson:
+        return []
+    if isinstance(geojson, str):
+        try:
+            geojson = json.loads(geojson)
+        except (json.JSONDecodeError, TypeError):
+            return []
+    try:
+        from shapely.geometry import shape
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for f in (geojson or {}).get("features") or []:
+        feats = f if isinstance(f, dict) else {}
+        g = feats.get("geometry")
+        if not g:
+            continue
+        try:
+            out.append(shape(g))
+        except Exception:  # noqa: BLE001 —— 单个面解析失败跳过
+            continue
+    return out
 
 
 def _has_preview_content(src) -> bool:
@@ -519,7 +579,7 @@ def _rerun_agent_node(retry_agent, ctx, conversation_id, feedback, *, run_id, va
         cancel_check=cancel_check, confirm_factory=confirm_factory,
     )
     try:
-        journal.save_result(run_id, retry_agent, new_result)
+        journal.save_result(run_id, retry_agent, _journal_clean(new_result))
         journal.update_step(run_id, retry_agent, status="done", hash=None, cache_hit=False)
     except Exception:  # noqa: BLE001 —— journal 异常不阻断重跑
         pass
@@ -794,6 +854,17 @@ def _node_summary(node, result) -> str:
     if result.get("params") is not None:
         return "参数提取完成"
     return result.get("summary", "完成")
+
+
+# ---------------- journal 落盘瘦身（渲染图大对象不落盘，现渲染）----------------
+_RENDER_KEYS = frozenset({"orig_render", "refined_render"})
+
+
+def _journal_clean(result):
+    """落盘前剥离渲染图 base64 大对象（journal 瘦身；确认弹窗按需重渲染）。"""
+    if not isinstance(result, dict):
+        return result
+    return {k: v for k, v in result.items() if k not in _RENDER_KEYS}
 
 
 # ---------------- confirm 重跑轮次持久化 ----------------

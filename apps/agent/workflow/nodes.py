@@ -53,7 +53,7 @@ class AgentNode(BaseNode):
 @dataclass
 class TaskNode(BaseNode):
     type: str = NODE_TYPE_TASK
-    module: str = ""
+    module: str = None  # 可空：经 params.module / module_fallback 模板动态解析
     params: dict = field(default_factory=dict)
 
 
@@ -100,9 +100,11 @@ def build_node(spec: dict) -> BaseNode:
             raise ValueError(f"节点 {node_id}: agent 节点缺少合法的 agent 字段")
         return AgentNode(agent=agent, inputs=dict(spec.get("inputs") or {}), **common)
     if ntype == NODE_TYPE_TASK:
+        # module 可空：通用流水线 execute 节点经 params.module + module_fallback
+        # 模板解析动态取模块（parse 锁定 / planner 缺省选），编译期不硬性要求
         module = spec.get("module")
-        if not module or not isinstance(module, str):
-            raise ValueError(f"节点 {node_id}: task 节点缺少合法的 module 字段")
+        if module is not None and not isinstance(module, str):
+            raise ValueError(f"节点 {node_id}: module 须为字符串")
         return TaskNode(module=module, params=dict(spec.get("params") or {}), **common)
     if ntype == NODE_TYPE_CONFIRM:
         question = spec.get("question_template")

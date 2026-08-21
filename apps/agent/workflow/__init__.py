@@ -2,8 +2,10 @@
 
 - **WORKFLOWS 注册表**（与 AGENTS/TOOLS 同模式）：`register_workflow` /
   `get_workflow` / `workflow_catalog()`（prompt 注入）；
-- **v1 预注册 1 条端到端流水线** `leg_occupy_land_pipeline`（链路最全：
-  parse → refine → plan → execute，审核由任务 SUCCESS 信号链自动闭环，非流水线节点）；
+- **预注册 1 条通用多态流水线** `algorithm_pipeline`（8 节点，11 模块通用：
+  parse → confirm_params → refine → confirm_refine → plan → execute → review →
+  report）；旧单模块 `leg_occupy_land_pipeline` 经 `_DEPRECATED_WORKFLOW_MAP`
+  映射兼容旧 run_id（新请求不再产生旧 id）；
 - **分层合规**（方案 §2）：本包可调 `tools/`、`util/`、`apps/foundation/`、
   agents 注册表（get_agent）；执行引擎放 `workflow/` 而非 `tools/`（runtime 需调
   `delegate_to_agent_executor`），`tools/workflow_tools.py` 只放声明 + executor 注入。
@@ -21,6 +23,12 @@ from .compiler import (  # noqa: F401
 
 WORKFLOWS: dict = {}
 
+# 旧单模块流水线 → 通用流水线映射（resume/query_workflow 兼容旧 run_id journal）：
+# 新请求只产生 algorithm_pipeline，不再预注册 leg_occupy_land_pipeline。
+_DEPRECATED_WORKFLOW_MAP = {
+    "leg_occupy_land_pipeline": "algorithm_pipeline",
+}
+
 
 def register_workflow(spec) -> str:
     """注册 workflow（重名即抛，启动 fail-fast，杜绝静默覆盖）；返回 workflow_id。"""
@@ -33,7 +41,12 @@ def register_workflow(spec) -> str:
 
 
 def get_workflow(workflow_id):
-    return WORKFLOWS.get(workflow_id)
+    wf = WORKFLOWS.get(workflow_id)
+    if wf is None:
+        target = _DEPRECATED_WORKFLOW_MAP.get(workflow_id)
+        if target and target in WORKFLOWS:
+            return WORKFLOWS[target]
+    return wf
 
 
 def workflow_catalog() -> list:
@@ -50,34 +63,64 @@ def workflow_catalog() -> list:
 
 
 def register_default_workflows():
-    """v1 预注册：leg_occupy_land_pipeline（parse+refine+plan+execute 全链路）。
+    """预注册一条通用多态流水线 algorithm_pipeline（11 模块通用，8 节点）。
 
-    审核不在节点链内：算法任务 SUCCESS 后由 Celery 信号链自动审核（REVIEW_TASK_HOOK），
-    Lead 感知阶段可 query_task 读取审核摘要——与方案 §1.1「固定流水线」边界一致。
+    顺序：参数提取 → 参数确认★ → VLM 参照面精修 → 精修面确认★ → planner 路由参数
+    → 算法执行 → 结果审核 → 生成报告。★=经 Lead 弹窗向用户确认后才继续
+    （确认纪律，用户已确认）。
+
+    - 模块：主要由 llm_param（param）锁定；planner 只做**路由参数**（algo/min_polygon/
+      波段等白名单）+ parse 未产出模块时缺省选模块（execute module_fallback 兜底）；
+    - 审核/报告为同步节点（按 task_id 幂等复用 run_task_review_impl /
+      run_task_report_impl）；execute 打 _workflow_run_id 标记 → 信号链免双跑。
     """
     register_workflow({
-        "id": "leg_occupy_land_pipeline",
-        "name": "林地占用检测全流程",
-        "description": "对话解析参数 → VLM 参照面精修 → 影像参数规划 → 算法执行（自动审核闭环）",
+        "id": "algorithm_pipeline",
+        "name": "AI 工作流（通用算法流水线）",
+        "description": "对话解析参数 → 参数确认 → VLM 参照面精修与确认 → 影像参数规划"
+                       " → 算法执行 → 结果审核 → 生成报告（11 模块通用）",
         "input_schema": {
             "type": "object",
             "properties": {
-                "province": {"type": "string", "description": "省份（如：湖南省）"},
-                "area_name": {"type": "string", "description": "区域名称（如：XX县）"},
-                "requirement": {"type": "string", "description": "用户检测需求原文（传给参数提取）"},
+                "requirement": {"type": "string",
+                                "description": "用户检测需求原文（传给参数提取）"},
                 "refine_enabled": {
                     "type": "boolean",
                     "description": "是否启用 VLM 参照矢量面精修（默认 true）",
                 },
+                "module": {"type": "string",
+                           "description": "模块提示候选（最终以 llm_param 解析锁定为准）"},
+                "files": {"type": "array",
+                          "description": "输入文件列表（v1 仅单 TIF，经 tif_path 注入）"},
             },
             "required": ["requirement"],
         },
         "nodes": [
-            # 1) 参数提取：llm_param 单轮提取（§12.2 形态，不进对话历史）
+            # 1) 参数提取：llm_param 单轮提取（§12.2 形态，不进对话历史）；
+            #    模块主要由 param 锁定（inputs.module 仅作候选提示）。
             {"id": "parse", "type": "agent", "agent": "llm_param",
-             "inputs": {"message": {"var": "inputs.requirement"}}},
-            # 2) 参照面精修：仅当用户开启精修时执行（条件不满足 → 跳过）
+             "label": "参数提取",
+             "inputs": {
+                 "message": {"var": "inputs.requirement"},
+                 "module": {"var": "inputs.module"},
+             }},
+            # 2) 参数确认★：模块 + 参数摘要经 Lead 弹窗（on_reject=degrade；
+            #    重新提取→feedback 降级继续）。
+            {"id": "confirm_params", "type": "confirm",
+             "label": "参数确认",
+             "question_template": "参数提取完成，请确认以下参数（模块 + 参数）；"
+                                  "有异议可输入修正意见重新提取",
+             "choices": ["确认继续", "重新提取"],
+             "on_reject": "degrade",
+             "inputs": {
+                 "module": {"var": "parse.module"},
+                 "params": {"var": "parse.params"},
+             }},
+            # 3) 参照面精修：仅当用户开启 + 模块有参照矢量 + 有 TIF 才执行
+            #    （否则跳过；workflow 内传 confirm_handler=None，内部文本弹窗收口给
+            #    confirm_refine 预览弹窗，防双弹窗）。
             {"id": "refine", "type": "agent", "agent": "vlm_vector",
+             "label": "参照面精修",
              "if": "inputs.refine_enabled",
              "inputs": {
                  "module": {"var": "parse.module"},
@@ -85,23 +128,56 @@ def register_default_workflows():
                  "area_name": {"var": "parse.params.area_name"},
                  "intent_text": {"var": "inputs.requirement"},
              }},
-            # 3) 影像驱动参数规划：感知影像元数据/直方图/历史任务（白名单 §9.6）
+            # 4) 精修面确认★：content_source=refine 取 orig/refined_render 预览图 +
+            #    面数/置信度，Lead 弹窗并排对比；拒绝带补充指令 → 有界重跑 refine
+            #    （retry_max=2）再确认；无精修结果则跳过确认不阻塞。
+            {"id": "confirm_refine", "type": "confirm",
+             "label": "精修面确认",
+             "question_template": "VLM 参照面勾画完成，请对比原面 / 精修面后确认；"
+                                  "不满意可输入补充指令重新精修",
+             "choices": ["确认使用精修面", "重新精修"],
+             "on_reject": "degrade",
+             "content_source": "refine",
+             "retry_agent": "refine",
+             "retry_max": 2,
+             "inputs": {"module": {"var": "parse.module"}}},
+            # 5) 影像参数规划：planner 路由参数（白名单 §9.6），消费 confirm_refine
+            #    已确认区域信号（refine_result）；parse 无模块时缺省选模块。
             {"id": "plan", "type": "agent", "agent": "planner",
+             "label": "影像参数规划",
              "inputs": {
                  "module": {"var": "parse.module"},
                  "params": {"var": "parse.params"},
                  "instruction": "plan",
                  # §3.1 planner 感知用户原始需求：用户明确指定算法/参数时以用户为准
                  "intent_text": {"var": "inputs.requirement"},
+                 # 已确认精修区域（仅 approved 面；拒绝/降级为 None）
+                 "refine_result": {"var": "confirm_refine"},
              }},
-            # 4) 算法执行：LLM 参数 + 规划值合并（规划优先）→ 建任务入队
-            {"id": "execute", "type": "task", "module": "leg_occupy_land",
+            # 6) 算法执行：LLM 参数 + 规划值合并（规划优先）→ 建任务入队；
+            #    模块 = parse.module（parse 已锁则绝不变更）；parse 无模块 → plan.module
+            #    （planner 缺省选择）兜底；refine_vector 仅 confirm_refine approved 注入。
+            {"id": "execute", "type": "task",
+             "label": "算法执行",
              "params": {
                  "module": {"var": "parse.module"},
+                 "module_fallback": {"var": "plan.module"},
                  "params": {"var": "parse.params"},
                  "plan_params": {"var": "plan.plan_params"},
-                 "refine_vector": {"var": "refine.refined_polygons"},
+                 "refine_vector": {"var": "confirm_refine.refined_polygons"},
+                 "_confirm": {"var": "confirm_refine"},
              }},
+            # 7) 结果审核：轮询任务终态 → 同步幂等复跑审核（复用信号链实现；
+            #    带 _workflow_run_id 标记任务信号链会跳过，故此处负责）。
+            {"id": "review", "type": "review",
+             "label": "结果审核",
+             "task_id_ref": "execute.task_id",
+             "auto_rerun": True},
+            # 8) 生成报告：审核终态门控（REVIEWED / 无 review_data 的 SUCCESS）→
+            #    同步幂等生成（复用 run_task_report_impl）。
+            {"id": "report", "type": "report",
+             "label": "生成报告",
+             "task_id_ref": "execute.task_id"},
         ],
     })
 
@@ -109,6 +185,7 @@ def register_default_workflows():
 register_default_workflows()
 
 __all__ = [
-    "WORKFLOWS", "register_workflow", "get_workflow", "workflow_catalog",
+    "WORKFLOWS", "_DEPRECATED_WORKFLOW_MAP",
+    "register_workflow", "get_workflow", "workflow_catalog",
     "journal", "nodes", "resume", "runtime", "states",
 ]

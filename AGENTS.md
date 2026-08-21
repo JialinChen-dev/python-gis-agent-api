@@ -207,7 +207,7 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   `store.js` 新增 Lead 编排状态（`plan`/`pendingWorkflow`/`executing`/`execProgress`/
   `execTrace`/`leadConfirmPending`）+ 动作（`applyPlan`/`applyWorkflowPlan`/`approveAndExecute`/
   `approveWorkflow`/`handleStreamEvent`/`answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue`
-  计划卡片（步骤列表 + 「确认执行」按钮）+ **固定流水线计划卡片（`pendingWorkflow`，R1
+  计划卡片（步骤列表 + 「确认执行」按钮）+ **通用流水线计划卡片（`pendingWorkflow`，R1
   |=`plan_workflow`：确认 → `onApproveWorkflow`（带 `approved_workflow={workflow_id, inputs}`
   重发，启动后自动接续 /stream）+ 修改提示走对话）** + 执行进度条（`execProgress` 驱动）+
   停止键停执行循环；`LeadConfirmDialog.vue` 确认点弹窗（question/options/反馈输入框 +
@@ -348,16 +348,32 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   ① 波段数/传感器 → red_band/nir_band（water_auto，参考 `get_spectral_bands`）；② 直方图
   破碎度（CV=std/mean）→ min_polygon 区间建议（均质调大/破碎调小）；③ 历史任务同模块参数
   众数。LLM 升级触发（`llm_triggers` 任一命中）：规则未命中 / water_auto algo 联动 / 历史
-  样本 ≥ `PLANNER_MIN_HISTORY`（默认 5）且与规则冲突 / 用户确认点 feedback——升级走工具循环
-  （`PlannerAgent._llm_plan`：模型可调感知工具补充证据，JSON 文本输出 {params, reasons}，
-  白名单校验后回灌）。兜底：LLM 失败 → 回退规则结果；规则也失败 → 跳过规划（仅 LLM 参数执行）。
+  样本 ≥ `PLANNER_MIN_HISTORY`（默认 5）且与规则冲突 / 用户确认点 feedback / **⑤ 影像质量
+  异常**（云量 >20% 或有效像元 <60% → 提示质量影响与降级策略，L0 不硬编码算法结论怕拍脑袋）
+  ——升级走工具循环（`PlannerAgent._llm_plan`：模型可调感知工具补充证据，JSON 文本输出
+  {params, reasons}，白名单校验后回灌）。兜底：LLM 失败 → 回退规则结果；规则也失败 →
+  跳过规划（仅 LLM 参数执行）。
 - **白名单 registry（§9.6 `PLANNABLE_PARAMS`）**：白名单外字段一律拒绝（防客户端/LLM 注入），
   `validate_plan_params` 做字段/类型/范围/enum 校验；注入前合并 `merge_plan_params`（只过滤
-  plan_params、保留 LLM 合法参数如 province/area_name）。**合并优先级 §3.2**：默认
-  `PLANNER_PRIORITY="user"` 用户/Lead 明确指定优先、planner 只补缺；`"planner"` 保留旧规划值
-  覆盖行为供回归对照。planner 通过 `intent_text` 感知用户原始需求原文（`_planner_system_prompt`
-  注入「以用户指定为准」，来源：固定流水线 plan 节点 `intent_text:{var inputs.requirement}` /
-  通用主循环 `_build_todo` 带 message / `_resolve_agent_inputs` 回退 ctx）。
+  plan_params、保留 LLM 合法参数如 province/area_name）。v1 覆盖：water_auto（algo/min_polygon/
+  red_band/nir_band）、leg_occupy_land（min_polygon）、leg_ena（min_polygon_area）、vgt_des
+  （algo: runtask|indextask，决定输入 TIF 数与串联动检/单时相选型）。**合并优先级 §3.2**：
+  默认 `PLANNER_PRIORITY="user"` 用户/Lead 明确指定优先、planner 只补缺；`"planner"` 保留旧
+  规划值覆盖行为供回归对照。planner 通过 `intent_text` 感知用户原始需求原文
+  （`_planner_system_prompt` 注入「以用户指定为准」，来源：通用流水线 plan 节点
+  `intent_text:{var inputs.requirement}` / 通用主循环 `_build_todo` 带 message /
+  `_resolve_agent_inputs` 回退 ctx）。
+- **一图一策证据注入（`_collect_evidence` 7 元组）**：metadata/histogram/history/ref_candidates/
+  quality/flux/region 一次性收集——`calc_image_quality`（云量/条带/有效像元 + quality_score）、
+  `calc_flux_index`（按 `_FLUX_INDEX_BY_MODULE`：water_auto→NDWI、vgt_des→NDVI 等）、
+  **region 消费 confirm_refine 已确认精修面**（`refine_result.approved` + `refined_polygons`
+  → `calc_region_stats({"refine_geojson": …})`，拒绝/降级 → 无区域信号）；`_planner_system_prompt`
+  **注入模块知识卡**（`report/knowledge_cards.get_knowledge_card(module)`，11 模块静态知识 + 兜底）。
+- **缺省选模块（pick_module）**：仅当 parse 未产出模块（`module=None` 或 `_normalize_module_key`
+  失败）时触发——prompt 注入 `MODULES` 目录（key/label/desc）+ 全部模块白名单摘要，LLM 输出
+  `{"module","params","reasons"}`，用 `_normalize_module_key`（`lead/orchestrate.py` 惰性 import
+  防循环）校验归一；校验失败 → degraded 且 module=None 交上游/execute fallback（`module_fallback`
+  =plan.module）。**parse 已锁模块绝不变更**（避免精修/参照失配）。
 - **双指令（§9.3 `PlannerAgent.run`）**：`instruction="plan"`（感知+决策+确认点）→
   `{plan_params, reasons, confidence, degraded, skipped}`；`instruction="execute"` →
   `{task_id, status, plan_params, merged_params}`。execute 优先读 plan 步骤暂存
@@ -403,17 +419,23 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 
 - **执行引擎（`apps/agent/workflow/` 新包，与 agents/ 平级；分层合规：可调 tools/util/
   foundation/agents 注册表）**：`__init__.py`（**WORKFLOWS 注册表** + `register_workflow` +
-  `workflow_catalog()` prompt 注入 + **v1 预注册 `leg_occupy_land_pipeline`**：parse →
-  refine → plan → execute，审核由任务 SUCCESS 信号链自动闭环非流水线节点）、`states.py`
-  （queued/running/awaiting_confirm/done/cancelled/failed）、`nodes.py`（AgentNode/TaskNode +
-  `build_node` 校验）、`compiler.py`（`validate_workflow`/`validate_inputs` input_schema 校验，
-  结构预留模块 schema 编译）、`journal.py`（state.json + events.jsonl + results/；**步骤哈希
-  = sha256({node, inputs, prompt_version})**；inputs 落盘 sanitize 截断路径；run_id 严格 uuid4
-  hex 防路径遍历；`cleanup_expired_journals` 挂靠 cleanup 端点）、`runtime.py`（链式 + 变量域
-  `vars[node_id]` + 模板引用 `{"ref_agent": node_id}`/`{"var": "node.field"}` + `if` 条件跳过 +
-  **resume 缓存命中判定**（同 id+hash 且结果在 → 复用发 cache_hit 事件）+ 单步异常熔断降级
-  继续 + LlmCancelled 上抛）、`resume.py`（`load_for_resume` 会话一致防串用 + `mark_queued`
-  可覆写 inputs）。task 节点用 `merge_plan_params`（planner 白名单，用户优先，见 §9.6）合并建任务。
+  `workflow_catalog()` prompt 注入 + **预注册单条通用多态流水线 `algorithm_pipeline`**（8 节点：
+  parse → confirm_params★ → refine → confirm_refine★ → plan → execute → review → report，11
+  模块通用、模块由 param 锁定/planner 路由；旧 `leg_occupy_land_pipeline` 已删，
+  `_DEPRECATED_WORKFLOW_MAP` 映射旧 run_id 可解析复用））、`states.py`
+  （queued/running/awaiting_confirm/done/cancelled/failed）、`nodes.py`（**AgentNode/TaskNode/
+  ConfirmNode/ReviewNode/ReportNode** + `build_node` 校验：confirm 的 question_template 必填、
+  content_source/retry_agent 须指向已声明 prior node）、`compiler.py`
+  （`validate_workflow`/`validate_inputs` input_schema 校验，结构预留模块 schema 编译）、
+  `journal.py`（state.json + events.jsonl + results/；**步骤哈希 = sha256({node, inputs,
+  prompt_version})**；inputs 落盘 sanitize 截断路径；run_id 严格 uuid4 hex 防路径遍历；
+  `cleanup_expired_journals` 挂靠 cleanup 端点）、`runtime.py`（链式 + 变量域 `vars[node_id]`
+  + 模板引用 `{"ref_agent": node_id}`/`{"var": "node.field"}` + `if` 条件跳过 + **resume 缓存
+  命中判定**（同 id+hash 且结果在 → 复用发 cache_hit 事件；confirm 节点强制不缓存、被 retry
+  重跑的 agent 节点强制 cache_miss）+ 单步异常熔断降级继续 + LlmCancelled 上抛）、`resume.py`
+  （`load_for_resume` 会话一致防串用 + `mark_queued` 可覆写 inputs）。task 节点用
+  `merge_plan_params`（planner 白名单，用户优先，见 §9.6）合并建任务，模块经 `module_fallback`
+  （plan.module）动态解析。
 - **工具（`apps/agent/tools/workflow_tools.py`，`allowed_agents=("lead",)`，薄壳 + executor
   构造注入同 DelegateToAgentTool 模式；executor 在 `agents/lead/orchestrate.py`）**：
   `start_workflow(workflow_id, inputs)`（注册表白名单 + input_schema 双重校验 → journal 登记
@@ -433,7 +455,7 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   新增 `_workflow_system_prompt(catalog)`（注入 workflow_catalog：id/描述/input_schema 精简版，
   规则：匹配 → start_workflow，不匹配不调工具）；`__init__.py` 装配 3 个 workflow 工具
   （workflow_id 枚举从注册表派生防伪造）。
-- **R1 计划先行确认门（固定流水线「匹配即启动」改造）**：`_try_workflow` 调 start_workflow 时
+- **R1 计划先行确认门（通用流水线「匹配即启动」改造）**：`_try_workflow` 调 start_workflow 时
   **不真正启动、不登记 journal**，仅本地 `validate_inputs` 校验 + 记录提案；收敛后
   `save_pending_plan`（`apps/agent/util/planstate.py`，Redis `llm:plan_pending:{conversation_id}`
   TTL=`AGENT_PLAN_TTL` 默认 300 + 内存降级）登记待确认计划 → 返回 `mode="plan_workflow"`。
@@ -443,8 +465,21 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `clear_pending_plan` + 走通用 parse（run_main_loop，不启动流水线）；③ 无 approved_workflow 但
   `load_pending_plan` 存在 → `_revise_workflow_plan`（`_revise_plan_llm` 用 Lead 模型修订）依
   用户修改意见产出修订后 `{matched, workflow_id?, inputs?, plan?, steps?}` 覆盖保存回
-  `mode="plan_workflow"`；无法匹配固定流水线 → matched=false、steps 置空、plan 明示「按通用编排」。
+  `mode="plan_workflow"`；catalog 单条通用流水线，steps 用节点 `label` 中文文案渲染计划卡。
   计划提案均置 Conversation.status=planning（`_persist_workflow` 按 mode 判断）。
+- **流水线确认点与精修闭环（`_run_confirm_node`/`_run_review_node`/`_run_report_node`）**：
+  `confirm_params`/`confirm_refine` 两处确认经 `confirm_factory("confirm", node_id)` 弹窗（SSE
+  `agent_confirm_request`，前端 LeadConfirmDialog 通用渲染）——`confirm_refine` content 携带
+  `kind:"refine_confirm"` + orig/refined_render 预览图 + 面数/置信度，前端并排渲染原面/精修面
+  （与对话精修 `vector_refine_confirm` 同分支）；拒绝带 feedback（补充指令）→ 有界重跑 refine
+  （`retry_max`=2，轮次计数落 journal state `retry_counts` 断连续算，强制 cache_miss），达上限
+  → degrade（execute 不注入精修面）。workflow 内 vlm_vector 传 `confirm_handler=None` 免内部
+  弹窗（闭环交给 confirm_refine 预览弹窗，防双弹窗）；模块不在 `REF_MODEL_TYPES` 或无 TIF →
+  skipped。execute 节点写 `result_data["_workflow_run_id"]=run_id`，`_maybe_dispatch_review`/
+  `_maybe_dispatch_report` 检测即跳过（信号免双跑；重跑子任务不继承标记）。review 节点轮询算法
+  任务到终态（2s 指数退避至 10s，`WORKFLOW_TASK_WAIT_TIMEOUT` 600s 超时 degraded）→ 幂等调
+  `run_task_review_impl`；report 节点门控（仅 REVIEWED 或无 review_data 的 SUCCESS）→
+  `run_task_report_impl`。节点异常熔断：review 异常主动清标记转信号链兜底。
 - **SSE 执行并入现有 /stream（`apps/api/v1/agent/stream_views.py`）**：`StreamRequestSerializer`
   新增可选 `workflow_run_id`（uuid4 hex 校验）；提供时走 **workflow 模式**（忽略 plan）：
   `load_for_resume` 校验 → `begin_exec`（agent="lead"）复用防重/接管 → 后台线程
@@ -457,13 +492,17 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
 - **配置（`config/settings.py`）**：`WORKFLOW_ENABLED`（默认 true）、`WORKFLOW_JOURNAL_ROOT`
   （默认 `MEDIA_ROOT/workflow_journals`）、`WORKFLOW_JOURNAL_TTL`（默认 604800 = 7 天）、
   `WORKFLOW_CACHE_ENABLED`（默认 true）、`WORKFLOW_MAX_STEPS`（默认 2，Lead workflow 分支
-  工具循环轮数上限）、`AGENT_PLAN_TTL`（R1 待确认计划暂存 TTL，默认 300）。
+  工具循环轮数上限）、`AGENT_PLAN_TTL`（R1 待确认计划暂存 TTL，默认 300）、
+  `WORKFLOW_TASK_WAIT_TIMEOUT`（600，review 节点轮询算法任务终态超时）、
+  `WORKFLOW_TASK_POLL_INTERVAL_MIN`/`_MAX`（2/10，轮询 2s 起指数退避封顶）。
 - **前端最小配合（`frontend/src/`）**：`api.js` `streamExecution` 支持 `workflowRunId`（plan
   可省）；`store.js` 新增 `workflowRunId` 状态 + `startWorkflowExecution(runId)`（assistant
   消息 data 含 run_id → 自动调 /stream 复用现有 SSE 消费）+ `handleStreamEvent` 新增
   `workflow_started`（进度总量=steps 数）；`loadConversation` 恢复 mode=workflow 消息记录
   run_id 并提示（续跑经对话 resume_workflow）；`AiChatNode.vue` send() 分支
-  `mode==='workflow'` → 提示 + 自动接续执行。
+  `mode==='workflow'` → 提示 + 自动接续执行；`LeadConfirmDialog.vue` 精修确认分支
+  （kind ∈ `vector_refine_confirm`/`refine_confirm` 时并排渲染原面/精修面预览图 + 面数/置信度 +
+  反馈输入框，补充指令 → confirm_refine 有界重跑）；计划卡文案「固定流水线」→「AI 工作流」。
 
 ## LLM 扩展：审核-反思-重跑闭环（plan §10）
 

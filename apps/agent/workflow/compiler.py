@@ -35,11 +35,25 @@ def validate_workflow(spec: dict) -> dict:
     if len(nodes) > _MAX_NODES:
         raise ValueError(f"workflow {wf_id}: 节点数超上限（{_MAX_NODES}）")
     seen = []
+    built = []
     for n in nodes:
         node = build_node(n)  # 校验单个节点（非法抛 ValueError）
         if node.id in seen:
             raise ValueError(f"workflow {wf_id}: 节点 id 重复「{node.id}」")
         seen.append(node.id)
+        built.append(node)
+    # 跨节点引用校验：confirm 的 content_source/retry_agent 须指向本 workflow 已声明节点
+    seen_set = set(seen)
+    for node in built:
+        if getattr(node, "type", None) != "confirm":
+            continue
+        for ref in ("content_source", "retry_agent"):
+            rid = getattr(node, ref, None)
+            if rid and rid not in seen_set:
+                raise ValueError(
+                    f"workflow {wf_id}: confirm 节点「{node.id}」的 {ref} "
+                    f"引用未知节点 {rid!r}"
+                )
     input_schema = spec.get("input_schema") or {"type": "object", "properties": {}}
     if not isinstance(input_schema, dict) or input_schema.get("type") != "object":
         raise ValueError(f"workflow {wf_id}: input_schema 须为 object 类型 JSON Schema")

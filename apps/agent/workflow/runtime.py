@@ -7,9 +7,12 @@ confirm_factory, cancel_check, resume_steps)`：
   （`{"ref_agent": node_id}` 整节点 / `{"var": "node.field"}` 点路径）；
 - 每步：cancel_check → 条件判定（if）→ 模板解析 → 步骤哈希 → **resume 缓存命中
   判定**（同 id+hash 且结果在 journal → 复用，发 cache_hit 事件）→ 执行
-  （agent 委派 / task 建任务）→ 结果落 journal → 写 vars → 发事件；
+  （agent 委派 / task 建任务 / confirm 弹窗 / review 审核 / report 报告）→ 结果落
+  journal → 写 vars → 发事件；
 - 确认点：confirm_factory 注入每步（vlm_vector/planner 的 request_user_confirm 挂起，
   经 SSE agent_confirm_request 上行复用 confirm.py）；
+- **confirm 缓存语义**：fresh 运行（resume_steps 为空）confirm 节点**必执行**
+  （每次执行都要用户确认）；仅 resume（断连恢复）时复用已答结果防重复弹窗；
 - 取消：每步 cancel_check（scope=round+loop），LlmCancelled 上抛不被吞；
 - 失败熔断：单步异常 → 该步 status=degraded 记 trace + degradations，**继续后续步骤**
   （与 delegate_to_agent_executor 语义一致），LlmCancelled 除外。
@@ -26,9 +29,34 @@ from django.conf import settings
 from apps.agent.util.llm_client import LlmCancelled
 
 from . import journal, states
-from .nodes import REF_AGENT_KEY, VAR_KEY
+from . import taskwait
+from .nodes import (
+    NODE_TYPE_AGENT,
+    NODE_TYPE_CONFIRM,
+    NODE_TYPE_REPORT,
+    NODE_TYPE_REVIEW,
+    NODE_TYPE_TASK,
+    REF_AGENT_KEY,
+    VAR_KEY,
+)
 
 logger = logging.getLogger(__name__)
+
+# 参照模块精修守卫：REF_MODEL_TYPES 加载失败 → 空集（跳过精修，不阻断）
+_REF_MODELS = None
+
+
+def _ref_model_types():
+    """模块 → 参照 model_type 映射（延迟加载防循环导入）；失败返回空集。"""
+    global _REF_MODELS
+    if _REF_MODELS is None:
+        try:
+            from apps.foundation.geo.ref_vector import REF_MODEL_TYPES
+
+            _REF_MODELS = set(REF_MODEL_TYPES or {}) or frozenset()
+        except Exception:  # noqa: BLE001 —— 参照库不可用按无参照模块处理
+            _REF_MODELS = frozenset()
+    return _REF_MODELS
 
 
 # ---------------- 模板解析 / 条件判定 ----------------
@@ -87,7 +115,9 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
 
     - resume_steps：journal 既有步骤记录 [{id, hash, status}]——同 id+hash 且结果
       存在 → cache hit（复用结果，不发子 agent 调用）；
-    - cache_enabled：None 时取 settings.WORKFLOW_CACHE_ENABLED。
+    - cache_enabled：None 时取 settings.WORKFLOW_CACHE_ENABLED；
+    - confirm 节点缓存：仅 resume（resume_steps 非空）时允许复用已答结果，fresh
+      运行必执行（每次执行都要用户确认）。
     - 事件（event_sink(ev, payload)）：agent_started / agent_finished（含 cache_hit）
       / agent_trace（含 index，供 execstate 游标对位）。
     """
@@ -108,8 +138,13 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
         s.get("id"): s
         for s in (resume_steps or []) if isinstance(s, dict) and s.get("id")
     }
+    is_resume = bool(prior)
 
     nodes = list((workflow or {}).get("nodes") or [])
+    nodes_by_id = {
+        node.id if hasattr(node, "id") else node.get("id"): node
+        for node in nodes
+    }
     for index, node in enumerate(nodes):
         node_id = node.id if hasattr(node, "id") else node.get("id")
         label = _node_label(node)
@@ -140,13 +175,17 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
 
         cache_hit = False
         prior_step = prior.get(node_id)
-        if (
+        reusable = (
             cache_enabled
             and prior_step
             and prior_step.get("hash") == step_hash
             and prior_step.get("status") in ("done", "ok", states.DONE)
             and journal.result_exists(run_id, node_id)
-        ):
+        )
+        if _node_type(node) == NODE_TYPE_CONFIRM:
+            # fresh 运行必确认；仅 resume（断连恢复）复用已答结果防重复弹窗
+            reusable = reusable and is_resume
+        if reusable:
             result = journal.load_result(run_id, node_id)
             cache_hit = True
             journal.append_event(run_id, {
@@ -157,6 +196,8 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
             try:
                 result = _execute_node(
                     node, resolved, ctx or {}, conversation_id,
+                    run_id=run_id, vars=vars, nodes=nodes_by_id, index=index,
+                    event_sink=event_sink,
                     cancel_check=cancel_check, confirm_factory=confirm_factory,
                 )
             except LlmCancelled:
@@ -206,9 +247,28 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
 
 
 # ---------------- 节点执行 ----------------
-def _execute_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm_factory):
-    if getattr(node, "type", None) == "task" or (isinstance(node, dict) and node.get("type") == "task"):
-        return _run_task_node(node, resolved, ctx, conversation_id)
+def _execute_node(node, resolved, ctx, conversation_id, *, run_id, vars, nodes, index,
+                  event_sink, cancel_check, confirm_factory):
+    """按节点类型分发：task / confirm / review / report / fallback agent。"""
+    ntype = _node_type(node)
+    if ntype == NODE_TYPE_TASK:
+        return _run_task_node(node, resolved, ctx, conversation_id, run_id=run_id)
+    if ntype == NODE_TYPE_CONFIRM:
+        return _run_confirm_node(
+            node, resolved, ctx, conversation_id,
+            run_id=run_id, vars=vars, nodes=nodes, index=index,
+            event_sink=event_sink, cancel_check=cancel_check,
+            confirm_factory=confirm_factory,
+        )
+    if ntype == NODE_TYPE_REVIEW:
+        return _run_review_node(
+            node, resolved, ctx, conversation_id, run_id=run_id, vars=vars,
+            cancel_check=cancel_check,
+        )
+    if ntype == NODE_TYPE_REPORT:
+        return _run_report_node(
+            node, resolved, ctx, conversation_id, run_id=run_id, vars=vars,
+        )
     return _run_agent_node(node, resolved, ctx, conversation_id,
                            cancel_check=cancel_check, confirm_factory=confirm_factory)
 
@@ -216,6 +276,14 @@ def _execute_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm
 def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm_factory):
     """agent 节点：委派子智能体（llm_param 单轮提取 / 其余走 delegate executor）。"""
     agent_name = _node_attr(node, "agent", "")
+    # vlm_vector 守卫（workflow 内）：非参照模块或无 TIF → 跳过精修（confirm_refine 会跳过确认）
+    if agent_name == "vlm_vector":
+        module = (resolved or {}).get("module") or (ctx or {}).get("module")
+        if not module or module not in _ref_model_types() or not (ctx or {}).get("tif_path"):
+            return {
+                "skipped": True, "degraded": True,
+                "reason": "模块无参照矢量或无 TIF，跳过精修", "module": module,
+            }
     step_ctx = {
         "conversation_id": conversation_id,
         "tif_path": (ctx or {}).get("tif_path"),
@@ -223,7 +291,12 @@ def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confi
         "params": (resolved or {}).get("params") or (ctx or {}).get("params"),
         "agent_trace": [],
     }
-    handler = confirm_factory(agent_name, _node_attr(node, "id")) if confirm_factory else None
+    if agent_name == "vlm_vector":
+        # workflow 内精修确认收敛到 confirm_refine 预览弹窗（防双弹窗）；
+        # 不注入 confirm_handler，vlm_vector 内部收敛判据交给 VLM 自检 + 外部用户确认。
+        handler = None
+    else:
+        handler = confirm_factory(agent_name, _node_attr(node, "id")) if confirm_factory else None
     if handler is not None:
         step_ctx["confirm_handler"] = handler
     step_ctx["cancel_check"] = cancel_check
@@ -255,10 +328,12 @@ def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confi
     }
 
 
-def _run_task_node(node, resolved, ctx, conversation_id):
+def _run_task_node(node, resolved, ctx, conversation_id, *, run_id):
     """task 节点：LLM 参数 + planner 规划值合并（规划优先）→ create_task_and_enqueue。
 
     resolved 来自 params 模板解析：{module, params, plan_params, refine_vector, ...}。
+    run_id 预留：execute 成功后打 `_workflow_run_id` 标记（步骤 2 落地），
+    抑制审核/报告信号链对该任务双跑。
     """
     from apps.foundation.tasks.task_factory import create_task_and_enqueue
 
@@ -276,11 +351,15 @@ def _run_task_node(node, resolved, ctx, conversation_id):
         merged, dropped = {**base, **plan}, []
 
     refine_vector = (resolved or {}).get("refine_vector")
-    if refine_vector:
+    # 精修面仅在 confirm_refine 通过（approved）后注入；拒绝/降级时该路径为 None
+    confirm = (resolved or {}).get("_confirm")
+    if refine_vector and (confirm is None or confirm.get("approved")):
         merged["refine_vector"] = refine_vector
 
     tif_path = (ctx or {}).get("tif_path")
-    input_files = [tif_path] if tif_path else []
+    input_files = list((resolved or {}).get("files") or [])
+    if not input_files and tif_path:
+        input_files = [tif_path]
     try:
         task_id = create_task_and_enqueue(module, merged, input_files=input_files)
     except Exception as exc:  # noqa: BLE001 —— 建任务失败熔断该步
@@ -292,9 +371,334 @@ def _run_task_node(node, resolved, ctx, conversation_id):
     }
 
 
+def _run_confirm_node(node, resolved, ctx, conversation_id, *, run_id, vars, nodes, index,
+                      event_sink, cancel_check, confirm_factory):
+    """confirm 节点：经 Lead 弹窗向用户确认（content_source 组装 content；可带重跑）。
+
+    - content_source 引用前置节点输出：含 orig_render/refined_render → kind=refine_confirm
+      预览弹窗；否则 module+params 摘要（kind=params）；
+    - 前序无结果（refine 被守卫跳过/降级）→ 直接「已跳过」放行（不阻塞）；
+    - 用户拒绝：带 feedback 且可重跑（retry_agent + retry_max 内）→ 重跑 agent 再确认；
+      否则按 on_reject（degrade|skip|fail）处理；
+    - 重跑轮次存 journal state（retry_count，断连恢复续算）；resume 时已答结果由
+      run_workflow 缓存复用（本节点仅处理需重跑/拒绝路径）。
+    """
+    node_id = _node_attr(node, "id")
+    question = str(_node_attr(node, "question_template") or "请确认以下内容")
+    choices = list(_node_attr(node, "choices") or ["确认继续", "取消"])
+    on_reject = str(_node_attr(node, "on_reject") or "degrade").lower()
+    content_source = _node_attr(node, "content_source")
+    retry_agent = _node_attr(node, "retry_agent")
+    retry_max = max(0, int(_node_attr(node, "retry_max") or 2))
+
+    # 前序无结果（如 refine 被守卫跳过）→ 放行（approved），不弹窗、不创建确认点
+    src = _lookup(vars, content_source) if content_source else None
+    if content_source and not _has_preview_content(src):
+        return {"approved": True, "skipped": True,
+                "reason": "前序精修无结果（跳过），不进入确认", "module": (resolved or {}).get("module")}
+
+    handler = confirm_factory("confirm", node_id) if confirm_factory else None
+    retry_count = _retry_count(run_id, node_id)
+    while True:
+        content = _confirm_content(node, resolved, content_source, vars)
+        if handler is None:
+            # 同步/无确认通道（测试）：视为批准
+            return {**_confirm_passthrough(content_source, vars),
+                    "approved": True, "question": question}
+        answer = handler(question, choices, content=content)
+        if bool(answer.get("ok")):
+            return {**_confirm_passthrough(content_source, vars),
+                    "approved": True, "question": question}
+        # 拒绝
+        feedback = str(answer.get("feedback") or "").strip()
+        if retry_agent and retry_max > 0 and retry_count < retry_max and feedback:
+            retry_count += 1
+            _persist_retry_count(run_id, node_id, retry_count)
+            _rerun_agent_node(
+                retry_agent, ctx, conversation_id, feedback,
+                run_id=run_id, vars=vars, nodes=nodes, index=index,
+                event_sink=event_sink, cancel_check=cancel_check,
+                confirm_factory=confirm_factory,
+            )
+            continue
+        reason = f"用户未确认（{feedback}）" if feedback else "用户未确认"
+        if on_reject == "skip":
+            return {"approved": False, "skipped": True, "degraded": True, "reason": reason}
+        if on_reject == "fail":
+            raise RuntimeError(reason)
+        return {"approved": False, "degraded": True, "reason": reason,
+                "module": (resolved or {}).get("module")}
+
+
+def _confirm_content(node, resolved, content_source, vars):
+    """组装弹窗 content：content_source 含预览图 → refine_confirm；否则 module+params 摘要。"""
+    src = _lookup(vars, content_source) if content_source else None
+    if isinstance(src, dict) and (src.get("orig_render") or src.get("refined_render")):
+        try:
+            n_orig = _count_geojson_features(src.get("orig_polygons"))
+        except Exception:  # noqa: BLE001
+            n_orig = None
+        try:
+            n_ref = _count_geojson_features(src.get("refined_polygons"))
+        except Exception:  # noqa: BLE001
+            n_ref = None
+        return {
+            "kind": "refine_confirm",
+            "orig_render": src.get("orig_render"),
+            "refined_render": src.get("refined_render"),
+            "orig_count": n_orig,
+            "refined_count": n_ref,
+            "confidence": src.get("confidence"),
+            "steps": src.get("steps"),
+            "actions": src.get("actions"),
+            "degraded": bool(src.get("degraded") or src.get("skipped")),
+            "reason": src.get("reason"),
+        }
+    module = (resolved or {}).get("module")
+    params = (resolved or {}).get("params")
+    if module is None and isinstance(src, dict):
+        module = src.get("module")
+    if params is None and isinstance(src, dict):
+        params = src.get("params")
+    return {
+        "kind": "params",
+        "module": module,
+        "params": _params_summary(params),
+        "question": _node_attr(node, "question_template"),
+    }
+
+
+def _has_preview_content(src) -> bool:
+    return bool(
+        isinstance(src, dict)
+        and (src.get("refined_polygons") or src.get("orig_render") or src.get("refined_render"))
+    )
+
+
+def _confirm_passthrough(content_source, vars):
+    """透传 content_source 节点输出（去预览大对象）供下游消费（如 refined_polygons）。"""
+    src = _lookup(vars, content_source) if content_source else None
+    out = dict(src) if isinstance(src, dict) else {}
+    out.pop("orig_render", None)
+    out.pop("refined_render", None)
+    return out
+
+
+def _rerun_agent_node(retry_agent, ctx, conversation_id, feedback, *, run_id, vars, nodes, index,
+                      event_sink, cancel_check, confirm_factory):
+    """confirm 拒绝带补充指令 → 有界重跑 retry_agent 节点（如 vlm_vector 精修）。
+
+    - feedback 追加到节点 intent（intent_text/message），输出覆盖 vars[retry_agent]；
+    - 重跑强制 cache_miss（update_step hash=None，防 resume 误复用旧结果）；
+    - 事件沿用 agent_started/agent_finished/agent_trace（retry=True 标注），
+      index 复用循环当前确认点位置（execstate 游标对位）。
+    """
+    agent_node = nodes.get(retry_agent) if isinstance(nodes, dict) else None
+    if agent_node is None:
+        logger.warning("confirm 重跑节点 %s 不存在（忽略）", retry_agent)
+        return
+    tpl = _node_template(agent_node)
+    resolved_agent = resolve_refs(tpl, vars) or {}
+    intent_key = (
+        "intent_text" if "intent_text" in resolved_agent
+        else ("message" if "message" in resolved_agent else None)
+    )
+    if intent_key:
+        existing = str(resolved_agent.get(intent_key) or "").strip()
+        resolved_agent[intent_key] = (
+            f"{existing} 补充指令：{feedback}".strip() if existing else f"补充指令：{feedback}"
+        )
+    label = _node_label(agent_node)
+    if event_sink:
+        event_sink("agent_started", {"agent": label, "task": retry_agent,
+                                     "index": index, "retry": True})
+    new_result = _run_agent_node(
+        agent_node, resolved_agent, ctx, conversation_id,
+        cancel_check=cancel_check, confirm_factory=confirm_factory,
+    )
+    try:
+        journal.save_result(run_id, retry_agent, new_result)
+        journal.update_step(run_id, retry_agent, status="done", hash=None, cache_hit=False)
+    except Exception:  # noqa: BLE001 —— journal 异常不阻断重跑
+        pass
+    vars[retry_agent] = new_result
+    degraded = bool(isinstance(new_result, dict)
+                    and (new_result.get("degraded") or new_result.get("skipped")))
+    summary = _node_summary(agent_node, new_result)
+    entry = {"index": index, "node": retry_agent, "agent": label,
+             "status": "degraded" if degraded else "ok",
+             "summary": summary, "cache_hit": False, "retry": True}
+    if event_sink:
+        event_sink("agent_finished", {
+            "agent": label, "task": retry_agent, "ok": not degraded,
+            "summary": summary, "index": index, "cache_hit": False, "retry": True,
+        })
+        event_sink("agent_trace", dict(entry))
+
+
+def _run_review_node(node, resolved, ctx, conversation_id, *, run_id, vars, cancel_check):
+    """review 节点：轮询任务终态 → 幂等同步复跑审核（复用信号链 run_task_review_impl）。
+
+    标记任务（_workflow_run_id 由 execute 节点写入）信号链会跳过，故此处同步复跑。
+    异常兜底：清标记 → dispatch_review 转信号链，任务不被困死。
+    """
+    from apps.agent.tasks.review import dispatch_review, run_task_review_impl
+    from apps.foundation.models import TaskResult
+
+    task_id = (resolved or {}).get("task_id") or _lookup(
+        vars, _node_attr(node, "task_id_ref", "execute.task_id"))
+    if not _valid_task_id(task_id):
+        return {"skipped": True, "degraded": True, "reason": "无算法任务，跳过审核"}
+    terminal = taskwait.poll_task_until_terminal(
+        task_id,
+        cancel_check=cancel_check,
+        timeout=getattr(settings, "WORKFLOW_TASK_WAIT_TIMEOUT", 600),
+        interval_min=getattr(settings, "WORKFLOW_TASK_POLL_INTERVAL_MIN", 2),
+        interval_max=getattr(settings, "WORKFLOW_TASK_POLL_INTERVAL_MAX", 10),
+    )
+    if terminal is None:
+        return {"skipped": True, "degraded": True,
+                "reason": "等待任务终态超时/任务不存在", "task_id": task_id}
+    task = terminal
+    if task.review_data or task.status in TaskResult.REVIEW_TERMINAL_STATUSES:
+        # 已审（幂等/重跑子任务链已审）：直接读结论
+        return {
+            "skipped": True, "skipped_redundant": True,
+            "review_status": task.status, "task_id": task_id,
+            "verdict": (task.review_data or {}).get("verdict"),
+            "conclusion": (task.result_data or {}).get("conclusion"),
+            "review_data": task.review_data,
+        }
+    auto_rerun = bool(_node_attr(node, "auto_rerun", True))
+    try:
+        reviewed, review = run_task_review_impl(task_id, auto_rerun=auto_rerun)
+    except Exception as exc:  # noqa: BLE001 —— 熔断兜底转信号链
+        logger.warning("review 节点同步审核异常（转信号链兜底）: %s", exc)
+        _release_workflow_marker(task_id)
+        try:
+            dispatch_review(task_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"degraded": True, "reason": f"审核节点异常：{exc}，已转信号链兜底",
+                "task_id": task_id}
+    reviewed = reviewed or _get_task(task_id)
+    review = review or (reviewed.review_data if reviewed else None)
+    return {
+        "review_status": reviewed.status if reviewed else None,
+        "verdict": (review or {}).get("verdict"),
+        "conclusion": ((reviewed.result_data or {}).get("conclusion") if reviewed else None),
+        "review_data": review,
+        "task_id": task_id,
+    }
+
+
+def _run_report_node(node, resolved, ctx, conversation_id, *, run_id, vars):
+    """report 节点：审核终态门控 → 同步幂等生成报告（复用 run_task_report_impl）。
+
+    门控：仅 REVIEWED 或无 review_data 的 SUCCESS（review 不活跃）生成；
+    FAILED/REJECTED/PENDING_REVIEW/有 rerun_child_id → 门控跳过（报告由重跑子任务
+    信号链继续闭环）。
+    """
+    from apps.agent.tasks.report import run_task_report_impl
+    from apps.foundation.models import TaskResult
+
+    task_id = (resolved or {}).get("task_id") or _lookup(
+        vars, _node_attr(node, "task_id_ref", "execute.task_id"))
+    if not _valid_task_id(task_id):
+        return {"skipped": True, "degraded": True, "reason": "无算法任务，跳过报告"}
+    task = _get_task(task_id)
+    if task is None:
+        return {"skipped": True, "degraded": True, "reason": f"任务不存在：{task_id}"}
+    status = task.status
+    reportable = status == TaskResult.Status.REVIEWED or (
+        status == TaskResult.Status.SUCCESS
+        and not _post_review_active()
+        and not task.review_data
+    )
+    if not reportable:
+        return {"skipped": True, "degraded": True,
+                "reason": "审核未终态/失败，报告由后续闭环",
+                "task_id": task_id, "task_status": status}
+    task_brief = None
+    brief_ref = _node_attr(node, "task_brief_ref")
+    if brief_ref and isinstance(vars, dict):
+        task_brief = _lookup(vars, brief_ref)
+    try:
+        _reported, report = run_task_report_impl(task_id, task_brief=task_brief)
+    except Exception as exc:  # noqa: BLE001 —— 保留已有 report 降级
+        logger.warning("report 节点生成异常（保留已有报告降级）: %s", exc)
+        return {"degraded": True, "reason": f"报告生成失败：{exc}",
+                "existing_report": (task.result_data or {}).get("report"),
+                "task_id": task_id}
+    return {
+        "report_status": "ok" if report else "degraded",
+        "report_available": bool(report),
+        "summary": _report_summary(report),
+        "task_id": task_id,
+    }
+
+
+# ---------------- 审核/报告辅助 ----------------
+def _post_review_active():
+    """review 信号链是否活跃（与 report.py 语义一致）。"""
+    if not getattr(settings, "REVIEW_ENABLED", True):
+        return False
+    return getattr(settings, "REVIEW_TASK_HOOK", True)
+
+
+def _get_task(task_id):
+    try:
+        from apps.foundation.models import TaskResult
+
+        return TaskResult.objects.filter(id=task_id).first()
+    except Exception:  # noqa: BLE001 —— 查询失败按任务缺失处理
+        return None
+
+
+def _valid_task_id(task_id) -> bool:
+    """task_id 合法性：非空字符串或正整数（create_task_and_enqueue 返回 int id）。"""
+    if isinstance(task_id, str):
+        return bool(task_id.strip())
+    return isinstance(task_id, int) and task_id > 0
+
+
+def _release_workflow_marker(task_id):
+    """清 result_data["_workflow_run_id"]（review 节点兜底转信号链前使用）。"""
+    task = _get_task(task_id)
+    if task is None:
+        return
+    try:
+        rd = dict(task.result_data or {})
+        if rd.pop("_workflow_run_id", None) is not None:
+            task.result_data = rd
+            task.save(update_fields=["result_data"])
+    except Exception:  # noqa: BLE001 —— 清标记失败不阻断兜底
+        pass
+
+
+def _report_summary(report) -> str:
+    """报告一句话摘要（SSE agent_finished / trace 用）。"""
+    if not isinstance(report, dict):
+        return "报告已生成"
+    if report.get("summary"):
+        return str(report["summary"])[:200]
+    for key in ("report", "sections"):
+        val = report.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict) and val[0].get("title"):
+            return f"报告已生成（{len(val)} 节）"
+    if report.get("degraded"):
+        return "报告生成降级（保留已有）"
+    return "报告已生成"
+
+
 # ---------------- 节点辅助 ----------------
 def _node_attr(node, key, default=None):
     return getattr(node, key, None) if not isinstance(node, dict) else node.get(key, default)
+
+
+def _node_type(node) -> str:
+    return (getattr(node, "type", None) if not isinstance(node, dict)
+            else node.get("type", NODE_TYPE_AGENT)) or NODE_TYPE_AGENT
 
 
 def _node_condition(node):
@@ -314,14 +718,24 @@ def _node_spec(node) -> dict:
 
 
 def _node_template(node) -> dict:
-    """节点模板：agent 用 inputs、task 用 params。"""
+    """节点模板：agent/confirm/review/report 用 inputs、task 用 params。"""
     if isinstance(node, dict):
         return dict(node.get("inputs") or node.get("params") or {})
     return dict(getattr(node, "inputs", None) or getattr(node, "params", None) or {})
 
 
 def _node_label(node) -> str:
-    """事件/进度条展示标签：agent 名或 task 模块名。"""
+    """事件/进度条展示标签：label 优先，缺省回退 agent 名/模块名/类型中文名。"""
+    label = _node_attr(node, "label") or ""
+    if label:
+        return str(label)
+    ntype = _node_type(node)
+    if ntype == NODE_TYPE_CONFIRM:
+        return "确认"
+    if ntype == NODE_TYPE_REVIEW:
+        return "审核"
+    if ntype == NODE_TYPE_REPORT:
+        return "报告"
     return _node_attr(node, "agent", "") or _node_attr(node, "module", "") or "workflow"
 
 
@@ -329,13 +743,25 @@ def _node_summary(node, result) -> str:
     """一句话步骤摘要（供 SSE agent_finished 与统一汇报）。"""
     if not isinstance(result, dict):
         return str(result)[:200]
+    if result.get("approved") and not (result.get("degraded") or result.get("skipped")):
+        return "已确认"
+    if result.get("review_status"):
+        verdict = str(result.get("verdict") or "")
+        suffix = f"，{verdict}" if verdict else ""
+        shutdown = "，已审过（复用）" if result.get("skipped_redundant") else ""
+        return f"审核完成（{result['review_status']}{suffix}{shutdown}）"
+    if result.get("report_status"):
+        if result.get("report_available"):
+            return "报告已生成"
+        return str(result.get("reason") or "报告降级（保留已有）")[:200]
     if result.get("task_id"):
         return f"已创建任务 #{result['task_id']}"
     if result.get("degraded") or result.get("skipped"):
         return str(result.get("reason") or result.get("error") or "降级/跳过")[:200]
     if result.get("refined_polygons") is not None:
         try:
-            fc = json.loads(result["refined_polygons"]) if isinstance(result["refined_polygons"], str) else result["refined_polygons"]
+            fc = (json.loads(result["refined_polygons"]) if isinstance(result["refined_polygons"], str)
+                  else result["refined_polygons"])
             return f"精修完成（{len(fc.get('features', [])) if isinstance(fc, dict) else '?'} 面）"
         except (json.JSONDecodeError, TypeError):
             return "精修完成"
@@ -347,7 +773,57 @@ def _node_summary(node, result) -> str:
     return result.get("summary", "完成")
 
 
+# ---------------- confirm 重跑轮次持久化 ----------------
+def _retry_count(run_id, node_id) -> int:
+    try:
+        if not run_id:
+            return 0
+        state = journal.read_state(run_id)
+        for st in (state or {}).get("steps") or []:
+            if st.get("id") == node_id:
+                return int(st.get("retry_count") or 0)
+    except Exception:  # noqa: BLE001 —— 读取失败按 0 计
+        pass
+    return 0
+
+
+def _persist_retry_count(run_id, node_id, count) -> None:
+    try:
+        journal.update_step(run_id, node_id, retry_count=count)
+    except Exception:  # noqa: BLE001 —— 持久化失败仅影响恢复续算，不阻断
+        pass
+
+
+def _count_geojson_features(geojson) -> int:
+    if not geojson:
+        return 0
+    if isinstance(geojson, str):
+        geojson = json.loads(geojson)
+    if isinstance(geojson, dict):
+        return len(geojson.get("features") or [])
+    return 0
+
+
+_SKIP_PARAM_KEYS = frozenset({"refine_vector", "orig_render", "refined_render",
+                              "vector_refinement", "files"})
+
+
+def _params_summary(params):
+    """参数摘要短串（弹窗展示 + SSE content，防大对象/敏感路径入内容）。"""
+    if not isinstance(params, dict):
+        return ""
+    parts = []
+    for k, v in params.items():
+        if k in _SKIP_PARAM_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            continue
+        parts.append(f"{k}={v}")
+    return "，".join(parts)[:300]
+
+
 __all__ = [
     "resolve_refs", "eval_condition", "run_workflow",
     "_execute_node", "_run_agent_node", "_run_task_node",
+    "_run_confirm_node", "_run_review_node", "_run_report_node",
 ]

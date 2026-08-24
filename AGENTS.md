@@ -510,7 +510,15 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `_maybe_dispatch_report` 检测即跳过（信号免双跑；重跑子任务不继承标记）。review 节点轮询算法
   任务到终态（2s 指数退避至 10s，`WORKFLOW_TASK_WAIT_TIMEOUT` 600s 超时 degraded）→ 幂等调
   `run_task_review_impl`；report 节点门控（仅 REVIEWED 或无 review_data 的 SUCCESS）→
-  `run_task_report_impl`。节点异常熔断：review 异常主动清标记转信号链兜底。
+  `run_task_report_impl`。节点异常熔断：review 异常主动清标记转信号链兜底。**report
+  伪判定修复（类比 vlm refine finalize）**：report agent 熔断降级返回
+  `{"degraded":True,"existing_report"}` dict，节点须识别之，不得 `bool(report)` 误判
+  「报告已生成」（report_status=ok/report_available=true）；审核 `not_meet` 发起自动重跑
+  （父任务 `review_data.rerun_child_id`）时报告由重跑子任务信号链继续闭环，属良性
+  交接不标红（skipped 非 degraded），仅 FAILED/REJECTED/PENDING_REVIEW 等真实未通过才
+  degraded 标红。planner/review 三者在工作流内调用正常（planner 经 delegate_to_agent_executor
+  + 白名单过滤调 `run` 无 TypeError，refine_result/intent_text 透传、confirm 确认点走
+  confirm_factory；review/report 独立节点直调 `run_task_*_impl`）。
 - **SSE 执行并入现有 /stream（`apps/api/v1/agent/stream_views.py`）**：`StreamRequestSerializer`
   新增可选 `workflow_run_id`（uuid4 hex 校验）；提供时走 **workflow 模式**（忽略 plan）：
   `load_for_resume` 校验 → `begin_exec`（agent="lead"）复用防重/接管 → 后台线程

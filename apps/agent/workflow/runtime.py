@@ -692,8 +692,15 @@ def _run_report_node(node, resolved, ctx, conversation_id, *, run_id, vars):
         and not task.review_data
     )
     if not reportable:
-        return {"skipped": True, "degraded": True,
-                "reason": "审核未终态/失败，报告由后续闭环",
+        # 区分「重跑交接」与「真实失败」：review 节点审核 not_meet 发起自动重跑时
+        # 父任务写 rerun_child_id，报告由重跑子任务信号链继续闭环——是正常交接，
+        # 按良性 skipped 中性处理（不标红、不进 degradations）；FAILED/REJECTED/
+        # PENDING_REVIEW 等真实未通过才 degraded。
+        rerun = isinstance(task.review_data, dict) \
+            and bool(task.review_data.get("rerun_child_id"))
+        return {"skipped": True, "degraded": not rerun,
+                "reason": ("审核已发起自动重跑（子任务交接），报告由重跑子任务信号链继续闭环"
+                           if rerun else "审核未终态/失败，报告由后续闭环"),
                 "task_id": task_id, "task_status": status}
     task_brief = None
     brief_ref = _node_attr(node, "task_brief_ref")
@@ -705,6 +712,15 @@ def _run_report_node(node, resolved, ctx, conversation_id, *, run_id, vars):
         logger.warning("report 节点生成异常（保留已有报告降级）: %s", exc)
         return {"degraded": True, "reason": f"报告生成失败：{exc}",
                 "existing_report": (task.result_data or {}).get("report"),
+                "task_id": task_id}
+    # report agent 熔断降级时返回 {"degraded": True, "existing_report":...} dict
+    # （非成功报告），必须识别之，避免把降级结果误判为「报告已生成」（伪成功，
+    # 类比 vlm refine 未显式 finalize 的伪故障）。只有非降级的报告 dict 才算成功。
+    report_degraded = isinstance(report, dict) and bool(report.get("degraded"))
+    if report_degraded:
+        return {"degraded": True,
+                "reason": (report.get("reason") or "report agent 报告生成降级")[:300],
+                "existing_report": report.get("existing_report"),
                 "task_id": task_id}
     return {
         "report_status": "ok" if report else "degraded",

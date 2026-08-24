@@ -41,6 +41,72 @@ def feature_index(module: str):
     return None
 
 
+def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
+                            max_features=8, min_area_frac=None):
+    """在 bbox 内返回前 N 个目标特征连通域各自独立的 4326 精确多边形（绝不抛异常）。
+
+    复用 measure_feature_region 的 裁剪→指数掩膜→grabCut 管线，但按面积取前 N 个
+    连通域（而非只取最大域）逐个矢量化，供场景级批量提案（scan_features）使用：
+    CV 提案多个候选精确面、VLM 甄别增删，避免从零勾画时一个 bbox 一个 bbox 地猜。
+
+    返回 [{"polygon_geojson", "bbox_4326", "area_deg2", "centroid",
+            "fraction", "confidence"}...]；无对应指数/无目标/失败返回 []。
+    """
+    try:
+        index = feature_index(module)
+        if index is None:
+            return []
+        tmp = Path(tempfile.mkdtemp(prefix="bbox_scan_"))
+        try:
+            idx, transform, nodata, tw, th, rgb, src_crs = _compute_index(
+                tif_path, bbox_4326, index, max_side, tmp
+            )
+            mask = _index_mask(idx, nodata, tw, th)
+            # **有意跳过 grabCut**：grabCut 内部 k-means 初始化带随机性，best-effort 下可能
+            # 非确定地合并/擦除连通域——对「CV 批量提案多个候选面、VLM 甄别」的场景是灾难
+            # （候选数漂移）。批扫描用纯指数掩膜（Otsu+形态学，已确定性剔噪声）的连通域，
+            # 边界贴合度仍远优于包围盒矩形；单面 measure_feature_region 保留 grabCut 吸边缘。
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            if num <= 1:
+                return []
+            areas = stats[1:, cv2.CC_STAT_AREA]  # label 1..num-1 的像素面积
+            order = list(range(1, num))
+            order.sort(key=lambda i: areas[i - 1], reverse=True)
+            mask_total = int(mask.sum()) or 1
+            total_px = max(tw * th, 1)
+
+            from shapely.geometry import shape
+
+            out = []
+            for comp_id in order[: max_features]:
+                comp_mask = np.where(labels == comp_id, 1, 0).astype("uint8")
+                geom = _component_geojson(comp_mask, transform, src_crs)
+                if geom is None:
+                    continue
+                poly = shape(geom)
+                area = poly.area
+                if not np.isfinite(area) or area <= 0:
+                    continue
+                frac = round(min(1.0, areas[comp_id - 1] / total_px), 4)
+                if min_area_frac and frac < min_area_frac:
+                    continue
+                w, s, e, n = poly.bounds
+                out.append({
+                    "polygon_geojson": geom,
+                    "bbox_4326": [round(v, 6) for v in (w, s, e, n)],
+                    "area_deg2": round(area, 10),
+                    "centroid": [round(v, 6) for v in poly.centroid.coords[0]],
+                    "fraction": frac,
+                    "confidence": round(min(1.0, areas[comp_id - 1] / mask_total), 2),
+                })
+            return out
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001 —— 批量测量容错，绝不向上抛
+        logger.warning("measure_feature_regions 失败: %s", exc, exc_info=True)
+        return []
+
+
 def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048):
     """在 bbox 内测量目标特征的像素范围，返回结构化 dict（绝不抛异常）。
 
@@ -209,15 +275,15 @@ def _largest_component(mask):
     return comp, int(areas[idx]), num - 1
 
 
-def _feature_geojson(comp, transform, src_crs):
-    """最大连通域 → 4326 GeoJSON Polygon（含简化），失败返回 None。"""
+def _component_geojson(comp_mask, transform, src_crs):
+    """单个连通域掩膜 → 4326 GeoJSON Polygon（含简化），rasterio shapes 取最大面，失败返回 None。"""
+    from rasterio.features import shapes as rio_shapes
+
     from shapely.geometry import shape
     from shapely.geometry.polygon import orient
 
-    from rasterio import features as rio_features
-
     polys = []
-    for geom, val in rio_features.shapes(comp, mask=comp.astype(bool), transform=transform):
+    for geom, val in rio_shapes(comp_mask, mask=comp_mask.astype(bool), transform=transform):
         if val == 1 and geom["type"] == "Polygon":
             try:
                 polys.append(transform_geom(src_crs, "EPSG:4326", geom))
@@ -231,3 +297,8 @@ def _feature_geojson(comp, transform, src_crs):
         return poly.__geo_interface__
     except Exception:  # noqa: BLE001
         return None
+
+
+def _feature_geojson(comp, transform, src_crs):
+    """最大连通域 → 4326 GeoJSON Polygon（含简化），失败返回 None（兼容原单面测量）。"""
+    return _component_geojson(comp, transform, src_crs)

@@ -183,7 +183,12 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   把提取的 `module/params/confidence/region/missing_fields/errors` 并入计划 `data`（`mode=plan` 与
   `mode=plan_workflow` 同）并写入 pending plan；前端 `applyPlan`/`applyWorkflowPlan` 存参数，计划卡
   展示「参数提取（第一步）」块、执行循环卡概览回退读该参数（AiChatNode `execParamSource`）。执行阶段
-  仍按既有逻辑各自重提取（`/stream` 的 `_establish_context` / pipeline parse 节点）。
+  仍按既有逻辑各自重提取（`/stream` 的 `_establish_context` / pipeline parse 节点）。执行循环卡参数
+  下发：`runtime.run_workflow` 的 `agent_trace`/`agent_finished` 经 `_trace_result_payload` 附加
+  `module/params/plan_params`（llm_param 的提取结果、planner 的规划值随 trace 下发），前端执行概览回退读
+  parse 步 trace 的 params、llm_param 步骤详情按 trace 参数渲染——工作流执行阶段也能显示具体参数。
+  **步骤状态语义**：仅显式 `degraded`（委派失败/拒绝/建任务失败等真实降级）才标红；单纯 `skipped`
+  （条件不满足/无可确认内容/无参照矢量等良性跳过）为中性「已跳过」，不进 degradations 不触发失败态。
 - **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
   跳过 `lead_decide`（避免多余 LLM 调用）直接走 parse 分支 → 跑工具循环拿模块/参数上下文 →
   `execute_plan` 委派（阶段四起并行）→ 返回 `agent_trace` + Lead 统一回复；状态 executing →

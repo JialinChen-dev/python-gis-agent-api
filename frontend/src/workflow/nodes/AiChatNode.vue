@@ -54,6 +54,11 @@ const execParamSource = computed(() => {
   if (store.parseResult?.params) return store.parseResult
   if (store.plan?.params) return store.plan
   if (store.pendingWorkflow?.params) return store.pendingWorkflow
+  // 执行中（approveWorkflow/approveAndExecute 已清空计划状态）：回退任一已带 module/params 的
+  // 步骤 trace（工作流 parse、委派 llm_param；后端已把 module/params 随 agent_trace 下发）。
+  const paramStep = store.execStepStates.find(
+    (s) => s.trace?.params && Object.keys(s.trace.params).length)
+  if (paramStep?.trace) return { module: paramStep.trace.module, params: paramStep.trace.params }
   return null
 })
 const hasExecParams = computed(() =>
@@ -540,6 +545,7 @@ async function onGenerateReport() {
               <span class="exec-step-task" v-if="s.task && s.task !== s.agent">{{ s.task }}</span>
               <span class="exec-step-badge" v-if="s.state === 'active'">执行中</span>
               <span class="exec-step-badge done" v-else-if="s.state === 'done'">已完成</span>
+              <span class="exec-step-badge skipped" v-else-if="s.state === 'skipped'">已跳过</span>
               <span class="exec-step-badge failed" v-else-if="s.state === 'failed'">已降级</span>
               <span class="exec-step-badge pending" v-else>等待中</span>
             </div>
@@ -548,7 +554,9 @@ async function onGenerateReport() {
               <div class="exec-step-extra" v-if="s.agent === 'lead' && store.task?.task_id">
                 任务号：{{ store.task.task_id }}<span v-if="store.task.module">（{{ store.task.module }}）</span>
               </div>
-              <template v-else-if="s.agent === 'llm_param'">
+              <!-- 参数提取步骤（node=parse / agent=llm_param）：模块 + 具体参数。
+                   以 trace.node 判定，覆盖工作流 parse 步（agent 为中文 label）与非委派两种形态 -->
+              <template v-else-if="s.trace.params && (s.trace.node === 'parse' || s.agent === 'llm_param')">
                 <div class="exec-step-module" v-if="s.trace.module">模块：{{ moduleLabel(s.trace.module) }}</div>
                 <div class="exec-step-params" v-if="tracedParams(s.trace).length">
                   <span class="etp" v-for="([k, v], j) in tracedParams(s.trace)" :key="j">
@@ -559,6 +567,7 @@ async function onGenerateReport() {
               <div class="exec-step-extra" v-else-if="s.trace.plan_params">
                 规划参数：{{ fmtObj(s.trace.plan_params) }}
               </div>
+              <div class="exec-step-extra" v-else-if="s.trace.task_id">已创建任务 #{{ s.trace.task_id }}</div>
               <div class="exec-step-extra" v-else-if="s.trace.refined_polygons">参照面：已勾画/精修</div>
               <div class="exec-step-summary" v-if="s.trace.summary && s.agent !== 'lead'">{{ s.trace.summary }}</div>
               <div class="exec-step-elapsed" v-if="s.trace.elapsed != null">{{ s.trace.elapsed }}s</div>
@@ -887,6 +896,8 @@ async function onGenerateReport() {
 .exec-step-item.failed { border-color: var(--clay); background: color-mix(in srgb, var(--clay) 10%, var(--surface-2)); }
 .exec-step-item.failed .exec-dot { background: var(--clay); opacity: 1; }
 .exec-step-item.failed .exec-step-badge.failed { color: var(--clay); border-color: var(--clay); }
+.exec-step-item.skipped .exec-dot { background: var(--ink-3); opacity: .7; }
+.exec-step-item.skipped .exec-step-badge.skipped { color: var(--ink-3); border-color: var(--ink-3); }
 .exec-agent { color: var(--ink-2); }
 
 /* 每步动态细节：完成摘要 / 耗时 */

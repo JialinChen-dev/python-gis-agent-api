@@ -419,7 +419,12 @@ export function handleStreamEvent(ev) {
           st.trace = ev
           if (ev.agent) st.agent = ev.agent
           if (ev.task) st.task = ev.task
-          if (ev.status) st.state = ev.status === 'ok' ? 'done' : (ev.status === 'degraded' || ev.status === 'cancelled' ? 'failed' : st.state)
+          if (ev.status) {
+            st.state =
+              ev.status === 'ok' ? 'done'
+                : ev.status === 'skipped' ? 'skipped'
+                  : (ev.status === 'degraded' || ev.status === 'cancelled' ? 'failed' : st.state)
+          }
         }
       }
       break

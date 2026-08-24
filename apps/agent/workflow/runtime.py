@@ -47,13 +47,19 @@ _REF_MODELS = None
 
 
 def _ref_model_types():
-    """模块 → 参照 model_type 映射（延迟加载防循环导入）；失败返回空集。"""
+    """模块 → 参照 model_type 映射（延迟加载防循环导入）；只含具参照矢量的模块。
+
+    按映射的 **value（model_type）为非空** 过滤——`REF_MODEL_TYPES` 里黑臭水体等
+    无参照模型的模块 key 存在但值 None，不应进入精修（否则守卫误判可精修）。
+    """
     global _REF_MODELS
     if _REF_MODELS is None:
         try:
             from apps.foundation.geo.ref_vector import REF_MODEL_TYPES
 
-            _REF_MODELS = set(REF_MODEL_TYPES or {}) or frozenset()
+            _REF_MODELS = frozenset(
+                k for k, v in (REF_MODEL_TYPES or {}).items() if v
+            )
         except Exception:  # noqa: BLE001 —— 参照库不可用按无参照模块处理
             _REF_MODELS = frozenset()
     return _REF_MODELS
@@ -125,8 +131,13 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
         getattr(settings, "WORKFLOW_CACHE_ENABLED", True)
         if cache_enabled is None else bool(cache_enabled)
     )
+    inputs = dict(inputs or {})
+    # refine_enabled 缺省 true：带 TIF 且用户未明确关闭时启用参照面精修
+    # （模块无参照矢量时由 vlm_vector 守卫跳过，非精修模块不误跑）。
+    if inputs.get("refine_enabled") is None and (ctx or {}).get("tif_path"):
+        inputs["refine_enabled"] = True
     vars = {
-        "inputs": dict(inputs or {}),
+        "inputs": inputs,
         "_ctx": {
             "conversation_id": conversation_id,
             "tif_path": (ctx or {}).get("tif_path"),
@@ -215,15 +226,18 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
             journal.update_step(run_id, node_id, status="done", hash=step_hash, cache_hit=True)
 
         vars[node_id] = result
-        degraded = bool(
-            isinstance(result, dict) and (result.get("degraded") or result.get("skipped"))
-        )
-        if degraded:
+        # 状态语义：仅显式 degraded（真实降级失败：委派失败/拒绝/建任务失败等）标红；
+        # 单纯 skipped（条件不满足 / 无可确认内容 / 无参照矢量等良性跳过）为中性「已跳过」，
+        # 不进入 degradations、不触发前端失败态——避免非精修模块与空结果确认被误判为故障。
+        result_degraded = bool(isinstance(result, dict) and result.get("degraded"))
+        result_skipped = bool(isinstance(result, dict) and result.get("skipped"))
+        status = "degraded" if result_degraded else ("skipped" if result_skipped else "ok")
+        if result_degraded:
             degradations.append({
                 "node": node_id,
                 "reason": str(
                     (result or {}).get("reason") or (result or {}).get("error")
-                    or "步骤降级/跳过"
+                    or "步骤降级"
                 )[:300],
                 "impact": "该步骤结果不可作为最终依据（降级路径）",
             })
@@ -231,14 +245,14 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
         summary = _node_summary(node, result)
         entry = {
             "index": index, "node": node_id, "agent": label,
-            "status": "degraded" if degraded else "ok",
-            "summary": summary, "cache_hit": cache_hit,
+            "status": status, "summary": summary, "cache_hit": cache_hit,
+            **_trace_result_payload(result),
         }
         trace.append(entry)
         if event_sink:
             event_sink("agent_finished", {
                 "agent": label, "task": node_id,
-                "ok": not degraded, "summary": summary,
+                "ok": not result_degraded, "summary": summary,
                 "index": index, "cache_hit": cache_hit,
             })
             event_sink("agent_trace", dict(entry))
@@ -281,7 +295,7 @@ def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confi
         module = (resolved or {}).get("module") or (ctx or {}).get("module")
         if not module or module not in _ref_model_types() or not (ctx or {}).get("tif_path"):
             return {
-                "skipped": True, "degraded": True,
+                "skipped": True,
                 "reason": "模块无参照矢量或无 TIF，跳过精修", "module": module,
             }
     step_ctx = {
@@ -865,6 +879,31 @@ def _journal_clean(result):
     if not isinstance(result, dict):
         return result
     return {k: v for k, v in result.items() if k not in _RENDER_KEYS}
+
+
+# trace 载荷排除键：不把精修面 GeoJSON/渲染图/文件列表塞进 agent_trace（前端另取任务号/渲染）
+_TRACE_SKIP_KEYS = frozenset({"refine_vector", "orig_render", "refined_render", "files"})
+
+
+def _trace_result_payload(result):
+    """trace/SSE 追加展示载荷：llm_param 的 module/params、planner 的 plan_params。
+
+    使前端执行卡概览与 llm_param 步骤详情能显示具体参数（此前 trace 只有摘要，
+    参数提取结果的 module/params 不随 agent_trace 下发 → 前端一直拿不到参数）。
+    """
+    if not isinstance(result, dict):
+        return {}
+    out = {}
+    if result.get("module"):
+        out["module"] = result["module"]
+    if isinstance(result.get("params"), dict):
+        out["params"] = {
+            k: v for k, v in result["params"].items()
+            if k not in _TRACE_SKIP_KEYS and v not in (None, "")
+        }
+    if isinstance(result.get("plan_params"), dict):
+        out["plan_params"] = result["plan_params"]
+    return out
 
 
 # ---------------- confirm 重跑轮次持久化 ----------------

@@ -24,8 +24,13 @@ def _default_enqueue(module_name, task_id, input_files, params):
     各模块算法 run() 签名各异（如 clip_connectfunc 为
     `run(tif_path, province, work_dir, bbox, refine_vector)`，非通用
     `run(input_paths, bbox, output_dir, output_name, **extra)`），通用
+<<<<<<< HEAD
     `execute_algorithm` 硬编码 `input_paths` 会 TypeError。故先查模块自有任务
-    （apps.services.<module>.tasks.<module>_task），找不到才回退通用兜底。
+    （apps.services.<module>.tasks.<module>_task），找不到（新模块未建任务）才回退通用兜底。
+=======
+    `execute_algorithm` 硬编码 `input_paths` 会 TypeError。故先查模块自有任务，
+    找不到（新模块未建任务）才回退通用兜底。
+>>>>>>> fix/lead-delegate-module-key
     """
     try:
         mod = import_module(f"apps.services.{module_name}.tasks")

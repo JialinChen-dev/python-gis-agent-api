@@ -195,6 +195,23 @@ def _generic_plan_text(steps) -> str:
     return "按通用编排执行：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector) → 算法执行"
 
 
+def _lead_workflow_steps() -> list:
+    """计划卡片展示用的完整工作流（类比 WorkflowTool 流水线）。
+
+    仅用于前端展示，不驱动委派；真正的委派 steps 仍是 planner/vlm_vector，
+    算法执行由 Lead 直属兜底、审核由任务信号链自动闭环。该列表保证用户看清
+    「计划 → 执行 → 结果 → 反馈 →（可选）报告」全链路，明确计划必有结果。
+    """
+    return [
+        {"stage": "解析参数", "desc": "从对话提取算法模块、参照区域与参数", "agent": "lead"},
+        {"stage": "影像参数规划", "desc": "planner 依据影像元数据/直方图规划波段与阈值等", "agent": "planner"},
+        {"stage": "参照矢量面精修", "desc": "vlm_vector 用视觉大模型勾画/校正参照面", "agent": "vlm_vector"},
+        {"stage": "执行算法任务", "desc": "Lead 直属创建并运行算法任务，产出结果", "agent": "lead"},
+        {"stage": "结果审核与反馈", "desc": "任务完成后自动进入审核-反思闭环，并将结果反馈给你", "agent": "review"},
+        {"stage": "生成报告（可选）", "desc": "结果就绪后你可一键生成 AI 报告（四段式）", "agent": "report"},
+    ]
+
+
 def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=None):
     """Lead 融合首轮决策（plan §8.8：classify 并入 Lead），迁移并扩展。
 
@@ -237,6 +254,8 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
     # 该计划如实反映即将执行的步骤）。无 TIF → 无委派，不弹计划。
     if tif_path:
         result["plan"] = decision.get("plan") or _generic_plan_text(steps)
+        # 计划卡片展示完整工作流（类比流水线），明确计划必有结果 + 报告可选
+        result["workflow"] = _lead_workflow_steps()
         result["awaiting_approval"] = bool(
             getattr(settings, "AGENT_PLAN_REQUIRE_APPROVAL", True)
         )

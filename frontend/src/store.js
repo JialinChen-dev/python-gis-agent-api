@@ -149,6 +149,11 @@ export const store = reactive({
   execAbort: null,
   // 执行进度（进度条）：{ current, total, agent, task }
   execProgress: { current: 0, total: 0, agent: '', task: '' },
+  // 执行循环步骤列表（计划 steps 拷入，执行中逐项标记状态）：[{agent, task, state}]
+  // state: 'pending' | 'active' | 'done' | 'failed'
+  execStepStates: [],
+  // 当前正在执行的步骤索引（agent_started 时置 active，agent_finished 时置 done 并 +1）
+  execStepIndex: 0,
   // 委派轨迹（agent_trace，SSE agent_trace 事件累积）
   execTrace: [],
   // 执行循环确认点弹窗（SSE agent_confirm_request；LeadConfirmDialog.vue 消费）
@@ -269,6 +274,7 @@ export function applyPlan(res) {
   store.plan = {
     plan: res.plan,
     steps: res.steps || [],
+    workflow: res.workflow || null,
     awaiting_approval: res.awaiting_approval,
   }
   store.parseResult = null
@@ -284,6 +290,7 @@ export function applyWorkflowPlan(res) {
     inputs: res.inputs || {},
     plan: res.plan,
     steps: res.steps || [],
+    workflow: res.workflow || null,
     awaiting_approval: res.awaiting_approval,
     revised: !!res.revised,
   }
@@ -354,9 +361,18 @@ export function handleStreamEvent(ev) {
       // WorkflowTool 流水线启动（首事件）：以节点数为进度总量
       store.workflowRunId = ev.run_id || store.workflowRunId
       store.execProgress = { current: 0, total: (ev.steps || []).length, agent: '', task: '' }
+      // 计划步骤拷入执行步骤状态表（按节点 label/agent 展示）
+      store.execStepStates = (ev.steps || []).map((s) => ({
+        agent: s.agent || s.label || s.node || '',
+        task: s.task || s.label || s.node || '',
+        state: 'pending',
+      }))
+      store.execStepIndex = 0
       store.messages.push({ role: 'system', content: `▶ 工作流「${ev.workflow_id}」已启动（${(ev.steps || []).length} 个步骤）` })
       break
-    case 'agent_started':
+    case 'agent_started': {
+      const step = store.execStepStates[store.execStepIndex]
+      if (step) step.state = 'active'
       store.execProgress = {
         current: store.execProgress.current + 1,
         total: store.execProgress.total,
@@ -365,8 +381,11 @@ export function handleStreamEvent(ev) {
       }
       store.messages.push({ role: 'system', content: `▶ 委派子智能体「${ev.agent}」：${ev.task}` })
       break
+    }
     case 'agent_finished': {
       const statusText = ev.ok ? '完成' : '降级'
+      const step = store.execStepStates[store.execStepIndex]
+      if (step) { step.state = ev.ok ? 'done' : 'failed'; store.execStepIndex++ }
       store.messages.push({ role: 'system', content: `✓ 「${ev.agent}」${statusText}：${ev.summary || ev.task}` })
       break
     }
@@ -385,15 +404,38 @@ export function handleStreamEvent(ev) {
     case 'agent_trace':
       store.execTrace.push(ev)
       break
+    case 'lead_exec':
+      // Lead 直属执行产出算法任务：记录 task_id 供结果反馈与生成报告使用
+      if (ev.task_id) {
+        store.task = { task_id: ev.task_id, module: ev.module, status: ev.status || 'pending' }
+        // 执行循环步骤表追加「执行算法任务」一步并标记完成（计划必有结果）
+        if (!store.execStepStates.some((s) => s.agent === 'lead')) {
+          store.execStepStates.push({ agent: 'lead', task: ev.task || '执行算法任务', state: 'done' })
+          store.execStepIndex = store.execStepStates.length
+        }
+        store.messages.push({
+          role: 'system',
+          content: `✅ 已创建算法任务（任务号 ${ev.task_id}，模块 ${ev.module || ''}），执行中…结果可在「结果」节点查看，或稍后生成报告`,
+        })
+      }
+      break
     case 'done':
       store.executing = false
       store.workflowRunId = null
       store.execProgress = { ...store.execProgress, current: store.execProgress.total }
+      // 收尾：未完成的步骤统一标记为完成
+      store.execStepStates.forEach((s) => { if (s.state !== 'failed') s.state = 'done' })
       if (ev.agent_trace) store.execTrace = ev.agent_trace
-      store.messages.push({ role: 'system', content: '🏁 执行循环完成' })
+      // 结果反馈：明确告知结果任务号，并提示可生成报告
+      const _tid = store.task?.task_id
+      store.messages.push({
+        role: 'system',
+        content: `🏁 执行循环完成${_tid ? `；结果任务号 ${_tid} 已就绪，可在「结果」节点查看，或点击下方「生成报告」` : ''}`,
+      })
       break
     case 'cancelled':
       store.executing = false
+      // 取消后保留已完成的步骤状态，未开始的保持 pending，便于用户查看执行到哪一步
       store.messages.push({ role: 'system', content: '⊘ 执行循环已停止' })
       break
     case 'error':
@@ -415,6 +457,13 @@ export async function approveAndExecute() {
   store.executing = true
   store.execTrace = []
   store.execProgress = { current: 0, total: p.steps.length, agent: '', task: '' }
+  // 计划步骤拷入执行步骤状态表，供执行循环逐项高亮展示
+  store.execStepStates = (p.steps || []).map((s) => ({
+    agent: s.agent || '',
+    task: s.task || '',
+    state: 'pending',
+  }))
+  store.execStepIndex = 0
   store.plan = null // 清掉计划卡片，进入执行
   const { tifFile, tifRef } = resolveTifPayload()
   try {
@@ -445,6 +494,19 @@ export function stopExecution() {
   cancelParse({ conversationId: store.conversationId, scope: 'loop' }).catch(() => {})
 }
 
+// cancelPlan：取消待确认计划（清空计划卡片，不进入执行循环）
+// 同时覆盖 Lead 委派计划（store.plan）与 WorkflowTool 固定流水线计划（store.pendingWorkflow）
+export function cancelPlan() {
+  if (store.plan) {
+    store.plan = null
+    store.messages.push({ role: 'system', content: '已取消委派计划' })
+  }
+  if (store.pendingWorkflow) {
+    store.pendingWorkflow = null
+    store.messages.push({ role: 'system', content: '已取消固定流水线计划' })
+  }
+}
+
 // startWorkflowExecution：WorkflowTool 流水线执行（前端最小配合）。
 // assistant 消息 data 含 run_id（mode=workflow）时自动调用——复用现有 SSE 消费
 // （/stream 带 workflow_run_id，事件流复用 handleStreamEvent，进度条零改动）。
@@ -457,6 +519,8 @@ export async function startWorkflowExecution(runId) {
   store.executing = true
   store.execTrace = []
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
+  store.execStepStates = []
+  store.execStepIndex = 0
   const { tifFile, tifRef } = resolveTifPayload()
   try {
     await streamExecution({
@@ -536,7 +600,7 @@ export async function loadConversation(id) {
       break
     }
     if (d?.mode === 'plan' && d.steps) {
-      store.plan = { plan: d.plan, steps: d.steps, awaiting_approval: d.awaiting_approval }
+      store.plan = { plan: d.plan, steps: d.steps, workflow: d.workflow, awaiting_approval: d.awaiting_approval }
       break
     }
     if (d?.mode === 'workflow' && d.run_id) {
@@ -572,6 +636,8 @@ export async function startNewConversation() {
   store.execAbort = null
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
   store.execTrace = []
+  store.execStepStates = []
+  store.execStepIndex = 0
   store.leadConfirmPending = { visible: false, confirmId: null, question: '', options: [], resolve: null }
   store.moduleLocked = false
   store.moduleKey = 'water_auto'
@@ -916,6 +982,8 @@ export function resetWorkflow() {
   store.execAbort = null
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
   store.execTrace = []
+  store.execStepStates = []
+  store.execStepIndex = 0
   store.leadConfirmPending = { visible: false, confirmId: null, question: '', options: [], resolve: null }
   store.moduleLocked = false
   store.task = null

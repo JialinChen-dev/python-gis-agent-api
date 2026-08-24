@@ -108,6 +108,12 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   覆盖被纠正字段，未提及字段继承上轮值；代码层兜底 `{**prev, **new}` 合并后再校验，本轮无
   `extract_params` 产出时沿用上轮参数不丢失；`build_result_text(result, prev_params)` 输出
   「✓ 已按最新对话更新：字段」差异提示。
+- **模块切换（换模块必须重新思考）**：用户消息「换成 XX 模块/改用 XX/不要用 XX」→ 提示词
+  （`lead/prompts.py` 决策/计划 + `llm_param/prompts.py` `_system_prompt`/`_prev_params_message`）
+  明确「上一轮模块/参数仅作历史参考，旧值整体作废，计划/参数基于本轮最新要求重新推导」；
+  工具层 `llm_param/agent.py:_MODULE_SWITCH_RE` 命中切换信号词时即使在
+  `selected_module` 已存在也向模型开放 `select_module`（否则模型无换模块工具可用，
+  只能按旧模块 schema 提取），模型须先 select_module 切新模块再按新 schema 提取。
 - **意图分类并入 Lead（阶段四）**：`classify_intent` 独立 64-token 调用已废除，改为
   `orchestrate.lead_decide(message, module, context, tif_path)` 单次编排模型调用，一次返回
   `{intent, reason, plan?, steps?, awaiting_approval?}`。context 由 `_classify_context` 从会话构建

@@ -38,6 +38,7 @@ from .prompts import (
 )
 from . import rag
 from .orchestrate import (
+    _lead_workflow_steps,
     _orchestrator_chat,
     _orchestrator_model,
     execute_plan,
@@ -133,6 +134,7 @@ class LeadAgent(BaseAgent):
         - 返回 dict（含 conversation_id/context_percent/notices 等），语义同旧 run_parse。
         """
         context = _classify_context(conversation_id)
+        cancel_check = cancel_check or (lambda: cancel.check(conversation_id, agent=_AGENT))
 
         # R1 批准固定流水线：确认后真正启动（复用 _persist_workflow 落 run_id）
         if approved_workflow:
@@ -323,6 +325,7 @@ class LeadAgent(BaseAgent):
         与 _run_persistent 同构：会话收养（agent=lead）、用户消息、assistant 消息、
         自动摘要、context_percent。状态保持 active（执行经 /stream 再转 executing/done）。
         """
+        cancel_check = cancel_check or (lambda: cancel.check(conversation_id, agent=_AGENT))
         with transaction.atomic():
             convo = Conversation.objects.select_for_update().get(pk=conversation_id)
             if convo.agent != _AGENT:
@@ -773,12 +776,14 @@ class LeadAgent(BaseAgent):
                     {"agent": "vlm_vector", "task": "参照矢量面精修"},
                 ]
             plan = decision.get("plan") or (
-                "按通用编排执行：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector) → 算法执行"
+                "完整工作流：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector)"
+                " → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告"
             )
             data = {
                 "mode": "plan",
                 "plan": plan,
                 "steps": steps,
+                "workflow": _lead_workflow_steps(),
                 "awaiting_approval": True,
             }
             return data, plan

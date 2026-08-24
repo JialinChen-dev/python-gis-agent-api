@@ -318,6 +318,18 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   「永定河」这类参照库无逐字匹配的需求也能产出 VLM 视觉矢量面。勾画/精修结果经
   `delegate_to_agent_executor` 的 `trace_entry["refined_polygons"]` 随 agent_trace 传到执行层
   （`/stream` Lead 直属执行兜底），作为 `params.refine_vector` 覆写算法参照面。
+- **CV 精确计算闭环（精度提升）**：几何由 `featuremask.measure_feature_regions`（多连通域，
+  复用「裁剪→光谱指数掩膜→矢量化」管线，**确定性**，跳过 grabCut）批量产出**精确多边形**
+  （贴合影像边缘，非外接框矩形）。回灌面集：`add_vector`/`modify_vector` 已改为用
+  `polygon_geojson` 入库而非包围盒矩形（修「仅画 bbox 矩形近似」的精度泄漏）；新增
+  `scan_features(bbox, max_polys)` **场景级批量提案**——一次在整幅/局部范围检测前 N 个候选面
+  全部入面集，VLM 再 `delete/modify` 甄别，参照面为空时从零勾画**不再逐个 bbox 猜**。
+  回灌模型的仍是轻量标量摘要（bbox/area_deg2/perimeter_deg/centroid/fraction/confidence），
+  坐标只进服务端面集（守「面集本机维护」红线）。**后续优化（当前未实现）**：① 参数化
+  `compute_index(bbox, index, threshold)` 把精确检测扩到无固定光谱指数模块
+  （atmos_trace/leg_occupy_land 等 `feature_index` 返回 None 的模块）；② 受限 op-code 沙箱（仅 numpy/opencv
+  裁剪区、限时限存、禁网络/文件）让模型按需算自定义指数/阈值——声明式工具已覆盖其精确度
+  上限，且沙箱延迟（约 +5~15s/动作）与内存（约 +80~150MB/实例）成本显著，暂以声明式为准。
 - `apps/foundation/ref_vector.py` — `query_ref_vector(model_type, province, area_name, tif_path)`：
   从 PostGIS `s_features` + `common_user_vectors` 按 model_type + province/name + ST_Intersects
   （影像范围）过滤返回 4326 GDF；`refine_vector_to_gdf` 解析任务级精修面 GeoJSON；

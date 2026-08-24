@@ -15,7 +15,7 @@ run 就地增删改；ctx 由 vlm_vector agent 注入（tif_path/module/polys/pr
 """
 import logging
 
-from apps.foundation.geo.featuremask import measure_feature_region
+from apps.foundation.geo.featuremask import measure_feature_region, measure_feature_regions
 from apps.foundation.geo.raster import tif_bounds_4326
 
 from .base import Tool
@@ -80,16 +80,31 @@ def _polygon_summary(polys, props=None):
     return summary
 
 
-def _measure_summary(tif_path, module, bbox):
+def _measure_summary(tif_path, module, bbox, *, out=None):
     """measure_feature_region 的轻量摘要：只保留 VLM 需要的字段，丢弃完整 polygon 几何。
 
     完整 polygon_geojson 坐标数组可能数千行，回灌 tool 结果会撑爆 VLM 上下文
     （实测超 260096 token 输入上限）；v2 特征掩膜从 measure_feature_region 直接取完整结果。
+    用已算好的精确几何现算 area_deg2/perimeter_deg/centroid 三个标量后**丢坐标**，供 VLM
+    甄别候选面——坐标仍只进服务端面集、绝不回灌模型（守「面集本机维护」红线）。
     """
-    out = measure_feature_region(str(tif_path), bbox, module)
+    if out is None:
+        out = measure_feature_region(str(tif_path), bbox, module)
     keys = ("ok", "degraded", "index", "feature", "feature_bbox_4326", "feature_fraction",
             "confidence", "reason", "stats")
-    return {k: out[k] for k in keys if k in out}
+    summary = {k: out[k] for k in keys if k in out}
+    geom = out.get("polygon_geojson")
+    if geom:
+        try:
+            from shapely.geometry import shape
+
+            p = shape(geom)
+            summary["area_deg2"] = round(p.area, 10)
+            summary["perimeter_deg"] = round(p.length, 8)
+            summary["centroid"] = [round(v, 6) for v in p.centroid.coords[0]]
+        except Exception:  # noqa: BLE001 —— 标量为可选增强，失败不影响回灌
+            pass
+    return summary
 
 
 def _normalize_attributes(raw):
@@ -190,24 +205,29 @@ class AddVectorTool(Tool):
         if bbox is None:
             return {"error": "bbox 非法", "polygon_count": len(polys),
                     "polygons": _polygon_summary(polys, props)}
-        out = _measure_summary(ctx["tif_path"], ctx["module"], bbox)
-        out["bbox"] = _format_bbox(bbox)
-        added = None
-        if out.get("ok") and out.get("feature_bbox_4326"):
-            # 用像素检测出的特征外接框构造矩形面（简化：featuremask 的 polygon 已在上层丢弃，
-            # 此处用特征 bbox 矩形作为新面，足够贴合目标特征区域）
+        out = measure_feature_region(str(ctx["tif_path"]), bbox, ctx["module"])
+        summary = _measure_summary(ctx["tif_path"], ctx["module"], bbox, out=out)
+        summary["bbox"] = _format_bbox(bbox)
+        added = False
+        geom = out.get("polygon_geojson")
+        if out.get("ok") and geom:
+            # 用像素检测出的**精确多边形**（贴合影像边缘）作为新面，而非特征外接框矩形——
+            # featuremask 已矢量化出真实形状（简化 0.0001），入库使边界贴合实际地物，
+            # 根治「add 只画包围盒矩形」的精度泄漏。
             try:
-                from shapely.geometry import box
-                w, s, e, n = out["feature_bbox_4326"]
-                added = box(w, s, e, n)
-                polys.append(added)
-                props.append(_normalize_attributes(args.get("attributes")))
+                from shapely.geometry import shape
+
+                poly = shape(geom)
+                if not poly.is_empty:
+                    polys.append(poly)
+                    props.append(_normalize_attributes(args.get("attributes")))
+                    added = True
             except Exception:  # noqa: BLE001
-                added = None
-        out["added"] = added is not None
-        out["polygon_count"] = len(polys)
-        out["polygons"] = _polygon_summary(polys, props)
-        return out
+                added = False
+        summary["added"] = added
+        summary["polygon_count"] = len(polys)
+        summary["polygons"] = _polygon_summary(polys, props)
+        return summary
 
 
 class DeleteVectorTool(Tool):
@@ -284,19 +304,34 @@ class ModifyVectorTool(Tool):
         bbox = _normalize_bbox(args.get("geometry") or args.get("bbox"))
         attrs = args.get("attributes")
         changed = []
+        out = {}
         if bbox is not None:
-            out = _measure_summary(ctx["tif_path"], ctx["module"], bbox)
+            out = measure_feature_region(str(ctx["tif_path"]), bbox, ctx["module"])
             out["bbox"] = _format_bbox(bbox)
-            if out.get("ok") and out.get("feature_bbox_4326"):
-                try:
+            if out.get("ok"):
+                # 用精确多边形替换面几何（贴合影像边缘），根治「modify 只画包围盒矩形」
+                # 精度泄漏；无精确几何时降级为特征外接框矩形（保底不覆盖丢失）。
+                poly = None
+                if out.get("polygon_geojson"):
+                    try:
+                        from shapely.geometry import shape
+
+                        p = shape(out["polygon_geojson"])
+                        if not p.is_empty:
+                            poly = p
+                    except Exception:  # noqa: BLE001
+                        poly = None
+                if poly is None and out.get("feature_bbox_4326"):
                     from shapely.geometry import box
+
                     w, s, e, n = out["feature_bbox_4326"]
-                    polys[idx] = box(w, s, e, n)
+                    poly = box(w, s, e, n)
+                if poly is not None:
+                    polys[idx] = poly
                     changed.append("geometry")
-                except Exception:  # noqa: BLE001
-                    pass
-        else:
-            out = {}
+            # 回灌模型的 out 必须是轻量摘要（剥离 polygon_geojson 坐标，防撑爆上下文）
+            out = _measure_summary(ctx["tif_path"], ctx["module"], bbox, out=out)
+            out["bbox"] = _format_bbox(bbox)
         if attrs is not None:
             if isinstance(attrs, dict):
                 old = props[idx] if idx < len(props) and props[idx] else {}
@@ -341,3 +376,91 @@ class FinalizePolygonTool(Tool):
 
     def run(self, args, ctx):
         return {"ok": True}
+
+
+class ScanFeaturesTool(Tool):
+    """scan_features(bbox, max_polys)：场景级批量提案。
+
+    在指定 bbox 内用像素检测一次性找出前 N 个目标特征**精确多边形**（贴合影像边缘，
+    非外接框矩形）并**全部直接加入面集**（commit-on-scan），返回各候选面轻量摘要供 VLM
+    甄别——无需再从零逐个 bbox 去猜 add_vector。VLM 视角 =「CV 批量提案，我更删改」。
+    """
+
+    name = "scan_features"
+    allowed_agents = ("vlm_vector",)
+
+    def __init__(self):
+        super().__init__(
+            name=self.name,
+            description="场景级批量检测：在指定 bbox 范围内经像素检测一次性找出前 max_polys 个"
+                        "目标特征候选面并**全部加入面集**（每面为贴合影像边缘的精确多边形，非外接框矩形），"
+                        "返回各候选面摘要（id/范围/面积/质心/占比/置信度）；bbox 缺省为影像全幅。"
+                        "随后请用 delete_vector(modify_vector) 甄别误报(修正边界)，最后 finalize_polygon 提交。"
+                        "非常适合参照面为空时从零勾画、或大面积补漏：一次调用替代逐个 add_vector。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "bbox": {"type": "string",
+                             "description": "（可选）minlon,minlat,maxlon,maxlat（EPSG:4326），缺省影像全幅；建议先 get_extent 了解范围"},
+                    "max_polys": {"type": "integer",
+                                  "description": "（可选）本次最多返回的候选面个数（默认 6）"},
+                },
+                "required": [],
+            },
+            allowed_agents=self.allowed_agents,
+        )
+
+    def run(self, args, ctx):
+        polys = ctx["polys"]
+        props = ctx["props"]
+        
+        if args.get("bbox") not in (None, ""):
+            bbox = _normalize_bbox(args.get("bbox"))
+        else:
+            bbox = None
+        try:
+            max_polys = int(args.get("max_polys") or 6)
+        except (TypeError, ValueError):
+            max_polys = 6
+        max_polys = max(1, min(max_polys, 20))
+        if bbox is None:
+            # 缺省全幅：与 get_extent 同源（影像 4326 外接框）
+            try:
+                bbox = list(tif_bounds_4326(str(ctx["tif_path"])))
+            except Exception:  # noqa: BLE001
+                bbox = None
+        if bbox is None:
+            return {"error": "bbox 非法", "polygon_count": len(polys),
+                    "polygons": _polygon_summary(polys, props)}
+        regions = measure_feature_regions(
+            str(ctx["tif_path"]), bbox, ctx["module"], max_features=max_polys,
+        )
+        candidates = []
+        for r in regions:
+            try:
+                from shapely.geometry import shape
+
+                p = shape(r["polygon_geojson"])
+                if p.is_empty:
+                    continue
+                polys.append(p)
+                props.append({"class": "target", "confidence": r.get("confidence", 0.8),
+                              "source": "scan"})
+                candidates.append({
+                    "id": str(len(polys) - 1),
+                    "bbox": _format_bbox(r["bbox_4326"]),
+                    "area_deg2": r.get("area_deg2"),
+                    "centroid": r.get("centroid"),
+                    "fraction": r.get("fraction"),
+                    "confidence": r.get("confidence"),
+                })
+            except Exception:  # noqa: BLE001 —— 单个候选失败不影响其余
+                continue
+        return {
+            "added": len(candidates),
+            "candidates": candidates,
+            "bbox": _format_bbox(bbox),
+            "polygon_count": len(polys),
+            "polygons": _polygon_summary(polys, props),
+            "note": "候选面已加入面集；误报请用 delete_vector(id)，边界不贴合请用 modify_vector",
+        }

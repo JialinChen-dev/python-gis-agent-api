@@ -183,8 +183,8 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
 class VlmVectorAgent(BaseAgent):
     name = "vlm_vector"
     description = "VLM 参照矢量面精修"
-    tool_names = ("get_extent", "view_region", "add_vector", "delete_vector", "modify_vector",
-                  "finalize_polygon")
+    tool_names = ("get_extent", "view_region", "scan_features", "add_vector", "delete_vector",
+                  "modify_vector", "finalize_polygon")
 
     @property
     def model(self):

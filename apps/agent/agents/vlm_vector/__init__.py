@@ -10,6 +10,7 @@ from ...tools.vector_tools import (
     FinalizePolygonTool,
     GetExtentTool,
     ModifyVectorTool,
+    ScanFeaturesTool,
     ViewRegionTool,
 )
 from .. import register_agent
@@ -19,6 +20,7 @@ from .agent import VlmVectorAgent
 for _t in (
     GetExtentTool(),
     ViewRegionTool(),
+    ScanFeaturesTool(),
     AddVectorTool(),
     DeleteVectorTool(),
     ModifyVectorTool(),

@@ -105,6 +105,11 @@ def _vector_system_prompt(module_key, label, desc):
         "使边界贴合影像实际地物）；attributes 为属性字典，合并更新该要素属性。\n"
         "6. finalize_polygon(note)：确认当前参照面集无漏加/多余（等价于无需修改返回空数组 []），"
         "提交最终面集并结束修正流程。\n"
+        "7. scan_features(bbox, max_polys)：场景级批量检测。在指定 bbox（缺省影像全幅）范围内用"
+        "像素检测**一次性**找出前 max_polys 个目标特征候选面并**全部加入面集**（每面为贴合影像边缘"
+        "的精确多边形，非简单外接框矩形），返回各候选面摘要（id/范围/面积/质心/占比/置信度）；随后用 "
+        "delete_vector/modify_vector 甄别误报、修正边界。参照面为空或需大面积补漏时，**优先**用"
+        "scan_features 从零批量勾画候选，不要逐个 add_vector 去猜 bbox。\n"
         "\n"
         "## 输出格式\n"
         "直接返回工具调用序列（等价于 JSON 数组，每个元素为 {\"tool\": ..., \"arguments\": ...}），"
@@ -130,7 +135,10 @@ def _vector_system_prompt(module_key, label, desc):
         "7. 双时相模块中，只标记两个时相之间的变化区域，不重复标记未变化区域。\n"
         "8. 属性字段保留原有结构，至少包含class、confidence，可选change_type、area等。\n"
         "9. 面集摘要会随每个工具结果返回（含各面 id/中心/范围/属性），供核对面集状态与索引。\n"
-        "10. 全部核对完成后**必须**调用 finalize_polygon 提交最终面集并结束，禁止只返回文本。"
+        "10. 全部核对完成后**必须**调用 finalize_polygon 提交最终面集并结束，禁止只返回文本。\n"
+        "11. 边界精度：add/modify/scan_features 生成的几何是贴合影像实测边缘的精确多边形，"
+        "**不要为了省事改回简单包围盒矩形**——目标边界必须贴合实际地物边缘；"
+        "参照面为空或需大面积补漏时，优先 scan_features 批量提候选再甄别，避免逐个 bbox 猜。"
     ) % (label, desc, desc, rule)
 
 
@@ -144,9 +152,10 @@ def _vector_user_prompt(module_key, label, intent_text, n_polys, phase_type):
         # 空参照面 → 从零勾画：无已有矢量，VLM 直接基于影像勾画目标区域
         surface_desc = (
             "当前参照面集为空：无已有矢量。请基于影像**从零勾画**目标区域——\n"
-            "先用 get_extent 了解影像整体范围，再用 add_vector 逐个把目标特征区域"
-            "勾画出来（bbox 指定目标位置，本机做像素检测生成贴合影像的几何；"
-            "一次一个区域，全部勾画完成后调用 finalize_polygon 提交）。\n"
+            "先用 get_extent 了解影像整体范围，再用 scan_features（bbox 缺省全幅，必要时分块）"
+            "批量检测出目标特征候选面；随后用 delete_vector/modify_vector 甄别误报、修正边界；"
+            "若 scan_features 局部漏检目标，再用 add_vector 逐块补齐。全部处理完成后调用 "
+            "finalize_polygon 提交。\n"
             "若影像中确实无法可靠识别目标区域，直接调用 finalize_polygon（返回空面集）。"
         )
     else:

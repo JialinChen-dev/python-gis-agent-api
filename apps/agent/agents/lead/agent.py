@@ -232,7 +232,7 @@ class LeadAgent(BaseAgent):
 
         try:
             for step in range(1, max_steps + 1):
-                if cancel_check():
+                if cancel_check and cancel_check():
                     raise LlmCancelled("用户已停止本轮对话")
                 msg = chat_completion(messages, tools=tools, tool_choice="auto",
                                       model=_orchestrator_model(),
@@ -348,7 +348,7 @@ class LeadAgent(BaseAgent):
             )
             if not convo.title:
                 convo.title = user_content[:30]
-            if cancel_check():
+            if cancel_check and cancel_check():
                 raise LlmCancelled("用户已停止本轮对话")
             sm = maybe_auto_summarize(convo, "")
             ctx_percent = (
@@ -568,7 +568,7 @@ class LeadAgent(BaseAgent):
             )
             if not convo.title:
                 convo.title = user_content[:30]
-            if cancel_check():
+            if cancel_check and cancel_check():
                 raise LlmCancelled("用户已停止本轮对话")
             sm = maybe_auto_summarize(convo, "")
             if sm.get("failed"):

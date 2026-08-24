@@ -156,7 +156,9 @@ _INTENT_DEFINITIONS = (
     '例如"分析太湖西北部叶绿素浓度"、"识别黑臭水体"、"提取耕地范围"、"帮我看看这水质"；\n'
     '  b) 上一轮已是参数解析时，用户本轮在纠正/调整参数——即使消息不含"检测/分析"字样，'
     '只要提到参数名、区域名、模块，或含"改成/换成/调整为/改为/调大/调小/去掉/不要/换一个/补上"等修正词，'
-    '例如"bbox 改成 119.8,30.8,120.2,31.2"、"阈值调小一点"、"换成江西"、"不要太湖，用鄱阳湖"；\n'
+    '例如"bbox 改成 119.8,30.8,120.2,31.2"、"阈值调小一点"、"换成江西"、"不要太湖，用鄱阳湖"'
+    '。若用户明确要求更换算法模块（如「换成 XX 模块」「改用 XX」「不要用 XX」），'
+    '模块、参数、计划必须整体切换到用户新指定的模块，一律归 parse；\n'
     '- "kb"：询问本遥感平台项目相关内容：工作流/流程节点、平台功能、使用步骤、当前进度、算法说明、接口用法；'
     '也包括询问参数含义、输入输出格式等使用层面的问题；\n'
     '- "direct"：寒暄、闲聊、通用常识等不需要检索即可直接回答的问题，例如"你好"、"1+1等于几"、致谢；\n'
@@ -176,7 +178,12 @@ def _classify_background(context) -> list[str]:
     ctx = context or {}
     bg = []
     if context.get("selected_module") or ctx.get("locked_module"):
-        bg.append(f"用户当前已锁定算法模块：{context.get('selected_module') or ctx.get('locked_module')}。")
+        bg.append(
+            f"上一轮已选模块：{context.get('selected_module') or ctx.get('locked_module')}。"
+            "该值仅是历史参考、不是当前真值：只要用户最新消息明确更换模块"
+            "（如「换成 XX 模块」「改用 XX」「不要用 XX」），立即以新模块为准，"
+            "旧模块及其参数整体作废，计划/参数必须重新思考、重新产出。"
+        )
     if ctx.get("prev_is_parse"):
         bg.append(
             "上一轮助手回复是参数解析结果"
@@ -211,11 +218,17 @@ def _lead_decide_system_prompt(agents_catalog, context) -> str:
         "① 判定用户消息的意图类别；② 若判定为 parse 且可委派子智能体，同时给出委派计划。\n\n"
         + _INTENT_DEFINITIONS
         + "\n\n委派计划规则（仅当 intent=parse 时需要）：\n"
+        "0. **用户最新消息是最高权威，必须重新思考**：若用户明确更换算法模块"
+        "（「换成 XX 模块」「改用 XX」「不要用 XX」）或修改了任何参数/区域，"
+        "忽略上下文中一切旧的模块/参数/计划，plan 与 steps 全部基于用户**本轮最新要求**"
+        "重新推导，严禁沿用上一轮的模块或计划；\n"
         "1. 分析用户需求，确定需要哪些子智能体参与及执行顺序；\n"
         f"2. 可用子智能体：\n{agent_desc}\n"
-        "3. 若涉及参照矢量面精修（遥感影像分析）且用户已上传影像，委派 vlm_vector；\n"
+        "3. 若涉及参照矢量面精修（遥感影像分析）且用户已上传影像，委派 vlm_vector，"
+        "其 inputs.module 必须是**用户本轮最终确定的模块**；\n"
         "4. 若无需委派（如仅参数解析、无影像，或无可匹配子智能体），steps 为空数组、awaiting_approval=false；\n"
-        "5. 每个子智能体需要明确输入（module/province/area_name 等），从上下文或用户消息提取。\n\n"
+        "5. 每个子智能体需要明确输入（module/province/area_name 等），从上下文或用户消息提取；"
+        "当用户最新消息与上下文冲突时，一律以用户最新消息为准。\n\n"
         "输出格式（只输出 JSON，不要输出其它字符）：\n"
         '{"intent": "parse|kb|direct|search", "reason": "<一句话理由>", '
         '[仅在 intent=parse 且委派时需要] "plan": "<一句话计划>", '
@@ -242,8 +255,10 @@ def _lead_decide_user_prompt(message, tif_path, context) -> str:
     )
     return (
         f"用户需求：{message}\n\n"
-        f"当前上下文：\n{ctx_text}\n\n"
+        f"当前上下文（**仅作历史参考，非当前真值**）：\n{ctx_text}\n\n"
         f"{tif_note}\n\n"
+        "决策前请重新思考：若用户本轮要求更换模块/区域/参数，必须按用户最新要求覆盖上述历史值，"
+        "不得沿用旧模块或旧计划。\n\n"
         "请输出 JSON 决策。"
     )
 

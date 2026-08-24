@@ -17,6 +17,7 @@ agent 间协作：`_apply_vector_refinement` 经 AGENTS 注册表调
 """
 import json
 import logging
+import re
 
 from django.conf import settings
 from django.db import transaction
@@ -51,6 +52,20 @@ logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 5
 _AGENT = "llm_param"
+
+# 模块切换信号词：命中即给模型开放 select_module 工具（否则 selected_module 已有值时会
+# 把 select_module 隐藏，模型无法把「换成 XX 模块」落实为新模块，只能沿用旧模块 schema）。
+_MODULE_SWITCH_RE = re.compile(
+    r"换成|改用|换到|切到|切换到|切换为|改为|改成|换一个|换种|换用|换下|改回|不要用|别用"
+)
+
+
+def _current_user_text(messages):
+    """取当前 user 消息文本（倒序找最后一个 role=user 消息），供模块切换信号判断。"""
+    for m in reversed(messages or []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            return str(m.get("content") or "")
+    return ""
 
 
 # ---------------- 参数预校验 / 结果组装 ----------------
@@ -288,7 +303,8 @@ class LlmParamAgent(BaseAgent):
         return getattr(settings, "LLM_MODEL", None)
 
     def run(self, message, history=None, module=None, files=None,
-            conversation_id=None, tif_path=None, approved_plan=None):
+            conversation_id=None, tif_path=None, approved_plan=None,
+            confirm_handler=None):
         """主编排入口：意图分类 → 计划循环 / 旧路径全持久化（原 run_parse）。
 
         - 每次对话 = 一个 Conversation（agent="llm_param"），会话间无上下文联系；
@@ -315,10 +331,12 @@ class LlmParamAgent(BaseAgent):
         return self._run_persistent(
             conversation_id, message, module, files, intent, notice,
             tif_path=tif_path, decision=decision, approved_plan=approved_plan,
+            confirm_handler=confirm_handler,
         )
 
     def _run_persistent(self, conversation_id, message, module, files, intent="parse",
-                        classify_notice=None, tif_path=None, decision=None, approved_plan=None):
+                        classify_notice=None, tif_path=None, decision=None, approved_plan=None,
+                        confirm_handler=None):
         """全持久化路径：整轮在会话行锁内串行化，避免并发双触发摘要/交错追加。
 
         user 消息先落库（LLM 失败也留痕）；assistant 消息双写 content（展示文本）
@@ -409,7 +427,7 @@ class LlmParamAgent(BaseAgent):
                     result = self._run_tool_loop(
                         ctx["messages"], module,
                         prev_module=prev_module, prev_params=prev_params,
-                        cancel_check=cancel_check,
+                        cancel_check=cancel_check, confirm_handler=confirm_handler,
                     )
                     data = dict(result)
 
@@ -465,7 +483,7 @@ class LlmParamAgent(BaseAgent):
                     result = self._run_tool_loop(
                         ctx["messages"], module,
                         prev_module=prev_module, prev_params=prev_params,
-                        cancel_check=cancel_check,
+                        cancel_check=cancel_check, confirm_handler=confirm_handler,
                     )
                     data = dict(result)
                     # 参照矢量面精修（VLM 判断漏加/多余）+ 轻量 bbox 判断：带 TIF 原图时触发
@@ -510,7 +528,8 @@ class LlmParamAgent(BaseAgent):
             result["notices"] = notices
         return result
 
-    def _run_tool_loop(self, messages, module, prev_module=None, prev_params=None, cancel_check=None):
+    def _run_tool_loop(self, messages, module, prev_module=None, prev_params=None,
+                       cancel_check=None, confirm_handler=None):
         """param agent 的 parse 工具循环（复用 BaseAgent.run_tool_loop 骨架）。
 
         messages 末元素约定为「当前 user 消息」；循环内追加 tool 往返。
@@ -536,7 +555,12 @@ class LlmParamAgent(BaseAgent):
             base = []
             if getattr(settings, "LLM_GAZETTEER_ENABLED", True) and "lookup_region" in by_name:
                 base.append(by_name["lookup_region"])
-            if not state["selected_module"] and "select_module" in by_name:
+            # 模块切换：用户消息含换模块信号词时即使已有 selected_module 也开放
+            # select_module，否则模型无法把「换成 XX 模块」落实为新模块。
+            if "select_module" in by_name and (
+                not state["selected_module"]
+                or _MODULE_SWITCH_RE.search(_current_user_text(messages))
+            ):
                 base.append(by_name["select_module"])
             if getattr(settings, "REF_DICT_ENABLED", True) and "lookup_ref_region" in by_name:
                 base.append(by_name["lookup_ref_region"])
@@ -623,6 +647,7 @@ class LlmParamAgent(BaseAgent):
             handle_tool_calls=handle_tool_calls,
             max_steps=MAX_ROUNDS,
             cancel_check=cancel_check,
+            confirm_handler=confirm_handler,
         )
 
         # 本轮未产出新参数：保留上一轮已确认参数（用户可能只是咨询/补充，参数不得丢失）

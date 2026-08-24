@@ -5,11 +5,11 @@ import config from '../../config'
 import {
   store, runActions, applyParseResult, clearParseResult,
   applyPlan, applyWorkflowPlan, approveAndExecute, approveWorkflow,
-  stopExecution, startWorkflowExecution,
+  stopExecution, startWorkflowExecution, cancelPlan, refreshTask,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
 } from '../../store'
-import { parseParams, cancelParse } from '../../api'
+import { parseParams, cancelParse, generateReport } from '../../api'
 import { getModule } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
@@ -272,6 +272,30 @@ async function onApproveWorkflow() {
   scrollBottom()
   loadConversations() // 刷新历史会话列表的条数
 }
+
+// 执行出结果后，一键生成 AI 报告（四段式）：写入任务 result_data.report 并回显摘要
+const reportGenerating = ref(false)
+async function onGenerateReport() {
+  const tid = store.task?.task_id
+  if (!tid || reportGenerating.value) return
+  reportGenerating.value = true
+  try {
+    const task = await generateReport(tid)
+    await refreshTask()
+    const report = task?.result_data?.report
+    if (report?.summary) {
+      store.messages.push({ role: 'ai', content: `📄 已生成报告：${report.summary}` })
+    } else {
+      store.messages.push({ role: 'ai', content: '📄 已生成报告，可在「结果」节点查看完整内容' })
+    }
+    scrollBottom()
+    ElMessage.success('报告已生成')
+  } catch (e) {
+    ElMessage.error(e.message || '生成报告失败')
+  } finally {
+    reportGenerating.value = false
+  }
+}
 </script>
 
 <template>
@@ -336,7 +360,18 @@ async function onApproveWorkflow() {
           <el-tag size="small" effect="plain" type="warning">待确认</el-tag>
         </div>
         <div class="plan-desc">{{ store.plan.plan }}</div>
-        <div class="plan-step" v-for="(s, i) in store.plan.steps" :key="i">
+        <!-- 工作流式步骤（类比流水线：解析 → 规划 → 精修 → 执行 → 审核 → 报告可选） -->
+        <div class="wf-steps" v-if="store.plan.workflow?.length">
+          <div class="wf-step" v-for="(w, i) in store.plan.workflow" :key="i">
+            <span class="wf-rail"><span class="wf-dot"></span></span>
+            <span class="wf-body">
+              <span class="wf-stage">{{ w.stage }}</span>
+              <code class="wf-agent" v-if="w.agent">{{ w.agent }}</code>
+              <span class="wf-desc">{{ w.desc }}</span>
+            </span>
+          </div>
+        </div>
+        <div class="plan-step" v-else v-for="(s, i) in store.plan.steps" :key="i">
           <span class="plan-step-idx">{{ i + 1 }}</span>
           <span class="plan-step-body">
             <code class="plan-agent">{{ s.agent }}</code>
@@ -347,6 +382,7 @@ async function onApproveWorkflow() {
           <el-button size="small" type="primary" :disabled="store.executing" @click="approveAndExecute">
             确认执行
           </el-button>
+          <el-button size="small" @click="cancelPlan">取消计划</el-button>
         </div>
       </div>
 
@@ -359,7 +395,17 @@ async function onApproveWorkflow() {
           </el-tag>
         </div>
         <div class="plan-desc">{{ store.pendingWorkflow.plan }}</div>
-        <div class="plan-step" v-for="(s, i) in store.pendingWorkflow.steps" :key="i">
+        <div class="wf-steps" v-if="store.pendingWorkflow.workflow?.length">
+          <div class="wf-step" v-for="(w, i) in store.pendingWorkflow.workflow" :key="i">
+            <span class="wf-rail"><span class="wf-dot"></span></span>
+            <span class="wf-body">
+              <span class="wf-stage">{{ w.stage }}</span>
+              <code class="wf-agent" v-if="w.agent">{{ w.agent }}</code>
+              <span class="wf-desc">{{ w.desc }}</span>
+            </span>
+          </div>
+        </div>
+        <div class="plan-step" v-else v-for="(s, i) in store.pendingWorkflow.steps" :key="i">
           <span class="plan-step-idx">{{ i + 1 }}</span>
           <span class="plan-step-body">
             <code class="plan-agent">{{ s.label || s.node }}</code>
@@ -374,17 +420,23 @@ async function onApproveWorkflow() {
           >
             {{ store.pendingWorkflow.workflow_id ? '确认执行' : '确认按通用编排执行' }}
           </el-button>
+          <el-button size="small" :disabled="store.aiThinking || store.executing" @click="cancelPlan">
+            取消计划
+          </el-button>
         </div>
         <div class="wf-hint" v-if="store.pendingWorkflow.workflow_id">
           不满意？直接在下方对话输入修改意见即可（仅修订计划，不会立即执行）。
         </div>
       </div>
 
-      <!-- Lead 执行循环进度条：SSE 事件流驱动 -->
-      <div v-if="store.execProgress.total > 0" class="exec-card">
+      <!-- Lead 执行循环进度条：SSE 事件流驱动，展示完整步骤与当前执行步 -->
+      <div v-if="store.execProgress.total > 0 || store.execStepStates.length" class="exec-card">
         <div class="exec-head">
           <span class="exec-title">执行循环</span>
-          <span class="exec-step">{{ store.execProgress.current }}/{{ store.execProgress.total }}</span>
+          <span class="exec-step">
+            {{ store.execProgress.current }}/{{ store.execProgress.total }}
+            <span class="exec-status" v-if="!store.executing">（已结束）</span>
+          </span>
         </div>
         <el-progress
           :percentage="Math.round(store.execProgress.total ? store.execProgress.current / store.execProgress.total * 100 : 0)"
@@ -392,8 +444,41 @@ async function onApproveWorkflow() {
           :status="store.executing ? '' : 'success'"
           class="exec-progress"
         />
-        <div class="exec-agent" v-if="store.execProgress.agent && store.executing">
+        <!-- 步骤清单：pending / active / done / failed 四态 -->
+        <div class="exec-steps" v-if="store.execStepStates.length">
+          <div
+            class="exec-step-item"
+            v-for="(s, i) in store.execStepStates"
+            :key="i"
+            :class="s.state"
+          >
+            <span class="exec-dot"></span>
+            <span class="exec-step-idx">{{ i + 1 }}</span>
+            <code class="exec-step-agent" v-if="s.agent">{{ s.agent }}</code>
+            <span class="exec-step-task">{{ s.task }}</span>
+            <span class="exec-step-badge" v-if="s.state === 'active'">执行中</span>
+            <span class="exec-step-badge done" v-else-if="s.state === 'done'">已完成</span>
+            <span class="exec-step-badge failed" v-else-if="s.state === 'failed'">已降级</span>
+            <span class="exec-step-badge pending" v-else>等待中</span>
+          </div>
+        </div>
+        <div class="exec-agent" v-else-if="store.execProgress.agent && store.executing">
           正在委派「{{ store.execProgress.agent }}」：{{ store.execProgress.task }}
+        </div>
+        <!-- 结果反馈：执行出结果后，可一键生成 AI 报告（四段式） -->
+        <div class="exec-result" v-if="store.task?.task_id && !store.executing">
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="reportGenerating"
+            @click="onGenerateReport"
+          >
+            生成报告
+          </el-button>
+          <span class="exec-result-hint">
+            结果任务号 {{ store.task.task_id }}，可在「结果」节点查看详情
+          </span>
         </div>
       </div>
     </div>
@@ -549,6 +634,40 @@ async function onApproveWorkflow() {
   flex-shrink: 0;
 }
 .plan-task { color: var(--ink); word-break: break-word; }
+/* 工作流式计划步骤：竖向时间线，体现「计划 → 结果 → 报告」全链路 */
+.wf-steps { display: flex; flex-direction: column; margin: 6px 0 2px; }
+.wf-step { display: flex; gap: 8px; min-height: 30px; }
+.wf-rail {
+  position: relative;
+  width: 14px; flex-shrink: 0;
+  display: flex; justify-content: center;
+}
+.wf-rail::before {
+  content: "";
+  position: absolute;
+  top: 14px; bottom: -4px; left: 50%;
+  width: 2px; transform: translateX(-50%);
+  background: var(--line-2);
+}
+.wf-step:last-child .wf-rail::before { display: none; }
+.wf-dot {
+  width: 10px; height: 10px; margin-top: 4px;
+  border-radius: 50%;
+  background: var(--pine);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pine) 18%, transparent);
+  flex-shrink: 0;
+}
+.wf-body { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
+.wf-stage { font-weight: 600; color: var(--ink); }
+.wf-agent {
+  font-family: var(--mono); font-size: 11px;
+  color: var(--pine); background: var(--surface-2);
+  border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px;
+}
+.wf-desc { color: var(--ink-3); font-size: 12px; }
+/* 执行结果反馈区 */
+.exec-result { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.exec-result-hint { color: var(--ink-3); font-size: 12px; }
 .plan-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 .wf-card { border-left-color: var(--pine); }
 .wf-hint { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-2); color: var(--ink-3); font-size: 11px; }
@@ -566,7 +685,57 @@ async function onApproveWorkflow() {
 .exec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
 .exec-title { font-weight: 600; }
 .exec-step { font-family: var(--mono); color: var(--ink-3); }
-.exec-progress { margin-bottom: 6px; }
+.exec-status { color: var(--ink-3); font-size: 11px; }
+.exec-progress { margin-bottom: 8px; }
+.exec-steps { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+.exec-step-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.exec-dot {
+  width: 8px; height: 8px; flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--ink-3);
+  opacity: .5;
+}
+.exec-step-idx { font-family: var(--mono); font-size: 11px; color: var(--ink-3); width: 14px; flex-shrink: 0; }
+.exec-step-agent {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--pine);
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+.exec-step-task { color: var(--ink); word-break: break-word; flex: 1; min-width: 0; }
+.exec-step-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--ink-3);
+}
+.exec-step-item.active {
+  border-color: var(--pine);
+  background: color-mix(in srgb, var(--pine) 10%, var(--surface-2));
+}
+.exec-step-item.active .exec-dot { background: var(--pine); opacity: 1; animation: blink 1s infinite; }
+.exec-step-item.active .exec-step-badge { color: var(--pine); border-color: var(--pine); }
+.exec-step-item.done .exec-dot { background: var(--pine); opacity: .9; }
+.exec-step-item.done .exec-step-badge.done { color: var(--pine); border-color: var(--pine); }
+.exec-step-item.failed { border-color: var(--clay); background: color-mix(in srgb, var(--clay) 10%, var(--surface-2)); }
+.exec-step-item.failed .exec-dot { background: var(--clay); opacity: 1; }
+.exec-step-item.failed .exec-step-badge.failed { color: var(--clay); border-color: var(--clay); }
 .exec-agent { color: var(--ink-2); }
 
 .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0 8px; }

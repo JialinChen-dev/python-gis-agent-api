@@ -192,10 +192,13 @@ class VlmVectorAgent(BaseAgent):
 
     def run(self, *, module, tif_path, ref_gdf_4326, intent_text, max_steps=None,
             cancel_check=None, confirm_handler=None):
-        """VLM 主导的参照矢量面精修。返回 dict；任何失败/超步 → 返回原参照面（熔断）。
+        """VLM 主导的参照矢量面精修（或空参照面从零勾画）。返回 dict；失败 → 降级返回。
 
         ref_gdf_4326：EPSG:4326 GeoDataFrame（参照面）。结果 `refined_polygons` 为
         GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写 params.refine_vector）。
+        **空参照面（None/空 GDF）不再提前降级**：进入 VLM 工具循环**从零勾画**——VLM 基于
+        影像用 add_vector 逐个勾画目标区域，finalize 提交；勾画成功返回该面集，未产出任何
+        区域 → 降级"从零勾画失败"（不阻断主链路）。
         cancel_check：可选取消回调（用户点击「停止」），每轮 VLM 调用前/中检查，
         命中抛 LlmCancelled（不被熔断吞掉，由上层转为 cancelled 响应）。
         confirm_handler（plan §8.4）：可选回调 `(question, options) -> {ok, feedback}`，
@@ -214,8 +217,10 @@ class VlmVectorAgent(BaseAgent):
         polys = list(ref_gdf_4326.geometry) if ref_gdf_4326 is not None else []
         orig_geojson = _polygons_geojson(polys, props)
         orig_polys = list(polys)  # 原面集快照：add/remove 只改列表成员，浅拷贝即可
-        if not polys:
-            return _vector_result(orig_geojson, orig_geojson, 0, [], degraded=True, reason="无参照面可精修")
+        # 空参照面不提前降级：进入 VLM 工具循环**从零勾画**（用户需求：vlm 根据视觉
+        # 矢量勾画目标区域，如"永定河"）。add_vector 用 bbox+像素检测生成几何，
+        # 从零勾画在机制上可行；勾画结果的降级判定统一在循环后处理。
+        from_scratch = not polys
 
         cache_ttl = _cfg("VECTOR_REFINE_CACHE_TTL", 3600)
         if cache_ttl > 0:
@@ -347,11 +352,23 @@ class VlmVectorAgent(BaseAgent):
             # 前端决策预览图：原面/精修面各渲染一张 1024px 影像+红面叠加图（本地渲染，非付费推理）
             orig_render = _render_preview_dataurl(tif_path, orig_polys)
             refined_render = _render_preview_dataurl(tif_path, polys)
-            if not state["finalized"]:
-                detail = f"（第{steps[0]}轮仍仅返回文本：{last_vlm_text[0]}）" if last_vlm_text[0] else ""
-                return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=True,
-                                      reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
+            if from_scratch and not polys:
+                # 从零勾画未产出任何区域：降级返回（提示人工标注/换影像），不阻断主链路。
+                # 注意：此时 state["finalized"] 可能为 True（VLM 直接 finalize 提交空面集）。
+                return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"],
+                                      degraded=True,
+                                      reason="从零勾画失败：VLM 未勾画出任何目标区域（请人工标注或更换影像）",
                                       orig_render=orig_render, refined_render=refined_render)
+            if not state["finalized"]:
+                # 未显式调 finalize：分两种情况——
+                #  a) 从零勾画已有产出（add_vector 添加了面）→ 勾画成功，仅收敛方式未走 finalize；
+                #     仍视为成功（置信度按工具结果判定），非降级。
+                #  b) 常规精修（已有参照面）→ 维持原降级语义「未提交 finalize 兜底，请人工确认」。
+                if not (from_scratch and polys):
+                    detail = f"（第{steps[0]}轮仍仅返回文本：{last_vlm_text[0]}）" if last_vlm_text[0] else ""
+                    return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=True,
+                                          reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
+                                          orig_render=orig_render, refined_render=refined_render)
             result = _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=False,
                                     orig_render=orig_render, refined_render=refined_render)
             # R2 §2.2 精修确认门：有 confirm_handler（执行循环委派路径）且未降级时，

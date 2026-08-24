@@ -10,11 +10,37 @@
 import logging
 import shutil
 from pathlib import Path
+from importlib import import_module
 
 from django.conf import settings
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
+
+
+def _default_enqueue(module_name, task_id, input_files, params):
+    """默认入队：优先模块自有任务 `<module>_task`（与各模块 views.process 一致）。
+
+    各模块算法 run() 签名各异（如 clip_connectfunc 为
+    `run(tif_path, province, work_dir, bbox, refine_vector)`，非通用
+    `run(input_paths, bbox, output_dir, output_name, **extra)`），通用
+    `execute_algorithm` 硬编码 `input_paths` 会 TypeError。故先查模块自有任务，
+    找不到（新模块未建任务）才回退通用兜底。
+    """
+    try:
+        mod = import_module(f"apps.services.{module_name}.tasks")
+        fn = getattr(mod, f"{module_name}_task", None)
+        if fn is not None:
+            fn.delay(task_id=task_id, input_files=input_files, params=params)
+            return
+    except ImportError:
+        pass
+    from apps.foundation.tasks.execute import execute_algorithm
+
+    execute_algorithm.delay(
+        module_name=module_name, task_id=task_id,
+        input_files=input_files, params=params,
+    )
 
 
 def init_task_stage(task):
@@ -111,7 +137,9 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
     - input_files：UploadedFile 列表 或 已落盘路径字符串列表（planner 执行注入）；
     - file_refs：preview 落盘路径列表（免二次上传）；
     - enqueue：可调用 `enqueue(module_name, task_id, input_files, params)`，
-      缺省用通用兜底 `execute_algorithm.delay`（apps.foundation.tasks.execute）。
+      缺省用 `_default_enqueue`：优先模块自有任务 `<module>_task`（与各模块
+      views.process 一致，正确处理各自 run() 签名），找不到才回退通用
+      `execute_algorithm.delay`（apps.foundation.tasks.execute）。
     返回 task_id。
     """
     from apps.foundation.models import TaskResult
@@ -131,8 +159,7 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
     task = resolve_effective_bbox(task, saved)
 
     if enqueue is None:
-        from apps.foundation.tasks.execute import execute_algorithm
-        enqueue = execute_algorithm.delay
+        enqueue = _default_enqueue
     try:
         enqueue(
             module_name=module_name, task_id=task.id,

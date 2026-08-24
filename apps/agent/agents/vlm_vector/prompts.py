@@ -140,12 +140,29 @@ def _vector_user_prompt(module_key, label, intent_text, n_polys, phase_type):
         if phase_type == "dual"
         else "请基于当前影像进行分析。"
     )
+    if n_polys == 0:
+        # 空参照面 → 从零勾画：无已有矢量，VLM 直接基于影像勾画目标区域
+        surface_desc = (
+            "当前参照面集为空：无已有矢量。请基于影像**从零勾画**目标区域——\n"
+            "先用 get_extent 了解影像整体范围，再用 add_vector 逐个把目标特征区域"
+            "勾画出来（bbox 指定目标位置，本机做像素检测生成贴合影像的几何；"
+            "一次一个区域，全部勾画完成后调用 finalize_polygon 提交）。\n"
+            "若影像中确实无法可靠识别目标区域，直接调用 finalize_polygon（返回空面集）。"
+        )
+    else:
+        surface_desc = (
+            "已有矢量：当前参照面集包含 %d 个面（见叠加图红面；面集摘要随工具结果返回，"
+            "含各面 id/中心/范围/属性）。"
+        ) % n_polys
     return (
         "当前模块：%s（%s）\n"
         "影像类型：%s  # single 表示单时相，dual 表示双时相对比\n"
         "%s\n"
         "用户需求：%s\n"
-        "已有矢量：当前参照面集包含 %d 个面（见叠加图红面；面集摘要随工具结果返回，"
-        "含各面 id/中心/范围/属性）。\n"
-        "请根据影像和已有矢量，按「模块判别规则」与「工作原则」输出工具调用JSON数组。"
-    ) % (label, module_key, phase_type, phase_instruction, intent_text or "（未提供）", n_polys)
+        "%s\n"
+        "请根据影像%s，按「模块判别规则」与「工作原则」输出工具调用JSON数组。"
+    ) % (
+        label, module_key, phase_type, phase_instruction, intent_text or "（未提供）",
+        surface_desc,
+        "和已有矢量" if n_polys > 0 else "",
+    )

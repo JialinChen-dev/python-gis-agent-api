@@ -1,7 +1,8 @@
 """按模块目标特征的本机像素测量（VLM bbox 修正 Agent 的可选复核工具 / v2 特征掩膜数据源）。
 
 模块 → 光谱指数：
-- 水体类（water_auto / black_water / est_ph / leg_ena / leg_tsm / sea_ea）→ NDWI
+- 水体类（water_auto / black_water / est_ph / leg_ena / leg_tsm / sea_ea / clip_connectfunc）→ NDWI
+  （clip_connectfunc 水资源过度开发=河流连通性，目标特征为水体，纳入 NDWI）
 - 植被类（forest_land_optics / vgt_des）→ NDVI
 - 其余模块无明确光谱特征 → `{degraded: True}`（由 VLM 视觉兜底）
 
@@ -25,7 +26,8 @@ from .spectral import get_spectral_bands
 
 logger = logging.getLogger(__name__)
 
-_NDWI_MODULES = {"water_auto", "black_water", "est_ph", "leg_ena", "leg_tsm", "sea_ea"}
+_NDWI_MODULES = {"water_auto", "black_water", "est_ph", "leg_ena", "leg_tsm", "sea_ea",
+                 "clip_connectfunc"}  # 水资源过度开发=河流连通性，目标特征为水体 → NDWI
 _NDVI_MODULES = {"forest_land_optics", "vgt_des"}
 _INDEX_LABEL = {"ndwi": "水体", "ndvi": "植被"}
 

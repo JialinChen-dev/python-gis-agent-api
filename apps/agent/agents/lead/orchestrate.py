@@ -496,6 +496,13 @@ def delegate_to_agent_executor(args, ctx):
             trace_entry["refined_polygons"] = result["refined_polygons"]
         if agent_name == "planner" and isinstance(result, dict) and result.get("plan_params"):
             trace_entry["plan_params"] = result["plan_params"]
+        # 参数提取结果（llm_param 委派步骤）：把提取出的模块与参数回写 trace，
+        # 供前端执行循环卡片展示「agent 参数提取结果」（否则仅 summary=完成 缺参数）
+        if agent_name == "llm_param" and isinstance(result, dict):
+            if result.get("module"):
+                trace_entry["module"] = result.get("module")
+            if result.get("params"):
+                trace_entry["params"] = result.get("params")
         if isinstance(result, dict) and (result.get("degraded") or result.get("skipped")):
             ctx.setdefault("degradations", []).append({
                 "agent": agent_name,

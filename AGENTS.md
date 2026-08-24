@@ -262,6 +262,11 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   规避 `name` 通用字段歧义）注入 DB 候选枚举；超 `REF_DICT_MAX_ENUM`（默认 30）截断并提示
   用 `lookup_ref_region` 检索；description 追加「字段名逐字一致 + 值必须来自候选，不得编造」；
   候选为空（DB 不可用）降级普通 string。
+  **结构性必填**：`serializer_to_json_schema` 把 `SEMANTIC_REQUIRED`（clip_connectfunc/forest_land_optics/
+  leg_ena/leg_occupy_land/vgt_des 的 province+区域字段不算）并入 schema `required`——这些模块字段在
+  serializer 层 `required=False`，但依赖 PostGIS 参照矢量（VLM 面精修 + 下游算法 create_shp 都要用，
+  缺失会直接导致精修/算法失败），故在 Function Calling 结构化输出层强制模型补足；leg_tsm（可降级
+  NDWI 自动提取）/water_auto（文件型参考）不强制。仅并入 properties 中存在的字段。
 - **L2 归一化兜底**（`apps/agent/agents/llm_param/validate.py:normalize_ref_params`，`validate_params` 前置）：
   ① 字段名方言修正——LLM 串字段（vgt_des 收到 `area_name`、water_auto 收到 `areaname` 等）
   重写到本模块正确字段名并删错键（**与候选无关始终执行**，按 `REF_FIELD_NAMES`）；

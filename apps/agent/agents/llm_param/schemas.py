@@ -138,7 +138,14 @@ def field_to_json_schema(field, name, module_key=None):
 
 
 def serializer_to_json_schema(serializer_class, module_key=None):
-    """生成模块参数 JSON Schema（不含文件字段），供 extract_params 工具使用。"""
+    """生成模块参数 JSON Schema（不含文件字段），供 extract_params 工具使用。
+
+    `required` 除 serializer 层强制字段外，还并入 `SEMANTIC_REQUIRED`——参照模块的
+    province/区域字段虽在 serializer 层 `required=False`（故 schema 描述层不强制），
+    但依赖 PostGIS 参照矢量（VLM 面精修 + 下游算法 create_shp 都要用），缺失会直接
+    导致精修/算法失败，故在 Function Calling 结构化输出层**结构性强制**必填，由模型
+    从枚举/lookup_ref_region 补足。仅并入存在于 properties 的字段（规避字段名差异）。
+    """
     properties = {}
     required = []
     for name, field in serializer_class().fields.items():
@@ -149,6 +156,9 @@ def serializer_to_json_schema(serializer_class, module_key=None):
             continue
         properties[name] = sub
         if getattr(field, "required", False):
+            required.append(name)
+    for name in SEMANTIC_REQUIRED.get(module_key, []):
+        if name in properties and name not in required:
             required.append(name)
     return {
         "type": "object",

@@ -269,6 +269,7 @@ function resolveTifPayload() {
   return { tifFile: null, tifRef: first.__previewRef || null }
 }
 // applyPlan：parse 响应 mode=plan 时填充待确认计划（不填参数卡片、不推算法节点）
+// 方案一：计划卡第一步即返回 llm_param 提取的 module/params，随计划存下供卡片与执行概览展示。
 export function applyPlan(res) {
   if (!res || res.mode !== 'plan') return
   store.plan = {
@@ -276,6 +277,10 @@ export function applyPlan(res) {
     steps: res.steps || [],
     workflow: res.workflow || null,
     awaiting_approval: res.awaiting_approval,
+    module: res.module,
+    params: res.params || {},
+    confidence: res.confidence,
+    missing_fields: res.missing_fields || [],
   }
   store.parseResult = null
 }
@@ -293,6 +298,10 @@ export function applyWorkflowPlan(res) {
     workflow: res.workflow || null,
     awaiting_approval: res.awaiting_approval,
     revised: !!res.revised,
+    module: res.module,
+    params: res.params || {},
+    confidence: res.confidence,
+    missing_fields: res.missing_fields || [],
   }
   store.parseResult = null
   store.plan = null
@@ -363,12 +372,13 @@ export function handleStreamEvent(ev) {
       store.execProgress = { current: 0, total: (ev.steps || []).length, agent: '', task: '' }
       // 计划步骤拷入执行步骤状态表（按节点 label/agent 展示）
       store.execStepStates = (ev.steps || []).map((s) => ({
-        agent: s.agent || s.label || s.node || '',
-        task: s.task || s.label || s.node || '',
+        agent: s.agent || s.label || s.node || (typeof s === 'string' ? s : ''),
+        task: s.task || s.label || s.node || (typeof s === 'string' ? s : ''),
         state: 'pending',
+        trace: null,
       }))
       store.execStepIndex = 0
-      store.messages.push({ role: 'system', content: `▶ 工作流「${ev.workflow_id}」已启动（${(ev.steps || []).length} 个步骤）` })
+      // 启动信息由执行循环卡片动态渲染，不再刷聊天消息
       break
     case 'agent_started': {
       const step = store.execStepStates[store.execStepIndex]
@@ -379,14 +389,13 @@ export function handleStreamEvent(ev) {
         agent: ev.agent,
         task: ev.task,
       }
-      store.messages.push({ role: 'system', content: `▶ 委派子智能体「${ev.agent}」：${ev.task}` })
+      // 进度与当前执行步已由执行循环卡片动态渲染，不再刷聊天消息
       break
     }
     case 'agent_finished': {
-      const statusText = ev.ok ? '完成' : '降级'
       const step = store.execStepStates[store.execStepIndex]
       if (step) { step.state = ev.ok ? 'done' : 'failed'; store.execStepIndex++ }
-      store.messages.push({ role: 'system', content: `✓ 「${ev.agent}」${statusText}：${ev.summary || ev.task}` })
+      // 完成态体现在卡片步骤徽标，不再刷聊天消息
       break
     }
     case 'agent_confirm_request':
@@ -403,20 +412,31 @@ export function handleStreamEvent(ev) {
       break
     case 'agent_trace':
       store.execTrace.push(ev)
+      // 把委派轨迹细节回填到对应该 index 的执行步骤（卡片原位渲染参数/规划/精修结果）
+      {
+        const st = store.execStepStates[ev.index]
+        if (st) {
+          st.trace = ev
+          if (ev.agent) st.agent = ev.agent
+          if (ev.task) st.task = ev.task
+          if (ev.status) st.state = ev.status === 'ok' ? 'done' : (ev.status === 'degraded' || ev.status === 'cancelled' ? 'failed' : st.state)
+        }
+      }
       break
     case 'lead_exec':
       // Lead 直属执行产出算法任务：记录 task_id 供结果反馈与生成报告使用
       if (ev.task_id) {
         store.task = { task_id: ev.task_id, module: ev.module, status: ev.status || 'pending' }
         // 执行循环步骤表追加「执行算法任务」一步并标记完成（计划必有结果）
-        if (!store.execStepStates.some((s) => s.agent === 'lead')) {
-          store.execStepStates.push({ agent: 'lead', task: ev.task || '执行算法任务', state: 'done' })
+        const leadStep = store.execStepStates.find((s) => s.agent === 'lead')
+        if (!leadStep) {
+          store.execStepStates.push({ agent: 'lead', task: ev.task || '执行算法任务', state: 'done', trace: { ...ev, task_id: ev.task_id, module: ev.module } })
           store.execStepIndex = store.execStepStates.length
+        } else {
+          leadStep.state = 'done'
+          leadStep.trace = { ...(leadStep.trace || {}), ...ev, task_id: ev.task_id }
         }
-        store.messages.push({
-          role: 'system',
-          content: `✅ 已创建算法任务（任务号 ${ev.task_id}，模块 ${ev.module || ''}），执行中…结果可在「结果」节点查看，或稍后生成报告`,
-        })
+        // 执行结果与任务号由卡片「生成报告」区承载，不再刷聊天消息
       }
       break
     case 'done':
@@ -425,7 +445,14 @@ export function handleStreamEvent(ev) {
       store.execProgress = { ...store.execProgress, current: store.execProgress.total }
       // 收尾：未完成的步骤统一标记为完成
       store.execStepStates.forEach((s) => { if (s.state !== 'failed') s.state = 'done' })
-      if (ev.agent_trace) store.execTrace = ev.agent_trace
+      if (ev.agent_trace) {
+        store.execTrace = ev.agent_trace
+        // 终态完整 trace 回填到步骤（断连重连 / 恢复后 execStepStates 可能缺细节）
+        ev.agent_trace.forEach((t) => {
+          const st = store.execStepStates[t.index]
+          if (st) st.trace = { ...(st.trace || {}), ...t }
+        })
+      }
       // 结果反馈：明确告知结果任务号，并提示可生成报告
       const _tid = store.task?.task_id
       store.messages.push({
@@ -462,6 +489,7 @@ export async function approveAndExecute() {
     agent: s.agent || '',
     task: s.task || '',
     state: 'pending',
+    trace: null,
   }))
   store.execStepIndex = 0
   store.plan = null // 清掉计划卡片，进入执行

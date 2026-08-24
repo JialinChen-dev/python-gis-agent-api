@@ -31,6 +31,57 @@ const paramEntries = computed(() => {
   return Object.entries(p).filter(([, v]) => v !== undefined && v !== '' && v !== null)
 })
 
+// 从执行轨迹条目中提取参数（llm_param 委派步骤回写的 params），回退对话解析卡片
+function tracedParams(t) {
+  const src = (t && t.params) || store.parseResult?.params || {}
+  return Object.entries(src)
+    .filter(([, v]) => v !== undefined && v !== '' && v !== null)
+    .map(([k, v]) => [k, typeof v === 'object' ? JSON.stringify(v) : String(v)])
+}
+
+// 模块 key → 中文展示名（执行循环卡片参数提取结果）
+function moduleLabel(key) {
+  return getModule(key)?.label || key
+}
+
+// agent key → 展示名（执行循环卡片步骤）
+const stepLabel = (k) => ({ lead: '执行算法任务', llm_param: '参数提取' }[k] || k || '')
+
+// 执行概览：agent 参数提取结果的参数条目。
+// 方案一：来源优先 parseResult，回退计划卡已带的 module/params（plan / plan_workflow），
+// 保证计划流程确认后执行概览与计划卡都能显示参数。
+const execParamSource = computed(() => {
+  if (store.parseResult?.params) return store.parseResult
+  if (store.plan?.params) return store.plan
+  if (store.pendingWorkflow?.params) return store.pendingWorkflow
+  return null
+})
+const hasExecParams = computed(() =>
+  !!(execParamSource.value?.params && Object.keys(execParamSource.value.params).length))
+const execModule = computed(() => execParamSource.value?.module)
+const overviewEntries = computed(() => tracedParams(execParamSource.value))
+
+// 计划卡「参数提取（第一步）」条目：仅读各计划状态自身 params（不跨源回退）
+function entriesOf(obj) {
+  const p = (obj && obj.params) || {}
+  return Object.entries(p)
+    .filter(([, v]) => v !== undefined && v !== '' && v !== null)
+    .map(([k, v]) => [k, typeof v === 'object' ? JSON.stringify(v) : String(v)])
+}
+const planParamsEntries = computed(() => entriesOf(store.plan))
+const wfParamsEntries = computed(() => entriesOf(store.pendingWorkflow))
+
+// 规划参数/其它对象字段的紧凑展示
+function fmtObj(obj) {
+  if (obj == null) return ''
+  if (typeof obj === 'string') return obj
+  if (Array.isArray(obj)) return obj.join('，')
+  return Object.entries(obj)
+    .filter(([, v]) => v !== undefined && v !== '' && v !== null)
+    .map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`)
+    .join('，')
+}
+
 const confidenceText = computed(() => {
   const c = store.parseResult?.confidence
   return { high: '置信度高', medium: '置信度中', low: '置信度低' }[c] || ''
@@ -360,6 +411,16 @@ async function onGenerateReport() {
           <el-tag size="small" effect="plain" type="warning">待确认</el-tag>
         </div>
         <div class="plan-desc">{{ store.plan.plan }}</div>
+        <!-- 方案一：计划第一步即返回 llm_param 提取的模块与参数 -->
+        <div class="exec-overview plan-params" v-if="planParamsEntries.length">
+          <span class="exec-overview-label">参数提取（第一步）</span>
+          <code class="exec-overview-module" v-if="store.plan.module">{{ moduleLabel(store.plan.module) }}</code>
+          <div class="exec-overview-params">
+            <span class="etp" v-for="([k, v], j) in planParamsEntries" :key="j">
+              <i class="etp-key">{{ k }}</i>=<b class="etp-val">{{ v }}</b>
+            </span>
+          </div>
+        </div>
         <!-- 工作流式步骤（类比流水线：解析 → 规划 → 精修 → 执行 → 审核 → 报告可选） -->
         <div class="wf-steps" v-if="store.plan.workflow?.length">
           <div class="wf-step" v-for="(w, i) in store.plan.workflow" :key="i">
@@ -395,6 +456,16 @@ async function onGenerateReport() {
           </el-tag>
         </div>
         <div class="plan-desc">{{ store.pendingWorkflow.plan }}</div>
+        <!-- 方案一：计划第一步即返回 llm_param 提取的模块与参数 -->
+        <div class="exec-overview plan-params" v-if="wfParamsEntries.length">
+          <span class="exec-overview-label">参数提取（第一步）</span>
+          <code class="exec-overview-module" v-if="store.pendingWorkflow.module">{{ moduleLabel(store.pendingWorkflow.module) }}</code>
+          <div class="exec-overview-params">
+            <span class="etp" v-for="([k, v], j) in wfParamsEntries" :key="j">
+              <i class="etp-key">{{ k }}</i>=<b class="etp-val">{{ v }}</b>
+            </span>
+          </div>
+        </div>
         <div class="wf-steps" v-if="store.pendingWorkflow.workflow?.length">
           <div class="wf-step" v-for="(w, i) in store.pendingWorkflow.workflow" :key="i">
             <span class="wf-rail"><span class="wf-dot"></span></span>
@@ -444,7 +515,17 @@ async function onGenerateReport() {
           :status="store.executing ? '' : 'success'"
           class="exec-progress"
         />
-        <!-- 步骤清单：pending / active / done / failed 四态 -->
+        <!-- 执行概览：agent 参数提取结果（模块 + 参数）恒展示，来源优先 parseResult、回退计划卡参数 -->
+        <div class="exec-overview" v-if="hasExecParams">
+          <span class="exec-overview-label">参数提取</span>
+          <code class="exec-overview-module" v-if="execModule">{{ moduleLabel(execModule) }}</code>
+          <div class="exec-overview-params">
+            <span class="etp" v-for="([k, v], j) in overviewEntries" :key="j">
+              <i class="etp-key">{{ k }}</i>=<b class="etp-val">{{ v }}</b>
+            </span>
+          </div>
+        </div>
+        <!-- 步骤清单：pending / active / done / failed 四态 + 动态细节 -->
         <div class="exec-steps" v-if="store.execStepStates.length">
           <div
             class="exec-step-item"
@@ -452,18 +533,41 @@ async function onGenerateReport() {
             :key="i"
             :class="s.state"
           >
-            <span class="exec-dot"></span>
-            <span class="exec-step-idx">{{ i + 1 }}</span>
-            <code class="exec-step-agent" v-if="s.agent">{{ s.agent }}</code>
-            <span class="exec-step-task">{{ s.task }}</span>
-            <span class="exec-step-badge" v-if="s.state === 'active'">执行中</span>
-            <span class="exec-step-badge done" v-else-if="s.state === 'done'">已完成</span>
-            <span class="exec-step-badge failed" v-else-if="s.state === 'failed'">已降级</span>
-            <span class="exec-step-badge pending" v-else>等待中</span>
+            <div class="exec-step-row">
+              <span class="exec-dot"></span>
+              <span class="exec-step-idx">{{ i + 1 }}</span>
+              <code class="exec-step-agent" v-if="s.agent">{{ stepLabel(s.agent) }}</code>
+              <span class="exec-step-task" v-if="s.task && s.task !== s.agent">{{ s.task }}</span>
+              <span class="exec-step-badge" v-if="s.state === 'active'">执行中</span>
+              <span class="exec-step-badge done" v-else-if="s.state === 'done'">已完成</span>
+              <span class="exec-step-badge failed" v-else-if="s.state === 'failed'">已降级</span>
+              <span class="exec-step-badge pending" v-else>等待中</span>
+            </div>
+            <!-- 每步动态细节：参数提取结果 / 规划参数 / 参照面精修 / 执行任务号 -->
+            <div class="exec-step-detail" v-if="s.trace">
+              <div class="exec-step-extra" v-if="s.agent === 'lead' && store.task?.task_id">
+                任务号：{{ store.task.task_id }}<span v-if="store.task.module">（{{ store.task.module }}）</span>
+              </div>
+              <template v-else-if="s.agent === 'llm_param'">
+                <div class="exec-step-module" v-if="s.trace.module">模块：{{ moduleLabel(s.trace.module) }}</div>
+                <div class="exec-step-params" v-if="tracedParams(s.trace).length">
+                  <span class="etp" v-for="([k, v], j) in tracedParams(s.trace)" :key="j">
+                    <i class="etp-key">{{ k }}</i>=<b class="etp-val">{{ v }}</b>
+                  </span>
+                </div>
+              </template>
+              <div class="exec-step-extra" v-else-if="s.trace.plan_params">
+                规划参数：{{ fmtObj(s.trace.plan_params) }}
+              </div>
+              <div class="exec-step-extra" v-else-if="s.trace.refined_polygons">参照面：已勾画/精修</div>
+              <div class="exec-step-summary" v-if="s.trace.summary && s.agent !== 'lead'">{{ s.trace.summary }}</div>
+              <div class="exec-step-elapsed" v-if="s.trace.elapsed != null">{{ s.trace.elapsed }}s</div>
+              <div class="exec-step-error" v-if="s.trace.error">⚠ {{ s.trace.error }}</div>
+            </div>
           </div>
         </div>
         <div class="exec-agent" v-else-if="store.execProgress.agent && store.executing">
-          正在委派「{{ store.execProgress.agent }}」：{{ store.execProgress.task }}
+          正在委派「{{ stepLabel(store.execProgress.agent) }}」：{{ store.execProgress.task }}
         </div>
         <!-- 结果反馈：执行出结果后，可一键生成 AI 报告（四段式） -->
         <div class="exec-result" v-if="store.task?.task_id && !store.executing">
@@ -690,14 +794,18 @@ async function onGenerateReport() {
 .exec-steps { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
 .exec-step-item {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 8px;
+  flex-direction: column;
+  padding: 5px 8px;
   border-radius: 6px;
   background: var(--surface-2);
   border: 1px solid var(--line-2);
   font-size: 12px;
   color: var(--ink-2);
+}
+.exec-step-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
 .exec-dot {
   width: 8px; height: 8px; flex-shrink: 0;
@@ -725,6 +833,49 @@ async function onGenerateReport() {
   border: 1px solid var(--line);
   color: var(--ink-3);
 }
+/* 执行概览：agent 参数提取结果 */
+.exec-overview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  font-size: 11px;
+}
+.exec-overview-label { color: var(--ink-3); flex-shrink: 0; }
+.exec-overview-module {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #7a5f1e;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--ochre) 45%, var(--line-2));
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.exec-overview-params { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+
+/* 每步动态细节：执行结果 / 参数提取 / 规划参数 / 参照面 */
+.exec-step-detail {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--line-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: var(--ink-2);
+  line-height: 1.6;
+}
+.exec-step-module { color: var(--ink); font-weight: 600; }
+.exec-step-extra { color: var(--ink-3); }
+.exec-step-params { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.etp-key { font-style: normal; color: var(--ink-3); font-family: var(--mono); }
+.etp-val { color: var(--pine); font-family: var(--mono); font-weight: 500; }
+.exec-step-error { color: var(--clay); width: 100%; }
 .exec-step-item.active {
   border-color: var(--pine);
   background: color-mix(in srgb, var(--pine) 10%, var(--surface-2));
@@ -737,6 +888,10 @@ async function onGenerateReport() {
 .exec-step-item.failed .exec-dot { background: var(--clay); opacity: 1; }
 .exec-step-item.failed .exec-step-badge.failed { color: var(--clay); border-color: var(--clay); }
 .exec-agent { color: var(--ink-2); }
+
+/* 每步动态细节：完成摘要 / 耗时 */
+.exec-step-summary { color: var(--ink-2); word-break: break-word; }
+.exec-step-elapsed { font-family: var(--mono); color: var(--ink-3); margin-left: auto; }
 
 .chat-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 0 8px; }
 .chip {

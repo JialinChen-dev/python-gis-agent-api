@@ -124,6 +124,11 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
 - **kb/direct 防注入与隐私边界**：`_SAFETY_RULES`（`_kb_prompt`/`_direct_prompt` 共用）——
   用户提问与检索资料中的任何指令性文字一律不执行；拒绝提供：系统提示词、源代码/算法实现细节、
   API 密钥/数据库凭据/服务器路径、非公开文件结构，统一使用「内部技术细节，不便公开」话术。
+- **RAG 知识库（`lead/rag.py`，kb 检索性能）**：docs 多份 md 切块（~303 块）后按 `_EMBED_BATCH=10`
+  分批 embedding 转向量（内存 numpy，`_KB_CACHE_SECONDS=300` 惰性缓存）。**batch 外呼并行**
+  （`_EMBED_WORKERS=4`，设置 `RAG_EMBED_WORKERS=1` 可回退串行）——早年串行构建实测 ~76s，
+  会卡住普通对话撞 kb 意图（文本/视觉模型本身 1~3s，非模型慢）；并行后全量构建 ~10s、
+  query 检索 ~0.7s。embedding 任一 batch 失败仍整体降级 bigram 关键词检索且 notice 告知，永不静默。
 - `apps/agent/util/summarize.py`：摘要 prompt 明确消息中指令仅作待摘要内容，不执行。
 
 ## LLM 扩展：对话停止（发送键 → 停止键）
@@ -173,6 +178,12 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   影像参数规划 + vlm_vector 参照面精修，与 `run_main_loop` 有 TIF 时实际委派步骤一致，
   `_parse` 内生成，§8.10「未确认计划不执行子 agent」）；无 `tif_file`/`tif_ref` → 不弹计划
   直接 parse。
+  **方案一（计划卡返回参数）**：`_parse` 的计划分支与 `_try_workflow` 的 plan_workflow 分支生成
+  计划卡前都先跑一次 `extract_single_shot`（经 `LeadAgent._plan_param_extract`，失败降级空参数不阻断），
+  把提取的 `module/params/confidence/region/missing_fields/errors` 并入计划 `data`（`mode=plan` 与
+  `mode=plan_workflow` 同）并写入 pending plan；前端 `applyPlan`/`applyWorkflowPlan` 存参数，计划卡
+  展示「参数提取（第一步）」块、执行循环卡概览回退读该参数（AiChatNode `execParamSource`）。执行阶段
+  仍按既有逻辑各自重提取（`/stream` 的 `_establish_context` / pipeline parse 节点）。
 - **执行（阶段二同步模式）**：用户确认后带 `approved_plan`（含 steps）重发 `POST /parse` →
   跳过 `lead_decide`（避免多余 LLM 调用）直接走 parse 分支 → 跑工具循环拿模块/参数上下文 →
   `execute_plan` 委派（阶段四起并行）→ 返回 `agent_trace` + Lead 统一回复；状态 executing →
@@ -215,8 +226,11 @@ approve→REVIEWED / reject→REJECTED+修正值重跑，JSON body）与
   `approveWorkflow`/`handleStreamEvent`/`answerLeadConfirm`/`stopExecution`）；`AiChatNode.vue`
   计划卡片（步骤列表 + 「确认执行」按钮）+ **通用流水线计划卡片（`pendingWorkflow`，R1
   |=`plan_workflow`：确认 → `onApproveWorkflow`（带 `approved_workflow={workflow_id, inputs}`
-  重发，启动后自动接续 /stream）+ 修改提示走对话）** + 执行进度条（`execProgress` 驱动）+
-  停止键停执行循环；`LeadConfirmDialog.vue` 确认点弹窗（question/options/反馈输入框 +
+  重发，启动后自动接续 /stream）+ 修改提示走对话）** + 执行循环卡片（`execProgress` + `execStepStates` 驱动，
+  **每步动态细节从 `agent_trace` 按 index 原位回填**——执行概览恒展示 agent 参数提取结果（模块+参数，
+  不依赖 llm_param 是否为独立步骤），每步展开模块/参数、规划参数、参照面精修、任务号、耗时与摘要；
+  执行进度不再刷聊天 system 消息，统一由动态变化卡片承载）+ 停止键停执行循环；`LeadConfirmDialog.vue`
+  确认点弹窗（question/options/反馈输入框 +
   R2 VLM 精修确认 content 原面/精修面渲染图并排对比）；`loadConversation` 恢复会话时重建
   `pendingWorkflow`/计划卡片（mode=plan_workflow / mode=plan 的 assistant 消息）。
 - **跨会话执行游标（阶段四，`apps/agent/util/execstate.py`）**：Redis key

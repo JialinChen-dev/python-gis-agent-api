@@ -360,15 +360,19 @@ class VlmVectorAgent(BaseAgent):
                                       reason="从零勾画失败：VLM 未勾画出任何目标区域（请人工标注或更换影像）",
                                       orig_render=orig_render, refined_render=refined_render)
             if not state["finalized"]:
-                # 未显式调 finalize：分两种情况——
-                #  a) 从零勾画已有产出（add_vector 添加了面）→ 勾画成功，仅收敛方式未走 finalize；
-                #     仍视为成功（置信度按工具结果判定），非降级。
-                #  b) 常规精修（已有参照面）→ 维持原降级语义「未提交 finalize 兜底，请人工确认」。
-                if not (from_scratch and polys):
-                    detail = f"（第{steps[0]}轮仍仅返回文本：{last_vlm_text[0]}）" if last_vlm_text[0] else ""
-                    return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=True,
-                                          reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
-                                          orig_render=orig_render, refined_render=refined_render)
+                # 未显式调 finalize：视为当前面集已收敛并自动提交，不再降级、不跳过确认。
+                # add/delete/modify 在循环中已实时作用于 `polys`，finalize 仅置位标志，
+                # 最终 `refined_polygons` 本就是当前面集——逐轮编辑不会因未 finalize 丢失。
+                # 根治「工具循环耗尽未提交 finalize → 直接降级且跳过 confirm 门」的伪故障：
+                # 部分 provider 不落 tool_choice 指定函数名，末轮强制 finalize（choose_tool_choice）
+                # 落空返回普通工具调用，既无 LlmError（不触发 auto 兜底）也无 finalize → finalized=False。
+                # 现统一视当前面集为最终提交，交由 confirm 门让用户批准/反馈重精修，
+                # 仅真正的 VLM 异常（except 熔断）与空产出（from_scratch）才降级。
+                state["actions"].append({
+                    "action": "finalize_polygon",
+                    "note": "工具循环耗尽自动提交当前面集（VLM 未显式调用 finalize）",
+                    "polygon_count": len(polys),
+                })
             result = _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=False,
                                     orig_render=orig_render, refined_render=refined_render)
             # R2 §2.2 精修确认门：有 confirm_handler（执行循环委派路径）且未降级时，

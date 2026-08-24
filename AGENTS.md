@@ -305,7 +305,13 @@ clip_connectfunc / vgt_des / water_auto）。**bbox 裁剪不做 VLM 像素精�
   `finalize_polygon` 的 tool_choice 兜底收敛，循环直到模型调 finalize 或耗尽
   `VECTOR_REFINE_MAX_STEPS`（默认 10）；provider 拒收 required/指定函数时降级 `"auto"` 重试一次。
   `VECTOR_REFINE_MAX_TOKENS`（默认 4096）为精修路径独立 token 预算。任何失败/超时/超步 →
-  熔断回退原参照面（红线#2）。
+  熔断回退原参照面（红线#2）。**finalize 未显式调用的收敛**：部分 provider 不落 `tool_choice`
+  `{"function":{"name":"finalize_polygon"}}`（无报错、静默忽略），末轮强制 finalize 落空 → 循环
+  耗尽但 `state["finalized"]=False`。此时 add/delete/modify 已实时作用于面集、`refined_polygons`
+  即当前面集，故**自动提交当前面集为最终结果（degraded=False）**并记 `finalize_polygon` 自动提交
+  action，交由确认门（vlm_vector 内部 `_confirm_refine` / workflow confirm_refine 节点）让用户批准
+  或反馈重精修；**不再**降级为「未提交 finalize 兜底」且跳过确认。仅真正的 VLM 异常（except 熔断）
+  与空产出（from_scratch）才降级。
   **空参照面从零勾画（永定河场景）**：参照面集为空（None/空 GDF）**不再提前降级**，进入 VLM
   工具循环**从零勾画**——VLM 基于影像用 `add_vector` 逐个勾画目标区域、`finalize_polygon` 提交；
   勾画成功返回该面集（非降级），未产出任何区域 → 降级"从零勾画失败"（不阻断主链路）。这使

@@ -456,6 +456,9 @@ class ScanFeaturesTool(Tool):
                                         "description": "（可选）显式二值阈值（原始指数尺度），收紧/放宽误检与漏检"},
                     "min_area_frac": {"type": "number",
                                       "description": "（可选）候选面最小占比下限（0~1），用于剔除过小噪点斑块；不传则保留全部连通域"},
+                    "adaptive": {"type": "boolean",
+                                 "description": "（可选，默认 true）是否启用窄水体自适应阈值：分块局部放宽 + 闭运算桥接细支流，"
+                                                "宁多勿漏但候选会偏多（尤其细长/断开的小水体），需配合 visualize_polygon 核验甄别"},
                 },
                 "required": [],
             },
@@ -480,6 +483,7 @@ class ScanFeaturesTool(Tool):
         maf = _opt_threshold(args.get("min_area_frac"))
         if maf is not None:
             maf = max(0.0, min(1.0, maf))
+        adapt = bool(args.get("adaptive", True))
         if bbox is None:
             # 缺省全幅：与 get_extent 同源（影像 4326 外接框）
             try:
@@ -491,7 +495,7 @@ class ScanFeaturesTool(Tool):
                     "polygons": _polygon_summary(polys, props)}
         regions = measure_feature_regions(
             str(ctx["tif_path"]), bbox, ctx["module"], max_features=max_polys,
-            min_area_frac=maf, index_threshold=it, class_type=ct,
+            min_area_frac=maf, index_threshold=it, class_type=ct, adaptive=adapt,
         )
         candidates = []
         for r in regions:
@@ -521,7 +525,9 @@ class ScanFeaturesTool(Tool):
             "bbox": _format_bbox(bbox),
             "polygon_count": len(polys),
             "polygons": _polygon_summary(polys, props),
-            "note": "候选面已加入面集；误报请用 delete_vector(id)，边界不贴合请用 modify_vector(index_threshold 收紧)",
+            "note": f"候选面已加入面集（adaptive={adapt}：窄水体局部阈值已保留细支流）。宁多勿漏——面积小/占比低多为细长支流而非误报，"
+                    f"按 area_deg2/fraction 拿不准时先 visualize_polygon(该候选 bbox) 看局部放大图再判；"
+                    f"确为误报用 delete_vector(id)，边界过度膨胀用 modify_vector(index_threshold 收紧)",
         }
 
 

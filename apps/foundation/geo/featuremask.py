@@ -79,17 +79,21 @@ def _pick_index(tif_path, module, class_type=None, requested=None):
         return None
 
 
-def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
+def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=4096,
                             max_features=8, min_area_frac=None, index=None,
-                            index_threshold=None, class_type=None):
+                            index_threshold=None, class_type=None, adaptive=True):
     """在 bbox 内返回前 N 个目标特征连通域各自独立的 4326 精确多边形（绝不抛异常）。
 
-    复用 measure_feature_region 的 裁剪→指数掩膜→grabCut 管线，但按面积取前 N 个
-    连通域（而非只取最大域）逐个矢量化，供场景级批量提案（scan_features）使用：
+    复用 measure_feature_region 的 裁剪→指数掩膜 管线，但按面积取前 N 个连通域
+    （而非只取最大域）逐个矢量化，供场景级批量提案（scan_features）使用：
     CV 提案多个候选精确面、VLM 甄别增删，避免从零勾画时一个 bbox 一个 bbox 地猜。
 
     index/index_threshold/class_type 语义同 measure_feature_region（阈值收紧扳手，
     water 可显式 mndwi，缺 SWIR 自动回退 NDWI）。
+
+    max_side 默认 4096（scan 保近原生分辨率，窄河不被降采样溶解；单面 measure 仍 2048）；
+    adaptive=True 走 `_adaptive_scan_mask`（窄水体/细支流的分块局部阈值 + 闭运算桥接，宁多勿漏，
+    代价是候选变多、靠下游 suspicious + VLM visualize 核验兜底）。
 
     返回 [{"polygon_geojson", "bbox_4326", "area_deg2", "centroid",
             "fraction", "confidence", "suspicious"}...]；无对应指数/无目标/失败返回 []。
@@ -103,7 +107,11 @@ def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
             idx, transform, nodata, tw, th, rgb, src_crs = _compute_index(
                 tif_path, bbox_4326, index, max_side, tmp
             )
-            mask = _index_mask(idx, nodata, tw, th, index_threshold=index_threshold)
+            mask = (
+                _adaptive_scan_mask(idx, nodata, tw, th, index_threshold=index_threshold)
+                if adaptive
+                else _index_mask(idx, nodata, tw, th, index_threshold=index_threshold)
+            )
             # **有意跳过 grabCut**：grabCut 内部 k-means 初始化带随机性，best-effort 下可能
             # 非确定地合并/擦除连通域——对「CV 批量提案多个候选面、VLM 甄别」的场景是灾难
             # （候选数漂移）。批扫描用纯指数掩膜（Otsu/显式阈值+形态学，已确定性剔噪声）的连通域，
@@ -253,7 +261,9 @@ def _compute_index(tif_path, bbox_4326, index, max_side, tmp: Path):
         tw = max(1, round(w * scale))
         th = max(1, round(h * scale))
         nodata = ds.nodata
-        idx_arr = ds.read(need, out_shape=(len(need), th, tw), resampling=Resampling.average).astype("float32")
+        # 指数读数用 nearest 而非 average：窄河/细支流在平均重采样中会和两岸混合像元交融、
+        # 指数被稀释到阈值下被抹掉；nearest 最多产生锯齿但**保留特征存在性**，是「细流溶解」的解药。
+        idx_arr = ds.read(need, out_shape=(len(need), th, tw), resampling=Resampling.nearest).astype("float32")
         rgb_arr = ds.read(
             (1, 2, 3)[: min(count, 3)],
             out_shape=(min(count, 3), th, tw),
@@ -294,11 +304,22 @@ def _to_rgb_uint8(rgb_arr):
     return np.transpose(rgb, (1, 2, 0))
 
 
-def _index_mask(idx, nodata, tw, th, index_threshold=None):
-    """指数 → 二值目标特征掩膜（缺省 Otsu；显式 index_threshold 时用原始指数阈值，附形态学去噪填洞）。
+def _proportional_k(tw, th, divisor=200, cap=None):
+    """按场景边长推算的形态学内核尺寸（保证奇数）：edge/divisor*2+1，可按 cap 封顶。"""
+    k = max(3, round(min(tw, th) / divisor) * 2 + 1)
+    return k if cap is None else min(k, cap)
+
+
+def _index_mask(idx, nodata, tw, th, index_threshold=None, open_k=None, close_k=None):
+    """指数 → 二值目标特征掩膜（缺省 Otsu；显式 index_threshold 时用原始指数阈值）。
 
     index_threshold 语义为**原始指数尺度**（如 MNDWI>0.4）：NODATA 置 -inf 保证不进掩膜，
-    形态学均匀化噪点与孔洞（与 Otsu 路径一致），是 VLM 收紧/放松边界、根治「一刀切范围过大」的扳手。
+    是 VLM 收紧/放松边界、根治「一刀切范围过大」的扳手。
+
+    open_k/close_k 形态学内核解耦：**开运算固定小核（去孤立噪点，不抹细特征）**，闭运算默认
+    比例核（桥接近处断流）。曾因 open 用与场景边长成正比的大核（满幅 2048 → 核≈21px）把
+    河宽仅数像素的细支流整段抹掉——开运算是「断流漏标」的第一物理凶手，故剥离开运算的清燥
+    职责（小核）与闭运算的连接职责（比例核）。
     """
     finite = np.isfinite(idx)
     if index_threshold is None:
@@ -317,11 +338,67 @@ def _index_mask(idx, nodata, tw, th, index_threshold=None):
         raw = np.where(finite, idx, -np.inf)
         mask = (raw > index_threshold).astype("uint8")
         mask[~finite] = 0
-    k = max(3, round(min(tw, th) / 200) * 2 + 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    ko = max(3, open_k or 3)  # 开运算固定小核：只清孤立噪点，不抹细长特征
+    kc = _proportional_k(tw, th, divisor=200) if close_k is None else max(3, close_k)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ko, ko)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
     return mask
+
+
+def _adaptive_scan_mask(idx, nodata, tw, th, index_threshold=None):
+    """窄水体/细支流自适应掩膜（scan 专供）：在 Otsu/显式高锚之外，分块局部放宽阈值。
+
+    单阈值 T 只能切主水体；细长、弯曲、可能断开的小水体其 MNDWI 因混合像元/浅水/湍流而
+    低于 T 被场级漏掉。做法（等价于「局部直方图均衡 + 局部低阈值 + 闭运算桥接」）：
+    1) 高锚 = 常规掩膜（Otsu 或显式 index_threshold，开运算小核）；
+    2) 把场景分成 block；**可扩展块 = 自身或 8 邻域含高锚水体**——细流常与主水体相连或在邻块，
+       孤块（远离任何水体）不扩展，防纯陆地误报爆炸。对可扩展块纳入其高于「块自身低阈值」
+       的弱水像素（局部阈值 = 块第 12 分位；显式 index_threshold 时以 0.6 倍为全局下限，0.2→0.12）；
+    3) 中等闭运算把断流像素桥接成连续河道。
+
+    代价：候选会变多、可能带上弱边界，靠下游 suspicious 启发 + VLM visualize 核验兜底
+    （宁多勿漏）。
+    """
+    high = _index_mask(idx, nodata, tw, th, index_threshold=index_threshold, open_k=3, close_k=3)
+    finite = np.isfinite(idx)
+    valid = idx[finite]
+    if valid.size == 0:
+        return high
+    if index_threshold is not None:
+        glob_low = max(index_threshold * 0.6, -1.0)
+    else:
+        glob_low = float(np.percentile(valid, 10))
+    raw = np.where(finite, idx, -np.inf)
+    bw = max(64, round(min(tw, th) / 8))
+    # 块栅格种子标记：含高锚水体的块 = 1
+    nb_y = max(1, (th + bw - 1) // bw)
+    nb_x = max(1, (tw + bw - 1) // bw)
+    seed_blk = np.zeros((nb_y, nb_x), dtype=bool)
+    for by in range(nb_y):
+        for bx in range(nb_x):
+            if high[by*bw:(by+1)*bw, bx*bw:(bx+1)*bw].sum() > 0:
+                seed_blk[by, bx] = True
+    # 可扩展 = 自身或 8 邻域有种子（细流可能单独占一块，与主水相邻接）
+    eligible = cv2.dilate(
+        seed_blk.astype("uint8"),
+        cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+    ).astype(bool)
+    out = high.copy()
+    for by in range(nb_y):
+        for bx in range(nb_x):
+            if not eligible[by, bx]:
+                continue
+            y0, y1 = by*bw, min(by*bw + bw, th)
+            x0, x1 = bx*bw, min(bx*bw + bw, tw)
+            blk_finite = finite[y0:y1, x0:x1]
+            blk_valid = idx[y0:y1, x0:x1][blk_finite]
+            if blk_valid.size == 0:
+                continue
+            b_low = max(glob_low, float(np.percentile(blk_valid, 12)))
+            out[y0:y1, x0:x1] |= (raw[y0:y1, x0:x1] > b_low).astype("uint8")
+    kc = min(_proportional_k(tw, th, divisor=300), 15)
+    out = cv2.morphologyEx(out, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+    return out
 
 
 def _grabcut_refine(rgb, mask):

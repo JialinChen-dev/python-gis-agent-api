@@ -15,12 +15,13 @@ watch(
   },
 )
 
-async function settle(approved) {
+async function settle(approved, modifyOnly = false) {
   if (submitting.value) return
   submitting.value = true
   try {
-    // feedback 为修改建议：确认/拒绝均可附带，注入子 agent 上下文重新规划后续步骤
-    await answerLeadConfirm(approved, feedback.value)
+    // modifyOnly=true：用户只提交修改建议，不确认也不拒绝，子 agent 根据反馈重新规划
+    // modifyOnly=false：正常确认/拒绝流程（可附带 feedback）
+    await answerLeadConfirm(modifyOnly ? false : approved, feedback.value)
   } catch {
     // answerLeadConfirm 已弹错误；保持弹窗让用户重试
     submitting.value = false
@@ -44,6 +45,9 @@ const confText = computed(() => {
   const c = content.value?.confidence
   return { high: '高', medium: '中', low: '低' }[c] || c || ''
 })
+
+// 是否有修改建议（用于控制"提交修改"按钮状态）
+const hasFeedback = computed(() => feedback.value.trim().length > 0)
 </script>
 
 <template>
@@ -88,6 +92,15 @@ const confText = computed(() => {
       />
       <div class="dialog-actions">
         <el-button size="default" :disabled="submitting" @click="settle(false)">拒绝</el-button>
+        <el-button
+          size="default"
+          type="warning"
+          plain
+          :disabled="submitting || !hasFeedback"
+          @click="settle(false, true)"
+        >
+          提交修改
+        </el-button>
         <el-button size="default" type="primary" :loading="submitting" @click="settle(true)">
           确认
         </el-button>

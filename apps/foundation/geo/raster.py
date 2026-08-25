@@ -242,3 +242,25 @@ def render_overlay_polygon(src_path, polygons_4326, max_dim=2048):
         return buf.getvalue()
     except Exception:
         return None
+
+
+def render_overlay_crop(src_path, bbox_4326, polygons_4326=None, max_dim=768):
+    """按 bbox 裁剪 TIF 后渲染影像+可选多边形叠加局部图，返回 JPEG 字节（失败 None）。
+
+    供 visualize_polygon 在任意局部区域做**放大视图**：VLM 在全图降采样里看不见的
+    小支流/边界细节，经裁剪后在此以接近全分辨率渲染出来（bbox 越小分辨率越高），
+    配合叠加面（红面）让模型看清「当前面是否贴合 / 是否误包山坡」。
+    polygons_4326：shapely 多边形或 GeoJSON 列表（本机维护，不进模型上下文）。
+    使用临时文件裁剪后渲染，函数结束自动清理。
+    """
+    import os
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="overlay_crop_") as td:
+            crop = os.path.join(td, "crop.tif")
+            if not clip_tif_to_bbox_4326(str(src_path), crop, bbox_4326):
+                return None
+            return render_overlay_polygon(crop, polygons_4326, max_dim=max_dim)
+    except Exception:
+        return None

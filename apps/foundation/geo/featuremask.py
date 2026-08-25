@@ -2,12 +2,17 @@
 
 模块 → 光谱指数：
 - 水体类（water_auto / black_water / est_ph / leg_ena / leg_tsm / sea_ea / clip_connectfunc）→ NDWI
-  （clip_connectfunc 水资源过度开发=河流连通性，目标特征为水体，纳入 NDWI）
+  （clip_connectfunc 水资源过度开发=河流连通性，目标特征为水体，纳入 NDWI）；water class 可显式
+  用 MNDWI（G-SWIR，抑制泥沙/浅水反射，比 NDWI 更贴合清水），缺 SWIR 波段自动回退 NDWI
 - 植被类（forest_land_optics / vgt_des）→ NDVI
 - 其余模块无明确光谱特征 → `{degraded: True}`（由 VLM 视觉兜底）
 
-流水线：bbox 裁剪 → 指数掩膜（Otsu + 形态学）→ grabCut 边缘吸附（best-effort）
-→ 最大连通域（剔噪声）→ 矢量化 → 4326 外接框/占比/置信。
+流水线：bbox 裁剪 → 指数掩膜（缺省 Otsu + 形态学；传入 index_threshold 时改用**显式阈值**
+`idx > index_threshold`，是 VLM 收紧/放松边界、根治「Otsu 一刀切导致范围过大」的精度扳手）
+→ grabCut 边缘吸附（best-effort）→ 最大连通域（剔噪声）→ 矢量化 → 4326 外接框/占比/置信。
+
+范围过大启发：feature_fraction 超过类对应上限 → 回灌 `suspicious=True`（如水体 >0.5 疑似河谷/
+阴影），VLM 据此 decide 该面是否要收紧/删除，无需盲看几何。
 
 全在本机原生分辨率完成，原始 TIF 不外发（红线#3 仅渲染图出本机）。
 """
@@ -29,7 +34,11 @@ logger = logging.getLogger(__name__)
 _NDWI_MODULES = {"water_auto", "black_water", "est_ph", "leg_ena", "leg_tsm", "sea_ea",
                  "clip_connectfunc"}  # 水资源过度开发=河流连通性，目标特征为水体 → NDWI
 _NDVI_MODULES = {"forest_land_optics", "vgt_des"}
-_INDEX_LABEL = {"ndwi": "水体", "ndvi": "植被"}
+_INDEX_LABEL = {"ndwi": "水体", "mndwi": "水体", "ndvi": "植被"}
+# 显式 class_type → 首选指数（water 用 MNDWI 抑制泥沙/浅水反射，缺 SWIR 自动回退 NDWI，见 _pick_index）
+_CLASS_INDEX = {"water": "mndwi", "crop": "ndvi", "forest": "ndvi"}
+# 范围过大启发：特征占比超过此上限即判 suspicious（水体 >0.5 高度疑似河谷/阴影/背光）
+_SUSPICIOUS_FRAC = {"ndwi": 0.5, "mndwi": 0.5, "ndvi": 0.8}
 
 
 def feature_index(module: str):
@@ -41,19 +50,52 @@ def feature_index(module: str):
     return None
 
 
+def feature_class(module: str):
+    """模块 → 目标表征类（water / vegetation），供提示词与 class_type 判定；无则 None。"""
+    if module in _NDWI_MODULES:
+        return "water"
+    if module in _NDVI_MODULES:
+        return "vegetation"
+    return None
+
+
+def _pick_index(tif_path, module, class_type=None, requested=None):
+    """解析最终光谱指数名。优先级：requested > class_type > module；water 显式 MNDWI 时
+    无 SWIR 波段自动回退 NDWI；无任何命中返回 None（调用方降级视觉兜底）。绝不抛异常。"""
+    try:
+        idx = requested or _CLASS_INDEX.get(
+            class_type or feature_class(module), feature_index(module)
+        )
+        if idx == "mndwi":
+            try:
+                with rasterio.open(str(tif_path)) as ds:
+                    bands = get_spectral_bands(ds.count)
+                if bands.get("swir") is None:
+                    return "ndwi"  # 无 SWIR（GF 3/4 波段）→ 回退 NDWI
+            except Exception:
+                return "ndwi"
+        return idx
+    except Exception:
+        return None
+
+
 def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
-                            max_features=8, min_area_frac=None):
+                            max_features=8, min_area_frac=None, index=None,
+                            index_threshold=None, class_type=None):
     """在 bbox 内返回前 N 个目标特征连通域各自独立的 4326 精确多边形（绝不抛异常）。
 
     复用 measure_feature_region 的 裁剪→指数掩膜→grabCut 管线，但按面积取前 N 个
     连通域（而非只取最大域）逐个矢量化，供场景级批量提案（scan_features）使用：
     CV 提案多个候选精确面、VLM 甄别增删，避免从零勾画时一个 bbox 一个 bbox 地猜。
 
+    index/index_threshold/class_type 语义同 measure_feature_region（阈值收紧扳手，
+    water 可显式 mndwi，缺 SWIR 自动回退 NDWI）。
+
     返回 [{"polygon_geojson", "bbox_4326", "area_deg2", "centroid",
-            "fraction", "confidence"}...]；无对应指数/无目标/失败返回 []。
+            "fraction", "confidence", "suspicious"}...]；无对应指数/无目标/失败返回 []。
     """
     try:
-        index = feature_index(module)
+        index = _pick_index(tif_path, module, class_type, index)
         if index is None:
             return []
         tmp = Path(tempfile.mkdtemp(prefix="bbox_scan_"))
@@ -61,10 +103,10 @@ def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
             idx, transform, nodata, tw, th, rgb, src_crs = _compute_index(
                 tif_path, bbox_4326, index, max_side, tmp
             )
-            mask = _index_mask(idx, nodata, tw, th)
+            mask = _index_mask(idx, nodata, tw, th, index_threshold=index_threshold)
             # **有意跳过 grabCut**：grabCut 内部 k-means 初始化带随机性，best-effort 下可能
             # 非确定地合并/擦除连通域——对「CV 批量提案多个候选面、VLM 甄别」的场景是灾难
-            # （候选数漂移）。批扫描用纯指数掩膜（Otsu+形态学，已确定性剔噪声）的连通域，
+            # （候选数漂移）。批扫描用纯指数掩膜（Otsu/显式阈值+形态学，已确定性剔噪声）的连通域，
             # 边界贴合度仍远优于包围盒矩形；单面 measure_feature_region 保留 grabCut 吸边缘。
             num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
             if num <= 1:
@@ -91,6 +133,7 @@ def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
                 if min_area_frac and frac < min_area_frac:
                     continue
                 w, s, e, n = poly.bounds
+                suspicious, susp_reason = _suspicious(index, frac)
                 out.append({
                     "polygon_geojson": geom,
                     "bbox_4326": [round(v, 6) for v in (w, s, e, n)],
@@ -98,6 +141,8 @@ def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
                     "centroid": [round(v, 6) for v in poly.centroid.coords[0]],
                     "fraction": frac,
                     "confidence": round(min(1.0, areas[comp_id - 1] / mask_total), 2),
+                    "suspicious": suspicious,
+                    "suspicious_reason": susp_reason,
                 })
             return out
         finally:
@@ -107,14 +152,20 @@ def measure_feature_regions(tif_path, bbox_4326, module, *, max_side=2048,
         return []
 
 
-def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048):
+def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048,
+                           index=None, index_threshold=None, class_type=None):
     """在 bbox 内测量目标特征的像素范围，返回结构化 dict（绝不抛异常）。
 
     ok=False / degraded=True 表示无法测量（无对应指数 / 缺波段 / 裁剪失败），
     由上层（bbox Agent）退回 VLM 视觉框。
+
+    index：显式指定光谱指数名（ndwi/mndwi/ndvi），覆盖模块默认映射；
+    index_threshold：显式二值阈值（原始指数尺度，如 mndwi>0.4），替代 Otsu——
+        是 VLM 收紧/放松边界的精度扳手（范围过大→提高阈值收进；漏标→降低放宽）；
+    class_type：目标类（water/crop/forest），映射默认指数（water 显式 mndwi 自动回退。
     """
     try:
-        index = feature_index(module)
+        index = _pick_index(tif_path, module, class_type, index)
         if index is None:
             return _degraded(f"模块 {module} 无对应光谱指数，仅可视觉兜底")
         tmp = Path(tempfile.mkdtemp(prefix="bbox_refine_"))
@@ -122,7 +173,7 @@ def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048):
             idx, transform, nodata, tw, th, rgb, src_crs = _compute_index(
                 tif_path, bbox_4326, index, max_side, tmp
             )
-            mask = _index_mask(idx, nodata, tw, th)
+            mask = _index_mask(idx, nodata, tw, th, index_threshold=index_threshold)
             mask = _grabcut_refine(rgb, mask)
             comp, largest_area, num_comps = _largest_component(mask)
             if comp is None:
@@ -138,15 +189,20 @@ def measure_feature_region(tif_path, bbox_4326, module, *, max_side=2048):
             fraction = round(min(1.0, largest_area / max(total, 1)), 4)
             mask_total = int(mask.sum())
             confidence = round(min(1.0, largest_area / max(mask_total, 1)), 2)
+            suspicious, susp_reason = _suspicious(index, fraction)
             return {
                 "ok": True,
                 "degraded": False,
                 "index": index,
+                "index_threshold": index_threshold,
+                "class_type": class_type,
                 "feature": _INDEX_LABEL[index],
                 "feature_bbox_4326": [round(v, 6) for v in (w, s, e, n)],
                 "polygon_geojson": geojson,
                 "feature_fraction": fraction,
                 "confidence": confidence,
+                "suspicious": suspicious,
+                "suspicious_reason": susp_reason,
                 "stats": {"pixels": total, "largest_area": int(largest_area), "components": num_comps},
             }
         finally:
@@ -160,6 +216,18 @@ def _degraded(reason: str) -> dict:
     return {"ok": False, "degraded": True, "reason": reason}
 
 
+def _suspicious(index, fraction):
+    """范围过大启发：特征占比超类上限 → (True, reason)；否则 (False, "")。"""
+    cap = _SUSPICIOUS_FRAC.get(index, 0.6)
+    if fraction is not None and fraction >= cap:
+        return True, (
+            f"该特征占比 {fraction:.2f} 超过 {cap}，疑似范围过大（混入河谷/阴影/背光/背景）。"
+            "请用 visualize_polygon 复核；确为误检用 delete_vector 删除，边界过度膨胀用 "
+            "modify_vector 传入更高 index_threshold 收紧。"
+        )
+    return False, ""
+
+
 def _compute_index(tif_path, bbox_4326, index, max_side, tmp: Path):
     """裁剪 + 计算指数，返回 (index_2d, transform, nodata, tw, th, rgb, src_crs)。"""
     from rasterio.enums import Resampling
@@ -171,12 +239,14 @@ def _compute_index(tif_path, bbox_4326, index, max_side, tmp: Path):
     with rasterio.open(crop_path) as ds:
         count = ds.count
         bands = get_spectral_bands(count)  # 波段数不支持时抛 ValueError
-        if index == "ndwi":
+        if index == "mndwi":
+            need = [bands["green"], bands["swir"]]
+        elif index == "ndwi":
             need = [bands["green"], bands["nir"]]
-        else:
+        else:  # ndvi
             need = [bands["red"], bands["nir"]]
         if any(b is None for b in need):
-            raise ValueError("缺少所需波段（无近红外等）")
+            raise ValueError("缺少所需波段（无近红外/SWIR 等）")
         src_crs = ds.crs
         w, h = ds.width, ds.height
         scale = min(1.0, max_side / max(w, h))
@@ -197,7 +267,9 @@ def _compute_index(tif_path, bbox_4326, index, max_side, tmp: Path):
         rgb_arr = np.where(rgb_arr == nodata, 0, rgb_arr)
     b0, b1 = idx_arr
     with np.errstate(divide="ignore", invalid="ignore"):
-        if index == "ndwi":
+        if index == "mndwi":
+            idx = (b0 - b1) / (b0 + b1)  # (G - SWIR) / (G + SWIR)
+        elif index == "ndwi":
             idx = (b0 - b1) / (b0 + b1)  # (G - NIR) / (G + NIR)
         else:
             idx = (b1 - b0) / (b1 + b0)  # (NIR - R) / (NIR + R)
@@ -222,20 +294,29 @@ def _to_rgb_uint8(rgb_arr):
     return np.transpose(rgb, (1, 2, 0))
 
 
-def _index_mask(idx, nodata, tw, th):
-    """指数 → 二值目标特征掩膜（Otsu + 形态学去噪填洞）。"""
+def _index_mask(idx, nodata, tw, th, index_threshold=None):
+    """指数 → 二值目标特征掩膜（缺省 Otsu；显式 index_threshold 时用原始指数阈值，附形态学去噪填洞）。
+
+    index_threshold 语义为**原始指数尺度**（如 MNDWI>0.4）：NODATA 置 -inf 保证不进掩膜，
+    形态学均匀化噪点与孔洞（与 Otsu 路径一致），是 VLM 收紧/放松边界、根治「一刀切范围过大」的扳手。
+    """
     finite = np.isfinite(idx)
-    valid = idx[finite]
-    if valid.size == 0:
-        raise ValueError("无有效像素")
-    p2, p98 = np.percentile(valid, [2, 98])
-    if not np.isfinite(p98 - p2) or p98 - p2 < 1e-9:
-        raise ValueError("指数动态范围过小")
-    ui = np.clip((idx - p2) / (p98 - p2), 0, 1)
-    ui8 = (ui * 255).astype("uint8")
-    ui8[~finite] = 0
-    _, otsu = cv2.threshold(ui8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = (otsu > 0).astype("uint8")  # 高指数 = 目标特征（水/植被）
+    if index_threshold is None:
+        valid = idx[finite]
+        if valid.size == 0:
+            raise ValueError("无有效像素")
+        p2, p98 = np.percentile(valid, [2, 98])
+        if not np.isfinite(p98 - p2) or p98 - p2 < 1e-9:
+            raise ValueError("指数动态范围过小")
+        ui = np.clip((idx - p2) / (p98 - p2), 0, 1)
+        ui8 = (ui * 255).astype("uint8")
+        ui8[~finite] = 0
+        _, otsu = cv2.threshold(ui8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        mask = (otsu > 0).astype("uint8")  # 高指数 = 目标特征（水/植被）
+    else:
+        raw = np.where(finite, idx, -np.inf)
+        mask = (raw > index_threshold).astype("uint8")
+        mask[~finite] = 0
     k = max(3, round(min(tw, th) / 200) * 2 + 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)

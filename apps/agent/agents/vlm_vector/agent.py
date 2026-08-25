@@ -183,8 +183,8 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
 class VlmVectorAgent(BaseAgent):
     name = "vlm_vector"
     description = "VLM 参照矢量面精修"
-    tool_names = ("get_extent", "view_region", "scan_features", "add_vector", "delete_vector",
-                  "modify_vector", "finalize_polygon")
+    tool_names = ("get_extent", "view_region", "visualize_polygon", "scan_features",
+                  "add_vector", "delete_vector", "modify_vector", "finalize_polygon")
 
     @property
     def model(self):
@@ -299,6 +299,24 @@ class VlmVectorAgent(BaseAgent):
                 state["actions"].append({"action": name, "args": args, "result": result})
                 messages.append(self._assistant(tc))
                 messages.append(self._tool_result(tc, json.dumps(result, ensure_ascii=False)))
+            # visualize_polygon 的局部放大图：工具把 data_url 暂存 state.pending_visual，
+            # 在 tool_result 之后追加一条**独立 user 图消息**注入（tool 消息内嵌图各 provider
+            # 支持不一，独立 user 消息与初始 user image_url 同源，跨 provider 稳）。
+            pending = state.pop("pending_visual", None)
+            if pending is not None:
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text",
+                         "text": (f"这是 bbox={pending['bbox']} 的局部放大视图（overlap 当前面 "
+                                  f"{pending['n_overlap']} 个，红面为当前面集）。请结合本图判断此范围是否"
+                                  "确属目标特征：是→用 add_vector 补齐或保持；误检（河谷/阴影，fraction "
+                                  "异常大，边界包裹山坡）→delete_vector，或 modify_vector 传更高 "
+                                  "index_threshold 收紧边界直到贴合水面；不要回显或猜测坐标，坐标由本机维护。")},
+                        {"type": "image_url",
+                         "image_url": {"url": pending["data_url"]}},
+                    ],
+                })
             return False
 
         def on_no_tool_calls(msg, messages, step):

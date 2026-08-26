@@ -33,6 +33,7 @@ from . import taskwait
 from .nodes import (
     NODE_TYPE_AGENT,
     NODE_TYPE_CONFIRM,
+    NODE_TYPE_DECISION,
     NODE_TYPE_REPORT,
     NODE_TYPE_REVIEW,
     NODE_TYPE_TASK,
@@ -42,27 +43,14 @@ from .nodes import (
 
 logger = logging.getLogger(__name__)
 
-# 参照模块精修守卫：REF_MODEL_TYPES 加载失败 → 空集（跳过精修，不阻断）
-_REF_MODELS = None
+def _module_outlinable(module) -> bool:
+    """模块是否可目视勾画面（outlines 知识卡 outlinable，缺省 True）。"""
+    try:
+        from apps.foundation.geo.outlines import module_outlinable
 
-
-def _ref_model_types():
-    """模块 → 参照 model_type 映射（延迟加载防循环导入）；只含具参照矢量的模块。
-
-    按映射的 **value（model_type）为非空** 过滤——`REF_MODEL_TYPES` 里黑臭水体等
-    无参照模型的模块 key 存在但值 None，不应进入精修（否则守卫误判可精修）。
-    """
-    global _REF_MODELS
-    if _REF_MODELS is None:
-        try:
-            from apps.foundation.geo.ref_vector import REF_MODEL_TYPES
-
-            _REF_MODELS = frozenset(
-                k for k, v in (REF_MODEL_TYPES or {}).items() if v
-            )
-        except Exception:  # noqa: BLE001 —— 参照库不可用按无参照模块处理
-            _REF_MODELS = frozenset()
-    return _REF_MODELS
+        return module_outlinable(module)
+    except Exception:  # noqa: BLE001 —— 知识卡不可用按可勾画处理（不误跳过）
+        return True
 
 
 # ---------------- 模板解析 / 条件判定 ----------------
@@ -156,7 +144,16 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
         node.id if hasattr(node, "id") else node.get("id"): node
         for node in nodes
     }
-    for index, node in enumerate(nodes):
+
+    # ---- Lead 决策门运行态 ----
+    gate_enabled = bool(getattr(settings, "WORKFLOW_LEAD_GATE_ENABLED", True))
+    retry_budget = max(0, int(getattr(settings, "WORKFLOW_LEAD_GATE_MAX_LOOPS", 3)))
+    gate_used: dict = {}                 # 每个决策门已用回退次数 {node_id: count}
+    pending_feedback: dict = {}          # 回退目标节点 id → 补充指令（下次运行注入）
+
+    index = 0
+    while index < len(nodes):
+        node = nodes[index]
         node_id = node.id if hasattr(node, "id") else node.get("id")
         label = _node_label(node)
         if cancel_check is not None and cancel_check():
@@ -178,10 +175,67 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
                     "summary": "跳过（条件不满足）", "index": index, "cache_hit": False,
                 })
             journal.update_step(run_id, node_id, status="skipped", hash=None, cache_hit=False)
+            index += 1
+            continue
+
+        # ---- 决策门节点：fresh 决策（不缓存），可回退控制游标 / 转用户 / 中止 ----
+        if _node_type(node) == NODE_TYPE_DECISION:
+            gate_decision = _handle_decision_gate(
+                node, vars, index, label, run_id=run_id, ctx=ctx,
+                trace=trace, event_sink=event_sink,
+                cancel_check=cancel_check, confirm_factory=confirm_factory,
+                gate_enabled=gate_enabled,
+                retry_budget=retry_budget, gate_used=gate_used,
+            )
+            action = gate_decision.get("action", "continue")
+            if action == "retry":
+                target = gate_decision.get("target")
+                t_idx = _node_index_of(nodes, target)
+                budget_ok = (
+                    retry_budget > 0
+                    and gate_used.get(node_id, 0) < _gate_max_retry(node)
+                )
+                if t_idx >= 0 and budget_ok:
+                    retry_budget -= 1
+                    gate_used[node_id] = gate_used.get(node_id, 0) + 1
+                    pending_feedback[target] = gate_decision.get("feedback") or ""
+                    index = t_idx
+                    continue  # 回退重跑目标节点及其后
+                # budget 耗尽 / target 非法 → 降级中止（防死循环）
+                action = "abort"
+                gate_decision["reason"] = (
+                    f"回退预算耗尽或目标非法（{gate_decision.get('reason') or ''}）"
+                )
+            if action == "abort":
+                degradations.append({
+                    "node": node_id,
+                    "reason": "Lead 决策门终止整体执行：" + str(
+                        gate_decision.get("reason") or "无继续意义")[:300],
+                    "impact": "工作流被决策门中止（转人工/终止）",
+                })
+                for rindex in range(index + 1, len(nodes)):
+                    rnode = nodes[rindex]
+                    rid = rnode.id if hasattr(rnode, "id") else rnode.get("id")
+                    rentry = {"index": rindex, "node": rid, "agent": _node_label(rnode),
+                              "status": "skipped", "error": "前序决策门终止，未执行",
+                              "cache_hit": False}
+                    trace.append(rentry)
+                    if event_sink:
+                        event_sink("agent_finished", {
+                            "agent": rentry["agent"], "task": rid, "ok": True,
+                            "summary": "跳过（决策门终止）", "index": rindex, "cache_hit": False,
+                        })
+                    journal.update_step(run_id, rid, status="skipped", hash=None, cache_hit=False)
+                break
+            index += 1
             continue
 
         template = _node_template(node)
         resolved = resolve_refs(template, vars)
+        # Lead 回退注入的补充指令：附加到目标节点的意图字段（agent 节点）
+        fb = pending_feedback.pop(node_id, None) if pending_feedback.get(node_id) else None
+        if fb:
+            _inject_feedback(resolved, fb)
         step_hash = journal.step_hash(_node_spec(node), resolved)
 
         cache_hit = False
@@ -196,7 +250,7 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
         if _node_type(node) == NODE_TYPE_CONFIRM:
             # fresh 运行必确认；仅 resume（断连恢复）复用已答结果防重复弹窗
             reusable = reusable and is_resume
-        if reusable:
+        if reusable and not (pending_feedback.get(node_id) or fb):
             result = journal.load_result(run_id, node_id)
             cache_hit = True
             journal.append_event(run_id, {
@@ -256,6 +310,7 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
                 "index": index, "cache_hit": cache_hit,
             })
             event_sink("agent_trace", dict(entry))
+        index += 1
 
     return {"agent_trace": trace, "degradations": degradations, "vars": vars}
 
@@ -263,8 +318,10 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
 # ---------------- 节点执行 ----------------
 def _execute_node(node, resolved, ctx, conversation_id, *, run_id, vars, nodes, index,
                   event_sink, cancel_check, confirm_factory):
-    """按节点类型分发：task / confirm / review / report / fallback agent。"""
+    """按节点类型分发：task / confirm / review / report / fallback agent。（decision 由主循环处理）"""
     ntype = _node_type(node)
+    if ntype == NODE_TYPE_DECISION:
+        raise RuntimeError("decision 节点不应进入 _execute_node（由 run_workflow 主循环处理）")
     if ntype == NODE_TYPE_TASK:
         return _run_task_node(node, resolved, ctx, conversation_id, run_id=run_id)
     if ntype == NODE_TYPE_CONFIRM:
@@ -287,17 +344,182 @@ def _execute_node(node, resolved, ctx, conversation_id, *, run_id, vars, nodes, 
                            cancel_check=cancel_check, confirm_factory=confirm_factory)
 
 
+# ---------------- Lead 决策门（decision 节点） ----------------
+def _gate_max_retry(node) -> int:
+    return max(0, int(_node_attr(node, "max_retry") or 3))
+
+
+def _node_index_of(nodes, target) -> int:
+    """target 节点 id → 在 nodes 列表中的下标；不存在返回 -1。"""
+    for i, n in enumerate(nodes or []):
+        if (n.id if hasattr(n, "id") else n.get("id")) == target:
+            return i
+    return -1
+
+
+def _inject_feedback(resolved, feedback):
+    """把 Lead 回退补充指令附加到目标节点的意图字段（agent 节点）。"""
+    if not isinstance(resolved, dict) or not feedback:
+        return
+    for key in ("intent_text", "message"):
+        if key in resolved:
+            existing = str(resolved.get(key) or "").strip()
+            resolved[key] = (
+                f"{existing} 补充指令：{feedback}".strip() if existing
+                else f"补充指令：{feedback}"
+            )
+            return
+
+
+def _decision_source_summary(after, src) -> str:
+    """把决策门源节点输出压缩成纯文本摘要（Lead 决策只读文本，几百 token）。"""
+    if not after:
+        return "（无源节点）"
+    if not isinstance(src, dict):
+        return f"{after}：{str(src)[:200]}"
+    parts = [f"节点「{after}」"]
+    for k, v in src.items():
+        if k in ("orig_render", "refined_render", "refined_polygons", "actions",
+                 "review_data", "vars", "original_render"):
+            continue
+        if k == "params" and isinstance(v, dict):
+            v = _params_summary(v) or "{}"
+        if k == "plan_params" and isinstance(v, dict):
+            v = ", ".join(str(a) for a in v)[:120]
+        if isinstance(v, (dict, list)):
+            try:
+                v = json.dumps(v, ensure_ascii=False)[:200]
+            except Exception:  # noqa: BLE001
+                continue
+        if v in (None, "", [], {}):
+            continue
+        parts.append(f"{k}={v}")
+    return "；".join(parts)[:1200]
+
+
+def _lead_gate_decision(label, summary_text, targets, budget, cancel_check):
+    """调 Lead 编排模型做节点决策（失败 → 缺省 continue，由 run_lead_gate 兜底）。"""
+    from ..agents.lead.orchestrate import run_lead_gate
+
+    return run_lead_gate(
+        label, summary_text, targets=targets,
+        retry_budget_left=budget, cancel_check=cancel_check,
+    )
+
+
+def _gate_user_resolve(decision, node_id, after, confirm_factory):
+    """decision 节点 action=user → 复用 confirm 通道转用户确认。"""
+    question = str(decision.get("question") or "Lead 决策门需要你确认")
+    options = list(decision.get("options") or ["确认继续", "让我修正重来"])
+    if confirm_factory is None:
+        return {"action": "continue", "reason": "无用户确认通道，决策门默认继续"}
+    try:
+        handler = confirm_factory("decision_user", node_id)
+        content = {
+            "kind": "lead_gate",
+            "question": question,
+            "options": options,
+            "decision": {k: v for k, v in decision.items() if k != "options"},
+        }
+        answer = handler(question, options, content=content)
+    except LlmCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 —— 确认通道异常，决策门中止，不阻断异常上抛
+        logger.warning("决策门 user 确认通道异常: %s", exc)
+        return {"action": "abort", "reason": f"用户确认通道异常：{exc}"}
+    if bool(answer.get("ok")):
+        return {"action": "continue", "reason": "用户确认继续"}
+    feedback = str(answer.get("feedback") or "").strip()
+    if feedback:
+        return {"action": "retry", "target": after, "feedback": feedback,
+                "reason": "用户补充修正，回退重跑"}
+    return {"action": "abort", "reason": "用户未确认，决策门终止"}
+
+
+def _gate_action_summary(decision) -> str:
+    action = decision.get("action", "continue")
+    reason = decision.get("reason") or ""
+    if action == "retry":
+        return f"Lead 决策：回退到 {decision.get('target')} 重跑（{reason}）"
+    if action == "user":
+        return f"Lead 决策：转用户确认（{reason}）"
+    if action == "abort":
+        return f"Lead 决策：终止整体（{reason}）"
+    return f"Lead 决策：继续（{reason}）"
+
+
+def _handle_decision_gate(node, vars, index, label, *, run_id, ctx, trace, event_sink,
+                          cancel_check, confirm_factory, gate_enabled,
+                          retry_budget, gate_used):
+    """执行一个 decision 节点：读源节点结果 → Lead 决策 → 记录 gate 步骤，返回决策 dict。
+
+    返回 {"action": "continue"|"retry"|"abort", "target"?, "feedback"?, "reason"?}。
+    - user 动作在函数内经 confirm 通道消解为 continue/retry/abort；
+    - 降级默认 continue（Lead 决策不可用不阻断流水线）；LlmCancelled 上抛。
+    """
+    node_id = _node_attr(node, "id")
+    after = _node_attr(node, "after")
+    src = _lookup(vars, after) if after else None
+    summary_text = _decision_source_summary(after, src)
+    targets = list(_node_attr(node, "targets") or [])
+    used = gate_used.get(node_id, 0)
+    budget = max(0, retry_budget - used)
+
+    if not gate_enabled:
+        decision = {"action": "continue", "reason": "决策门未启用"}
+    else:
+        decision = _lead_gate_decision(label, summary_text, targets, budget, cancel_check)
+
+    action = decision.get("action")
+    if action == "user":
+        decision = _gate_user_resolve(decision, node_id, after, confirm_factory)
+        action = decision.get("action", "continue")
+    if action not in ("continue", "retry", "abort"):
+        logger.warning("决策门动作非法 %r，按 continue 处理", action)
+        decision = {"action": "continue", "reason": "决策门动作非法，默认继续"}
+    if action == "retry":
+        if not decision.get("target"):
+            decision["target"] = after or ""
+        decision.setdefault("feedback", "")
+
+    status = "degraded" if action == "abort" else "ok"
+    summary = _gate_action_summary(decision)
+    entry = {"index": index, "node": node_id, "agent": label,
+             "status": status, "summary": summary, "cache_hit": False,
+             "gate_action": action}
+    trace.append(entry)
+    try:
+        journal.save_result(run_id, node_id, {
+            "gate_action": action, "target": decision.get("target"),
+            "reason": decision.get("reason"), "summary": summary,
+        })
+        journal.update_step(run_id, node_id, status="done", hash=None, cache_hit=False)
+    except Exception:  # noqa: BLE001 —— 决策门 journal 落盘失败不阻断
+        pass
+    if event_sink:
+        event_sink("agent_finished", {
+            "agent": label, "task": node_id, "ok": action != "abort",
+            "summary": summary, "index": index, "cache_hit": False,
+        })
+        event_sink("agent_trace", dict(entry))
+    return decision
+
+
 def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm_factory):
     """agent 节点：委派子智能体（llm_param 单轮提取 / 其余走 delegate executor）。"""
     agent_name = _node_attr(node, "agent", "")
-    # vlm_vector 守卫（workflow 内）：非参照模块或无 TIF → 跳过精修（confirm_refine 会跳过确认）
+    # vlm_vector 守卫（workflow 内）：「仅无 TIF 或模块不可勾画」才跳过。
+    # 有意去掉「无参照模型即 skipped」——无参照矢量时改由 Lead 注入 outline 引导 vlm
+    # 从零勾画（outlinable=False 的模块如大气/pH 维持跳过，防空耗 VLM）。
     if agent_name == "vlm_vector":
         module = (resolved or {}).get("module") or (ctx or {}).get("module")
-        if not module or module not in _ref_model_types() or not (ctx or {}).get("tif_path"):
-            return {
-                "skipped": True,
-                "reason": "模块无参照矢量或无 TIF，跳过精修", "module": module,
-            }
+        if not module:
+            return {"skipped": True, "reason": "缺少模块，跳过精修", "module": module}
+        if not (ctx or {}).get("tif_path"):
+            return {"skipped": True, "reason": "无输入影像（TIF），跳过精修", "module": module}
+        if not _module_outlinable(module):
+            return {"skipped": True, "reason": f"模块「{module}」标记为不可目视勾画，跳过精修",
+                    "module": module}
     step_ctx = {
         "conversation_id": conversation_id,
         "tif_path": (ctx or {}).get("tif_path"),

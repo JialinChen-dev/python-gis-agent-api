@@ -135,12 +135,38 @@ def _opt_threshold(raw):
 
 
 def _opt_class(raw):
-    """class_type（字符串）→ 合法值 water/crop/forest；非法返回 None。"""
+    """class_type（字符串）→ 合法值 water/crop/forest；缺省/非法返回 None。"""
     if isinstance(raw, str):
         v = raw.strip().lower()
         if v in ("water", "crop", "forest"):
             return v
     return None
+
+
+def _resolve_class(module, raw):
+    """最终光谱类：VLM 显式 class_type 优先；缺省回退模块知识卡默认（问题 2）。"""
+    ct = _opt_class(raw)
+    if ct is not None:
+        return ct
+    try:
+        from apps.foundation.geo.outlines import class_type
+
+        return class_type(module)
+    except Exception:  # noqa: BLE001 —— 知识卡不可用回退 None（本机自动选指数）
+        return None
+
+
+def _screening_note(module):
+    """模块感知的「判误检 + 收紧」note（写死水体场景的替代，问题 2）。"""
+    try:
+        from apps.foundation.geo.outlines import screening_text
+
+        return screening_text(module)
+    except Exception:  # noqa: BLE001 —— 知识卡不可用回退泛化句
+        return (
+            "确为误报用 delete_vector(id)，边界过度膨胀用 modify_vector 传更高 "
+            "index_threshold 收紧；拿不准先 visualize_polygon 看局部图再判。不要回显坐标。"
+        )
 
 
 # ---------------- 工具定义 ----------------
@@ -238,7 +264,7 @@ class AddVectorTool(Tool):
             return {"error": "bbox 非法", "polygon_count": len(polys),
                     "polygons": _polygon_summary(polys, props)}
         it = _opt_threshold(args.get("index_threshold"))
-        ct = _opt_class(args.get("class_type"))
+        ct = _resolve_class(ctx["module"], args.get("class_type"))
         out = measure_feature_region(str(ctx["tif_path"]), bbox, ctx["module"],
                                      index_threshold=it, class_type=ct)
         summary = _measure_summary(ctx["tif_path"], ctx["module"], bbox, out=out,
@@ -344,7 +370,7 @@ class ModifyVectorTool(Tool):
                     "polygons": _polygon_summary(polys, props)}
         bbox = _normalize_bbox(args.get("geometry") or args.get("bbox"))
         it = _opt_threshold(args.get("index_threshold"))
-        ct = _opt_class(args.get("class_type"))
+        ct = _resolve_class(ctx["module"], args.get("class_type"))
         attrs = args.get("attributes")
         changed = []
         out = {}
@@ -479,7 +505,7 @@ class ScanFeaturesTool(Tool):
             max_polys = 6
         max_polys = max(1, min(max_polys, 30))
         it = _opt_threshold(args.get("index_threshold"))
-        ct = _opt_class(args.get("class_type"))
+        ct = _resolve_class(ctx["module"], args.get("class_type"))
         maf = _opt_threshold(args.get("min_area_frac"))
         if maf is not None:
             maf = max(0.0, min(1.0, maf))
@@ -525,9 +551,9 @@ class ScanFeaturesTool(Tool):
             "bbox": _format_bbox(bbox),
             "polygon_count": len(polys),
             "polygons": _polygon_summary(polys, props),
-            "note": f"候选面已加入面集（adaptive={adapt}：窄水体局部阈值已保留细支流）。宁多勿漏——面积小/占比低多为细长支流而非误报，"
-                    f"按 area_deg2/fraction 拿不准时先 visualize_polygon(该候选 bbox) 看局部放大图再判；"
-                    f"确为误报用 delete_vector(id)，边界过度膨胀用 modify_vector(index_threshold 收紧)",
+            "note": f"候选面已加入面集（adaptive={adapt}：窄目标局部阈值已保留细弱候选）。宁多勿漏——面积小/占比低多为细弱目标而非误报，"
+                    f"按 area_deg2/fraction 拿不准时先 visualize_polygon(该候选 bbox) 看局部放大图再判。"
+                    f"{_screening_note(ctx['module'])}",
         }
 
 
@@ -547,8 +573,10 @@ class VisualizePolygonTool(Tool):
             name=self.name,
             description="查看**局部放大视图**：按 bbox（缺省影像全幅）裁剪影像并渲染成分辨率更高的"
                         "局部图，可视地核对目标特征（是否漏检/边界是否贴合/是否误包山坡），并叠加当前面集"
-                        "（overlap=true，红面）供对照。置信度低或按摘要难以判断某处是否属目标时，先调用本工具"
-                        "看局部图再决定增删改；不要回显/猜测坐标。图像会作为后续一条图片消息返回给模型",
+                        "（overlap=true，红面）供对照。可选 index（ndwi/mndwi/ndvi）把 RGB 换成**光谱指数**"
+                        "灰阶切片（水体/植被信号在指数上对比更鲜明，细弱河道/泥沙水色更易分辨，止住误勾）。"
+                        "置信度低或按摘要难以判断某处是否属目标时，先调用本工具看局部图再决定增删改；"
+                        "不要回显/猜测坐标。图像会作为后续一条图片消息返回给模型",
             parameters={
                 "type": "object",
                 "properties": {
@@ -558,6 +586,9 @@ class VisualizePolygonTool(Tool):
                                 "description": "（可选，默认 true）是否叠加当前面集（红面）到局部图上"},
                     "max_dim": {"type": "integer",
                                 "description": "（可选）局部图最长边像素（默认 768，范围 256~1536）"},
+                    "index": {"type": "string", "enum": ["ndwi", "mndwi", "ndvi"],
+                              "description": "（可选）切到光谱指数灰阶切片渲染：水体类（water）用 mndwi（优先）/ndwi，"
+                                             "植被类（crop/forest）用 ndvi。用于 RGB 难分辨细弱目标/判断某处是否真水体时"},
                 },
                 "required": [],
             },
@@ -565,7 +596,7 @@ class VisualizePolygonTool(Tool):
         )
 
     def run(self, args, ctx):
-        from apps.foundation.geo.raster import render_overlay_crop
+        from apps.foundation.geo.raster import render_index_overlay, render_overlay_crop
 
         polys = ctx["polys"]
         if args.get("bbox") not in (None, ""):
@@ -586,9 +617,17 @@ class VisualizePolygonTool(Tool):
             max_dim = 768
         max_dim = max(256, min(max_dim, 1536))
         overlap = bool(args.get("overlap", True))
+        index = args.get("index")
+        if isinstance(index, str):
+            index = index.strip().lower()
+        index = index if index in ("ndwi", "mndwi", "ndvi") else None
         try:
-            jpeg = render_overlay_crop(str(ctx["tif_path"]), bbox,
-                                       polys if overlap else None, max_dim=max_dim)
+            if index:
+                jpeg = render_index_overlay(str(ctx["tif_path"]), bbox, index,
+                                            polys if overlap else None, max_dim=max_dim)
+            else:
+                jpeg = render_overlay_crop(str(ctx["tif_path"]), bbox,
+                                           polys if overlap else None, max_dim=max_dim)
         except Exception:  # noqa: BLE001
             jpeg = None
         if not jpeg:
@@ -604,10 +643,16 @@ class VisualizePolygonTool(Tool):
             "bbox": _format_bbox(bbox), "n_overlap": n_overlap,
             "data_url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode(),
         }
+        index_note = (
+            f"（{index} 指数灰阶切片，越高亮=越像{('水体' if index in ('ndwi', 'mndwi') else '植被')}）"
+            if index else ""
+        )
         return {
             "bbox": _format_bbox(bbox),
             "n_overlap": n_overlap,
-            "note": "已生成局部放大视图，下一条消息将附图片。请依据该图判断：是目标特征→add_vector 补齐"
-                    "/保持；误检（如河谷/阴影被包入，fraction 异常大、边界膨胀）→delete_vector 或 "
-                    "modify_vector 传更高 index_threshold 收紧；确认无误后继续。不要回显/猜测坐标。",
+            "index": index,
+            "note": f"已生成局部放大视图{index_note}，下一条消息将附图片。请依据该图判断：是目标特征→add_vector 补齐"
+                    f"/保持；误检（fraction 异常大、边界过度膨胀）→delete_vector 或 "
+                    f"modify_vector 传更高 index_threshold 收紧。{_screening_note(ctx['module'])} "
+                    "不要回显/猜测坐标。",
         }

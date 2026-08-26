@@ -24,6 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import rasterio
+from django.conf import settings
 from rasterio.warp import transform_geom
 
 from .raster import clip_tif_to_bbox_4326
@@ -434,11 +435,13 @@ def _largest_component(mask):
 
 
 def _component_geojson(comp_mask, transform, src_crs):
-    """单个连通域掩膜 → 4326 GeoJSON Polygon（含简化），rasterio shapes 取最大面，失败返回 None。"""
+    """单个连通域掩膜 → 4326 GeoJSON Polygon（含简化 + 拓扑净化)，rasterio shapes 取最大面，失败返回 None。"""
     from rasterio.features import shapes as rio_shapes
 
     from shapely.geometry import shape
     from shapely.geometry.polygon import orient
+
+    from .geometry_clean import purify_geometry
 
     polys = []
     for geom, val in rio_shapes(comp_mask, mask=comp_mask.astype(bool), transform=transform):
@@ -452,7 +455,14 @@ def _component_geojson(comp_mask, transform, src_crs):
     try:
         best = max(polys, key=lambda g: shape(g).area)
         poly = orient(shape(best).simplify(0.0001, preserve_topology=True))
-        return poly.__geo_interface__
+        # 拓扑净化（单一出口，add/modify/scan 全收敛于此）：修自相交/剔退化残片，
+        # 恶化则丢弃（返回 None → 调用方按「未检测到」降级视觉兜底）。
+        poly = purify_geometry(
+            poly,
+            min_area_deg2=getattr(settings, "VECTOR_CLEAN_MIN_AREA_DEG2", 1e-9),
+            max_sliver_ratio=getattr(settings, "VECTOR_CLEAN_MAX_SLIVER_RATIO", 0.02),
+        )
+        return poly.__geo_interface__ if poly is not None else None
     except Exception:  # noqa: BLE001
         return None
 

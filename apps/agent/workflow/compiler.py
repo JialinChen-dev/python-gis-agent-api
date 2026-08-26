@@ -42,16 +42,23 @@ def validate_workflow(spec: dict) -> dict:
             raise ValueError(f"workflow {wf_id}: 节点 id 重复「{node.id}」")
         seen.append(node.id)
         built.append(node)
-    # 跨节点引用校验：confirm 的 content_source/retry_agent 须指向本 workflow 已声明节点
+    # 跨节点引用校验：confirm 的 content_source/retry_agent、decision 的 after/targets
+    # 须指向本 workflow 已声明节点（防止 gate 回退/读取到不存在的节点）。
     seen_set = set(seen)
     for node in built:
-        if getattr(node, "type", None) != "confirm":
+        if getattr(node, "type", None) not in ("confirm", "decision"):
             continue
-        for ref in ("content_source", "retry_agent"):
-            rid = getattr(node, ref, None)
+        refs = ("content_source", "retry_agent") if node.type == "confirm" \
+            else ("after", *(f"target#{t}" for t in (node.targets or [])))
+        for ref in refs:
+            rid = (
+                getattr(node, "after", None)
+                if node.type == "decision" and ref == "after"
+                else (ref.split("#", 1)[1] if ref.startswith("target#") else getattr(node, ref, None))
+            )
             if rid and rid not in seen_set:
                 raise ValueError(
-                    f"workflow {wf_id}: confirm 节点「{node.id}」的 {ref} "
+                    f"workflow {wf_id}: {node.type} 节点「{node.id}」的 {ref} "
                     f"引用未知节点 {rid!r}"
                 )
     input_schema = spec.get("input_schema") or {"type": "object", "properties": {}}

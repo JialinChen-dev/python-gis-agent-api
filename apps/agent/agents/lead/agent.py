@@ -232,7 +232,7 @@ class LeadAgent(BaseAgent):
 
         try:
             for step in range(1, max_steps + 1):
-                if cancel_check():
+                if cancel_check is not None and cancel_check():
                     raise LlmCancelled("用户已停止本轮对话")
                 msg = chat_completion(messages, tools=tools, tool_choice="auto",
                                       model=_orchestrator_model(),
@@ -304,18 +304,33 @@ class LeadAgent(BaseAgent):
         plan_text = (text or "").strip() or (
             f"将按固定流水线「{workflow_id}」执行：{' → '.join(s['label'] for s in steps) or workflow_id}"
         )
+        # 方案一：计划卡第一步返回 llm_param 提取的模块与参数（不阻断计划生成）
+        extracted = self._plan_param_extract(
+            message, (inputs or {}).get("module"), None, None,
+            conversation_id, tif_path, cancel_check,
+        )
+        wf_inputs = dict(inputs or {})
+        if extracted.get("module"):
+            wf_inputs["module"] = extracted["module"]
         data = {
             "mode": "plan_workflow",
             "workflow_id": workflow_id,
-            "inputs": inputs,
+            "inputs": wf_inputs,
             "plan": plan_text,
             "steps": steps,
             "awaiting_approval": True,
             "conversation_id": conversation_id,
+            "module": extracted.get("module"),
+            "params": extracted.get("params") or {},
+            "confidence": extracted.get("confidence"),
+            "region": extracted.get("region"),
+            "missing_fields": extracted.get("missing_fields") or [],
+            "errors": extracted.get("errors"),
         }
         save_pending_plan(conversation_id, {
-            "workflow_id": workflow_id, "inputs": inputs,
+            "workflow_id": workflow_id, "inputs": wf_inputs,
             "plan": plan_text, "steps": steps,
+            "module": extracted.get("module"), "params": extracted.get("params") or {},
         })
         return self._persist_workflow(conversation_id, message, plan_text, data, cancel_check)
 
@@ -348,7 +363,7 @@ class LeadAgent(BaseAgent):
             )
             if not convo.title:
                 convo.title = user_content[:30]
-            if cancel_check():
+            if cancel_check is not None and cancel_check():
                 raise LlmCancelled("用户已停止本轮对话")
             sm = maybe_auto_summarize(convo, "")
             ctx_percent = (
@@ -568,7 +583,7 @@ class LeadAgent(BaseAgent):
             )
             if not convo.title:
                 convo.title = user_content[:30]
-            if cancel_check():
+            if cancel_check is not None and cancel_check():
                 raise LlmCancelled("用户已停止本轮对话")
             sm = maybe_auto_summarize(convo, "")
             if sm.get("failed"):
@@ -753,6 +768,24 @@ class LeadAgent(BaseAgent):
         return {"mode": "search", "reply": reply}, reply
 
     # ---------------- parse：计划循环 + 参数门 + 主循环 ----------------
+    def _plan_param_extract(self, message, module, prev_module, prev_params,
+                            conversation_id, tif_path, cancel_check):
+        """生成计划卡前先跑 llm_param 提取模块与参数（方案一，计划第一步展示参数）。
+
+        纯展示/参考用途：任何失败都不阻断计划生成，回退空参数。执行阶段仍按既有
+        逻辑各自重提取（/stream 的 _establish_context / pipeline parse 节点）。
+        """
+        try:
+            return extract_single_shot(
+                message, module=module, prev_module=prev_module, prev_params=prev_params,
+                conversation_id=conversation_id, tif_path=tif_path, cancel_check=cancel_check,
+            )
+        except LlmCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 提取失败仅计划卡少参数，不阻断
+            logger.warning("计划卡参数预提取失败（不影响计划生成）: %s", exc)
+            return {"module": module, "params": {}, "confidence": None}
+
     def _parse(self, convo, message, module, tif_path, *, decision, approved_plan,
                cancel_check, notices):
         prev_module, prev_params = _last_parse_result(convo)
@@ -779,12 +812,22 @@ class LeadAgent(BaseAgent):
                 "完整工作流：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector)"
                 " → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告"
             )
+            # 方案一：计划卡第一步即返回 llm_param 提取的模块与参数（不阻断计划生成）
+            extracted = self._plan_param_extract(
+                message, module, prev_module, prev_params, convo.id, tif_path, cancel_check,
+            )
             data = {
                 "mode": "plan",
                 "plan": plan,
                 "steps": steps,
                 "workflow": _lead_workflow_steps(),
                 "awaiting_approval": True,
+                "module": extracted.get("module"),
+                "params": extracted.get("params") or {},
+                "confidence": extracted.get("confidence"),
+                "region": extracted.get("region"),
+                "missing_fields": extracted.get("missing_fields") or [],
+                "errors": extracted.get("errors"),
             }
             return data, plan
 

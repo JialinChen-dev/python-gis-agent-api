@@ -25,9 +25,11 @@ NODE_TYPE_TASK = "task"
 NODE_TYPE_CONFIRM = "confirm"
 NODE_TYPE_REVIEW = "review"
 NODE_TYPE_REPORT = "report"
+NODE_TYPE_DECISION = "decision"
 VALID_NODE_TYPES = frozenset({
     NODE_TYPE_AGENT, NODE_TYPE_TASK,
     NODE_TYPE_CONFIRM, NODE_TYPE_REVIEW, NODE_TYPE_REPORT,
+    NODE_TYPE_DECISION,
 })
 
 # runtime 引用模板键（值 dict 恰好含该键时触发模板解析）
@@ -82,6 +84,24 @@ class ReportNode(BaseNode):
     type: str = NODE_TYPE_REPORT
     task_id_ref: str = "execute.task_id"
     task_brief_ref: str = None  # 可选：task_brief 来源点路径
+    inputs: dict = field(default_factory=dict)
+
+
+@dataclass
+class DecisionNode(BaseNode):
+    """Lead 决策门节点：读取 `after` 前驱节点输出 → Lead 决定 continue/retry/user/abort。
+
+    - after：要决策的前驱节点 id（= vars[after]，与 review/report 的 task_id_ref 同模式）；
+    - targets：Lead 可回退重跑的前驱节点 id 候选（从中选 retry.target）；
+    - max_retry：本门循环预算（重跑次数上限，超界强制 abort 防死循环）；
+    - questions：前端展示的决策问题候选（可选，缺省通用问句）。
+    """
+
+    type: str = NODE_TYPE_DECISION
+    after: str = None
+    targets: list = field(default_factory=list)
+    max_retry: int = 3
+    questions: list = field(default_factory=list)
     inputs: dict = field(default_factory=dict)
 
 
@@ -143,6 +163,28 @@ def build_node(spec: dict) -> BaseNode:
             inputs=dict(spec.get("inputs") or {}),
             **common,
         )
+    if ntype == NODE_TYPE_DECISION:
+        after = spec.get("after")
+        if not after or not isinstance(after, str) or not after.strip():
+            raise ValueError(f"节点 {node_id}: decision 节点缺少合法的 after 字段")
+        targets = spec.get("targets") or []
+        if not isinstance(targets, (list, tuple)):
+            raise ValueError(f"节点 {node_id}: targets 须为列表")
+        try:
+            max_retry = max(0, int(spec.get("max_retry") or 3))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"节点 {node_id}: max_retry 须为整数") from exc
+        questions = spec.get("questions") or []
+        if questions and not isinstance(questions, (list, tuple)):
+            raise ValueError(f"节点 {node_id}: questions 须为列表")
+        return DecisionNode(
+            after=after.strip(),
+            targets=list(targets),
+            max_retry=max_retry,
+            questions=list(questions),
+            inputs=dict(spec.get("inputs") or {}),
+            **common,
+        )
     raise ValueError(
         f"节点 {node_id}: 未知节点类型 {ntype!r}（可选：{sorted(VALID_NODE_TYPES)}）"
     )
@@ -153,5 +195,5 @@ __all__ = [
     "NODE_TYPE_REVIEW", "NODE_TYPE_REPORT", "VALID_NODE_TYPES",
     "REF_AGENT_KEY", "VAR_KEY",
     "BaseNode", "AgentNode", "TaskNode", "ConfirmNode", "ReviewNode", "ReportNode",
-    "build_node",
+    "DecisionNode", "build_node",
 ]

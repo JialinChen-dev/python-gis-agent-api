@@ -242,3 +242,91 @@ def render_overlay_polygon(src_path, polygons_4326, max_dim=2048):
         return buf.getvalue()
     except Exception:
         return None
+
+
+def render_overlay_crop(src_path, bbox_4326, polygons_4326=None, max_dim=768):
+    """按 bbox 裁剪 TIF 后渲染影像+可选多边形叠加局部图，返回 JPEG 字节（失败 None）。
+
+    供 visualize_polygon 在任意局部区域做**放大视图**：VLM 在全图降采样里看不见的
+    小支流/边界细节，经裁剪后在此以接近全分辨率渲染出来（bbox 越小分辨率越高），
+    配合叠加面（红面）让模型看清「当前面是否贴合 / 是否误包山坡」。
+    polygons_4326：shapely 多边形或 GeoJSON 列表（本机维护，不进模型上下文）。
+    使用临时文件裁剪后渲染，函数结束自动清理。
+    """
+    import os
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="overlay_crop_") as td:
+            crop = os.path.join(td, "crop.tif")
+            if not clip_tif_to_bbox_4326(str(src_path), crop, bbox_4326):
+                return None
+            return render_overlay_polygon(crop, polygons_4326, max_dim=max_dim)
+    except Exception:
+        return None
+
+
+def render_index_overlay(src_path, bbox_4326, index, polygons_4326=None, max_dim=768):
+    """按 bbox 裁剪后渲染**光谱指数切片**（NDVI/NDWI/MNDWI 灰阶）+ 可选多边形叠加。
+
+    供 visualize_polygon(index=...) 让 VLM 直接「看」水体/植被信号——RGB 里难以分辨
+    的细弱水体（河谷阴影、泥沙水色）在 MNDWI/NDWI 灰阶上对比鲜明，止住「勾到别处」。
+    index：ndvi / ndwi / mndwi（MNDWI 缺 SWIR 自动回退 NDWI，与 featuremask 一致）；
+    polygons_4326：shapely 多边形或 GeoJSON 列表（本机维护，不进模型上下文）。
+    逻辑：裁剪 → 波段算指数 → 2%~98% 百分位拉伸 → 经临时 RGB TIF 复用 render_overlay_polygon
+    的投影叠加绘制（同一套像素→经纬度变换）。失败返回 None。
+    """
+    import os
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="idx_overlay_") as td:
+            crop = os.path.join(td, "crop.tif")
+            if not clip_tif_to_bbox_4326(str(src_path), crop, bbox_4326):
+                return None
+            with rasterio.open(crop) as ds:
+                bands = get_spectral_bands(ds.count)
+                if index not in ("ndvi", "ndwi", "mndwi"):
+                    return None
+                if index == "mndwi":
+                    # MNDWI 缺 SWIR → 回退 NDWI（同 featuremask._pick_index）
+                    if bands.get("swir") is None:
+                        index = "ndwi"
+                if index == "ndvi":
+                    need = (bands.get("red"), bands.get("nir"))
+                else:  # ndwi / mndwi
+                    second = bands.get("swir") if index == "mndwi" else bands.get("nir")
+                    need = (bands.get("green"), second)
+                if any(b is None for b in need):
+                    return None
+                a0, a1 = ds.read(list(need)).astype("float32")
+                nodata = ds.nodata
+                transform = ds.transform
+                crs = ds.crs
+            if nodata is not None:
+                a0 = np.where(a0 == nodata, np.nan, a0)
+                a1 = np.where(a1 == nodata, np.nan, a1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                if index == "ndvi":
+                    idx = (a1 - a0) / (a1 + a0)  # (NIR-R)/(NIR+R)
+                else:
+                    idx = (a0 - a1) / (a0 + a1)  # (G-SWIR/NIR)/(G+SWIR/NIR)
+            valid = idx[np.isfinite(idx)]
+            if valid.size == 0:
+                return None
+            p2, p98 = np.percentile(valid, [2, 98])
+            if not (np.isfinite(p98 - p2)) or p98 - p2 < 1e-9:
+                return None
+            stretched = np.clip((idx - p2) / (p98 - p2), 0, 1)
+            u8 = np.nan_to_num(stretched, nan=0.0)
+            u8 = (u8 * 255).astype("uint8")
+            rgb = np.stack([u8, u8, u8], axis=0)  # 灰阶复制为 RGB（与 RGB 渲染同通道）
+            idx_rgb = os.path.join(td, "index_rgb.tif")
+            with rasterio.open(
+                idx_rgb, "w", driver="GTiff", height=u8.shape[0], width=u8.shape[1],
+                count=3, dtype="uint8", transform=transform, crs=crs,
+            ) as wdst:
+                wdst.write(rgb)
+            return render_overlay_polygon(idx_rgb, polygons_4326, max_dim=max_dim)
+    except Exception:
+        return None

@@ -266,6 +266,18 @@ VECTOR_REFINE_CACHE_TTL = int(os.environ.get("VECTOR_REFINE_CACHE_TTL", "3600"))
 # 前端确认弹窗/节点的 影像+红面叠加 预览图边长（orig_render/refined_render 单独渲染，
 # 区别于 VLM 输入用的 MAX_RENDER_SIDE=2048，控制响应体积；越大越清晰但 base64 越大）
 VECTOR_REFINE_PREVIEW_SIDE = int(os.environ.get("VECTOR_REFINE_PREVIEW_SIDE", "1024"))
+# 勾画几何拓扑净化阈值（_component_geojson 单一出口 + 勾画循环收尾统一应用）：
+# 面积小于 min_area_deg2 的碎斑丢弃；面积/最小外接矩形比低于 max_sliver_ratio 的尖刺丢弃。
+VECTOR_CLEAN_MIN_AREA_DEG2 = float(os.environ.get("VECTOR_CLEAN_MIN_AREA_DEG2", "1e-9"))
+VECTOR_CLEAN_MAX_SLIVER_RATIO = float(os.environ.get("VECTOR_CLEAN_MAX_SLIVER_RATIO", "0.02"))
+# === Q2 独立 VLM 勾画合规判定（outline_judge，视觉判、Lead 决定，Q2 方案）===
+# 勾画面（精修后、建任务前）跑一次 VLM 判定 verdict∈{conform,miss_target,overdraw,empty}；
+# miss/overdraw/empty 在预算内自动带反馈重精修一次；仍不合格 → 人类确认门 + 降级 notice。
+# 任何失败/未启用 → degraded:true，调用方回退既有人类确认门（业务红线：降级须用户同意）。
+OUTLINE_JUDGE_ENABLED = os.environ.get("OUTLINE_JUDGE_ENABLED", "true").lower() == "true"
+OUTLINE_JUDGE_MODEL = os.environ.get("OUTLINE_JUDGE_MODEL", "")  # 空 → 回退 REVIEW_MODEL→LLM_VISION_MODEL
+OUTLINE_JUDGE_MAX_SIDE = int(os.environ.get("OUTLINE_JUDGE_MAX_SIDE", "1024"))
+OUTLINE_JUDGE_MAX_RETRY = int(os.environ.get("OUTLINE_JUDGE_MAX_RETRY", "1"))
 
 # === Lead Agent 双循环编排（plan §8：计划循环 + 执行循环）===
 # Lead 编排专用模型（计划描述/统一回复生成）；未设时回退 LLM_MODEL
@@ -319,6 +331,14 @@ WORKFLOW_TASK_WAIT_TIMEOUT = int(os.environ.get("WORKFLOW_TASK_WAIT_TIMEOUT", "6
 # review 节点轮询间隔（秒）：2s 起指数退避，至 WORKFLOW_TASK_POLL_INTERVAL_MAX 封顶
 WORKFLOW_TASK_POLL_INTERVAL_MIN = int(os.environ.get("WORKFLOW_TASK_POLL_INTERVAL_MIN", "2"))
 WORKFLOW_TASK_POLL_INTERVAL_MAX = int(os.environ.get("WORKFLOW_TASK_POLL_INTERVAL_MAX", "10"))
+# === decision 节点级 Lead 决策门（问题 3，§12.7）===
+# 总开关：false 时所有 decision 节点不再调 Lead，直接继续（等价旧顺序执行）
+WORKFLOW_LEAD_GATE_ENABLED = os.environ.get(
+    "WORKFLOW_LEAD_GATE_ENABLED", "true").lower() in ("1", "true", "yes")
+# workflow 级回退预算：整条流水线允许的总循环次数（防死循环）；超预算 → 强制 abort
+WORKFLOW_LEAD_GATE_MAX_LOOPS = int(os.environ.get("WORKFLOW_LEAD_GATE_MAX_LOOPS", "3"))
+# decision 门专用编排模型（Lea 读节点结果做继续/回退决策）；缺省回退 LEAD_MODEL→LLM_MODEL
+WORKFLOW_LEAD_GATE_MODEL = os.environ.get("WORKFLOW_LEAD_GATE_MODEL", "") or None
 
 # === planner Agent：参数规划 + 算法执行（plan §9，阶段五）===
 # 总开关：false 时 planner 不注册进 AGENTS（Lead 无法委派，走旧链路）

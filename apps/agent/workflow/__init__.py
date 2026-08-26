@@ -2,9 +2,12 @@
 
 - **WORKFLOWS 注册表**（与 AGENTS/TOOLS 同模式）：`register_workflow` /
   `get_workflow` / `workflow_catalog()`（prompt 注入）；
-- **预注册 1 条通用多态流水线** `algorithm_pipeline`（8 节点，11 模块通用：
-  parse → confirm_params → refine → confirm_refine → plan → execute → review →
-  report）；旧单模块 `leg_occupy_land_pipeline` 经 `_DEPRECATED_WORKFLOW_MAP`
+- **预注册 1 条通用多态流水线** `algorithm_pipeline`（12 节点，11 模块通用：
+  parse → gate_parse → confirm_params → refine → gate_refine → confirm_refine →
+  plan → gate_plan → execute → review → gate_review → report）；其中 4 个
+  `decision` 决策门（gate_parse/gate_refine/gate_plan/gate_review）由 Lead 读
+  上一节点结果决定继续/回退/转用户——「节点级 Lead 决策」机制（问题 3）；
+  旧单模块 `leg_occupy_land_pipeline` 经 `_DEPRECATED_WORKFLOW_MAP`
   映射兼容旧 run_id（新请求不再产生旧 id）；
 - **分层合规**（方案 §2）：本包可调 `tools/`、`util/`、`apps/foundation/`、
   agents 注册表（get_agent）；执行引擎放 `workflow/` 而非 `tools/`（runtime 需调
@@ -63,11 +66,12 @@ def workflow_catalog() -> list:
 
 
 def register_default_workflows():
-    """预注册一条通用多态流水线 algorithm_pipeline（11 模块通用，8 节点）。
+    """预注册一条通用多态流水线 algorithm_pipeline（11 模块通用，12 节点）。
 
-    顺序：参数提取 → 参数确认★ → VLM 参照面精修 → 精修面确认★ → planner 路由参数
-    → 算法执行 → 结果审核 → 生成报告。★=经 Lead 弹窗向用户确认后才继续
-    （确认纪律，用户已确认）。
+    顺序：参数提取 → [gate_parse] → 参数确认★ → VLM 参照面精修 → [gate_refine] →
+    精修面确认★ → planner 路由参数 → [gate_plan] → 算法执行 → 结果审核 →
+    [gate_review] → 生成报告。★=经 Lead 弹窗向用户确认后才继续（确认纪律）；
+    [gate_*]=Lead 决策门（节点级决策，可回退 predecessor 重跑）。
 
     - 模块：主要由 llm_param（param）锁定；planner 只做**路由参数**（algo/min_polygon/
       波段等白名单）+ parse 未产出模块时缺省选模块（execute module_fallback 兜底）；
@@ -104,6 +108,14 @@ def register_default_workflows():
                  "message": {"var": "inputs.requirement"},
                  "module": {"var": "inputs.module"},
              }},
+            # 1.5) 参数提取决策门★：Lead 读 parse 结果（模块/参数/降级），决定继续、
+            #     回退 parse（带 feedback 改参）或转用户确认（§12.6 节点级决策）。
+            {"id": "gate_parse", "type": "decision",
+             "label": "Lead 决策：参数提取",
+             "after": "parse",
+             "targets": ["parse"],
+             "max_retry": 2,
+             "questions": ["参数模块/参数是否可信？低置信度或缺必填 → 回退 parse 重新提取"]},
             # 2) 参数确认★：模块 + 参数摘要经 Lead 弹窗（on_reject=degrade；
             #    重新提取→feedback 降级继续）。
             {"id": "confirm_params", "type": "confirm",
@@ -128,6 +140,15 @@ def register_default_workflows():
                  "area_name": {"var": "parse.params.area_name"},
                  "intent_text": {"var": "inputs.requirement"},
              }},
+            # 3.5) 精修决策门★：Lead 读 refine（降级/空产出/from-scratch 存疑），决定
+            #     回退 refine（带「补勾画什么」feedback，服务无参照从零勾画）或接受继续。
+            {"id": "gate_refine", "type": "decision",
+             "label": "Lead 决策：参照面精修",
+             "after": "refine",
+             "targets": ["refine"],
+             "max_retry": 2,
+             "if": "inputs.refine_enabled",
+             "questions": ["精修/勾画是否可接受？降级或空产出存疑 → 回退 refine 补充勾画说明"]},
             # 4) 精修面确认★：content_source=refine 取 orig/refined_render 预览图 +
             #    面数/置信度，Lead 弹窗并排对比；拒绝带补充指令 → 有界重跑 refine
             #    （retry_max=2）再确认；无精修结果则跳过确认不阻塞。
@@ -154,6 +175,14 @@ def register_default_workflows():
                  # 已确认精修区域（仅 approved 面；拒绝/降级为 None）
                  "refine_result": {"var": "confirm_refine"},
              }},
+            # 5.5) 规划决策门★：Lead 读 plan（模型/参数/降级），决定继续、回退 plan
+            #     或转用户；规划降级（如跳过）时补拍板。
+            {"id": "gate_plan", "type": "decision",
+             "label": "Lead 决策：影像参数规划",
+             "after": "plan",
+             "targets": ["plan"],
+             "max_retry": 2,
+             "questions": ["规划参数/降级可信？低置信或无规划 → 回退 plan 重启规划"]},
             # 6) 算法执行：LLM 参数 + 规划值合并（规划优先）→ 建任务入队；
             #    模块 = parse.module（parse 已锁则绝不变更）；parse 无模块 → plan.module
             #    （planner 缺省选择）兜底；refine_vector 仅 confirm_refine approved 注入。
@@ -173,6 +202,14 @@ def register_default_workflows():
              "label": "结果审核",
              "task_id_ref": "execute.task_id",
              "auto_rerun": True},
+            # 7.5) 审核决策门★：Lead 读 review 结论（未达标/失败），决定回退 execute
+            #     （改参重跑）或接受转 report；叠加在 auto_rerun 之上的智能判断。
+            {"id": "gate_review", "type": "decision",
+             "label": "Lead 决策：结果审核",
+             "after": "review",
+             "targets": ["execute"],
+             "max_retry": 2,
+             "questions": ["审核未达标时是否回退 execute 改参重跑？"]},
             # 8) 生成报告：审核终态门控（REVIEWED / 无 review_data 的 SUCCESS）→
             #    同步幂等生成（复用 run_task_report_impl）。
             {"id": "report", "type": "report",

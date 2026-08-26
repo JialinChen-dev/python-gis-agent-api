@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 _KB_CACHE_SECONDS = 300
 _CHUNK_MAX_CHARS = 800
 _EMBED_BATCH = 10
+# embedding 批并发：docs 多份 md 切块后 batch 常达几十批，串行外呼每批 2-4s → 数十秒
+# 卡住普通对话(撞 kb 意图)。小并发把构建压缩到秒级；任一 batch 失败仍整体降级关键词，
+# 不改动降级语义。设为 1 可回退串行行为。
+_EMBED_WORKERS = 4
 _HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*$")
 
 
@@ -45,40 +49,61 @@ def embedding_endpoint() -> str:
     return f"{base}/v1/embeddings"
 
 
+def _embed_batch(batch, headers):
+    """嵌入单个 batch（≤ _EMBED_BATCH 条），返回该批向量列表；失败抛 EmbeddingUnavailable。"""
+    try:
+        resp = requests.post(
+            embedding_endpoint(),
+            json={"model": settings.LLM_EMBEDDING_MODEL, "input": batch},
+            headers=headers,
+            timeout=settings.LLM_TIMEOUT,
+            # 直连 embedding API，不走系统代理（同 llm_client，见该处注释）
+            proxies={"http": None, "https": None},
+        )
+    except requests.RequestException as exc:
+        raise EmbeddingUnavailable(f"embedding 请求失败：{exc}")
+    if resp.status_code >= 400:
+        raise EmbeddingUnavailable(
+            f"embedding 接口返回 {resp.status_code}：{resp.text[:200]}"
+        )
+    data = resp.json()
+    items = data.get("data") or []
+    if len(items) != len(batch):
+        raise EmbeddingUnavailable("embedding 响应条数与请求不匹配")
+    out = []
+    for item in items:
+        vec = item.get("embedding")
+        if not vec:
+            raise EmbeddingUnavailable("embedding 响应缺少向量")
+        out.append([float(x) for x in vec])
+    return out
+
+
 def embed_texts(texts):
-    """批量调用 embeddings API，返回 numpy [N, D] 矩阵。失败抛 EmbeddingUnavailable。"""
+    """批量调用 embeddings API，返回 numpy [N, D] 矩阵；任一 batch 失败抛 EmbeddingUnavailable。
+
+    batch 之间**小并发**（_EMBED_WORKERS）加速：docs 切块后 batch 常达几十批，串行外呼
+    单次构建可到数十秒（实测 ~76s），是普通对话撞 kb 意图响应卡住的主因；并发压到秒级。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     headers = {"Content-Type": "application/json"}
     api_key = getattr(settings, "LLM_EMBEDDING_API_KEY", "") or settings.LLM_API_KEY
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    batches = [texts[i:i + _EMBED_BATCH] for i in range(0, len(texts), _EMBED_BATCH)]
+    if not batches:
+        return np.asarray([], dtype=np.float64)
+
+    workers = min(len(batches), max(1, int(getattr(settings, "RAG_EMBED_WORKERS", _EMBED_WORKERS))))
     vectors = []
-    for i in range(0, len(texts), _EMBED_BATCH):
-        batch = texts[i:i + _EMBED_BATCH]
-        try:
-            resp = requests.post(
-                embedding_endpoint(),
-                json={"model": settings.LLM_EMBEDDING_MODEL, "input": batch},
-                headers=headers,
-                timeout=settings.LLM_TIMEOUT,
-                # 直连 embedding API，不走系统代理（同 llm_client，见该处注释）
-                proxies={"http": None, "https": None},
-            )
-        except requests.RequestException as exc:
-            raise EmbeddingUnavailable(f"embedding 请求失败：{exc}")
-        if resp.status_code >= 400:
-            raise EmbeddingUnavailable(
-                f"embedding 接口返回 {resp.status_code}：{resp.text[:200]}"
-            )
-        data = resp.json()
-        items = data.get("data") or []
-        if len(items) != len(batch):
-            raise EmbeddingUnavailable("embedding 响应条数与请求不匹配")
-        for item in items:
-            vec = item.get("embedding")
-            if not vec:
-                raise EmbeddingUnavailable("embedding 响应缺少向量")
-            vectors.append([float(x) for x in vec])
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for vs in ex.map(lambda b: _embed_batch(b, headers), batches):
+                vectors.extend(vs)
+    except EmbeddingUnavailable:
+        raise
     return np.asarray(vectors, dtype=np.float64)
 
 

@@ -336,6 +336,42 @@ def _converge_user_prompt(round_no, perception) -> str:
     )
 
 
+# ---------------- Lead 节点决策门提示词（workflow decision 节点）----------------
+def _lead_gate_system_prompt(node_label, targets) -> str:
+    """Lead 决策门 system prompt：根据某节点完成情况决定 continue/retry/user/abort。
+
+    Lead 只读纯文本结果摘要做决策（与收敛判定同 token 策略，几百 token）。
+    """
+    target_list = "\n".join(f"- {t}" for t in targets) or "（无可回退节点）"
+    return (
+        "你是遥感影像处理平台工作流的节点控制器（Lead）。某个流程节点刚执行完成，"
+        "你收到该节点的**结果摘要**，需要决定后续走向。\n\n"
+        f"本节点：{node_label}\n"
+        f"可回退重跑的节点候选：\n{target_list}\n\n"
+        "输出严格 JSON，四个动作之一：\n"
+        '{"action": "continue", "reason": "<一句话理由>"}\n'
+        '{"action": "retry", "target": "<回退节点id>", "feedback": "<给该节点下轮执行的补充指令>", "reason": "<一句话理由>"}\n'
+        '{"action": "user", "question": "<转给用户确认的问题>", "options": ["<选项>", ...], "reason": "<一句话理由>"}\n'
+        '{"action": "abort", "reason": "<一句话理由>"}\n\n'
+        "规则：\n"
+        "1. 结果正常（未降级、无异常、产出符合预期）→ continue，不无谓迭代；\n"
+        "2. 结果降级/空产出/低于预期，且回退重跑有实质改进空间 → retry（target 必须是候选之一，"
+        "feedback 具体说明要改什么）；\n"
+        "3. 拿不准、需要用户拍板（如目标不明确、需补充信息）→ user；\n"
+        "4. 重跑已无意义、需要停止整体或转人工 → abort；\n"
+        "5. **不要过度迭代**：除非有明显错误或改进空间，优先 continue；宁少迭代勿空转烧钱。\n"
+        "只输出 JSON。"
+    )
+
+
+def _lead_gate_user_prompt(node_label, summary_text, retry_budget_left) -> str:
+    return (
+        f"节点「{node_label}」结果摘要：\n{summary_text}\n\n"
+        f"本节点剩余可回退重跑预算：{retry_budget_left} 次。\n"
+        "请输出 JSON 决策。"
+    )
+
+
 __all__ = [
     "_SAFETY_RULES", "_kb_prompt", "_direct_prompt", "_search_placeholder",
     "_workflow_system_prompt",
@@ -343,4 +379,5 @@ __all__ = [
     "_lead_decide_system_prompt", "_lead_decide_user_prompt",
     "_lead_unified_reply_prompt", "_param_audit_system_prompt",
     "_param_audit_user_prompt", "_converge_system_prompt", "_converge_user_prompt",
+    "_lead_gate_system_prompt", "_lead_gate_user_prompt",
 ]

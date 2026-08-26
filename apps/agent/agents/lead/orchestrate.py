@@ -36,6 +36,8 @@ from .prompts import (
     _param_audit_user_prompt,
     _converge_system_prompt,
     _converge_user_prompt,
+    _lead_gate_system_prompt,
+    _lead_gate_user_prompt,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,11 +67,15 @@ def _orchestrator_model():
         or getattr(settings, "LLM_MODEL", None)
 
 
-def _orchestrator_chat(messages, cancel_check=None):
-    """用 Lead 编排模型发一条无工具 LLM 调用，返回 content 或 None。"""
+def _orchestrator_chat(messages, cancel_check=None, model=None):
+    """用 Lead 编排模型发一条无工具 LLM 调用，返回 content 或 None。
+
+    model：可显式覆盖（如 WORKFLOW_LEAD_GATE_MODEL 指定决策门专用模型）；
+    缺省取 _orchestrator_model()。
+    """
     from apps.agent.util.llm_client import LlmError
 
-    model = _orchestrator_model()
+    model = model or _orchestrator_model()
     try:
         msg = chat_completion(
             messages, model=model, tools=None, tool_choice=None,
@@ -269,7 +275,8 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
 # 的 kwargs → TypeError → 委派整体 ok:false。白名单过滤未知字段（不误伤既有流程）。
 _AGENT_KW_WHITELIST = {
     # vlm_vector.run(*, module, tif_path, ref_gdf_4326, intent_text, max_steps, ...)
-    "vlm_vector": {"module", "tif_path", "ref_gdf_4326", "intent_text", "max_steps"},
+    "vlm_vector": {"module", "tif_path", "ref_gdf_4326", "intent_text",
+                   "outline_instruction", "max_steps"},
     # planner.run(*, instruction, module, params, tif_path, conversation_id, intent_text,
     #             refine_result, ...)  —— refine_result=confirm_refine 已确认输出（区域信号）
     "planner": {"instruction", "module", "params", "tif_path", "conversation_id",
@@ -358,8 +365,18 @@ def _resolve_agent_inputs(agent_name, inputs, ctx):
                 or ctx.get("message")
                 or (kw.get("params") or {}).get("_intent")
             )
-    if agent_name == "vlm_vector" and "ref_gdf_4326" not in kw:
-        kw["ref_gdf_4326"] = _resolve_ref_gdf(module, kw, ctx)
+    if agent_name == "vlm_vector":
+        if "ref_gdf_4326" not in kw:
+            kw["ref_gdf_4326"] = _resolve_ref_gdf(module, kw, ctx)
+        # 问题 1：确保用户意图/勾画目标到达 vlm_vector（计划委派、todo、SSE 三路统一）。
+        # 缺省回退 ctx 的 message/intent_text（planner 已回填、vlm 原本缺失）。
+        if "intent_text" not in kw:
+            kw["intent_text"] = ctx.get("intent_text") or ctx.get("message")
+        # 确定性注入「要勾画什么」（outlines.outline_instruction）：Lead 告知 vlm 无参照
+        # 时从零勾画的目标，零额外 LLM 轮次（提示词注入，不直接对话）。
+        if "outline_instruction" not in kw:
+            from apps.foundation.geo.outlines import outline_instruction
+            kw["outline_instruction"] = outline_instruction(module, kw.get("intent_text"))
 
     # ---- 白名单过滤：未知字段不直接透传（防 run() TypeError），区域语义并入 intent_text ----
     whitelist = _AGENT_KW_WHITELIST.get(agent_name)
@@ -494,8 +511,30 @@ def delegate_to_agent_executor(args, ctx):
         # 否则 vlm_vector 从零勾画的区域永远到不了算法（缺参照面 / 缺 province）。
         if agent_name == "vlm_vector" and isinstance(result, dict) and result.get("refined_polygons"):
             trace_entry["refined_polygons"] = result["refined_polygons"]
+        # Q2 独立 VLM 合规判定结果随 trace 下行：Lead 把判定结论透传给前端/执行层。
+        # 判不可用（degraded）或有 miss/overdraw/empty（重精修后仍不合格）→ 追加 notice，
+        # 与「降级必须用户同意」红线一致，让下游知道勾画面需人工复核。
+        if agent_name == "vlm_vector" and isinstance(result, dict) and result.get("conformance"):
+            conformance = result["conformance"]
+            trace_entry["conformance"] = conformance
+            verdict = conformance.get("verdict")
+            if conformance.get("degraded") or verdict in ("miss_target", "overdraw", "empty"):
+                reason = conformance.get("reason") or conformance.get("error") or f"勾画面判定：{verdict}"
+                ctx.setdefault("degradations", []).append({
+                    "agent": "vlm_vector",
+                    "task": task,
+                    "reason": f"勾画面合规判定：{reason}"[:300],
+                    "impact": "勾画面未经合规判定通过，需人类确认门人工复核",
+                })
         if agent_name == "planner" and isinstance(result, dict) and result.get("plan_params"):
             trace_entry["plan_params"] = result["plan_params"]
+        # 参数提取结果（llm_param 委派步骤）：把提取出的模块与参数回写 trace，
+        # 供前端执行循环卡片展示「agent 参数提取结果」（否则仅 summary=完成 缺参数）
+        if agent_name == "llm_param" and isinstance(result, dict):
+            if result.get("module"):
+                trace_entry["module"] = result.get("module")
+            if result.get("params"):
+                trace_entry["params"] = result.get("params")
         if isinstance(result, dict) and (result.get("degraded") or result.get("skipped")):
             ctx.setdefault("degradations", []).append({
                 "agent": agent_name,
@@ -835,6 +874,38 @@ def _parse_json_dict(raw):
     return None
 
 
+# ================= Lead 节点决策门（workflow decision 节点）=================
+def run_lead_gate(node_label, summary_text, *, targets=None, retry_budget_left=0,
+                  cancel_check=None):
+    """Lead 读节点结果摘要 → 决策门 {action, target?, feedback?, question?, options?, reason?}。
+
+    - 失败/非法响应 → 降级默认 `{"action": "continue", "reason": "Lead 决策不可用"}`（不因人
+      机门失效阻断流水线）；
+    - LlmCancelled 上抛（交给 workflow 取消语义）。
+    """
+    from apps.agent.util.llm_client import LlmError
+
+    targets = list(targets or [])
+    system_prompt = _lead_gate_system_prompt(node_label, targets)
+    user_prompt = _lead_gate_user_prompt(node_label, summary_text or "（无摘要）",
+                                         max(0, retry_budget_left))
+    gate_model = getattr(settings, "WORKFLOW_LEAD_GATE_MODEL", None)
+    try:
+        raw = _orchestrator_chat(
+            [{"role": "system", "content": system_prompt},
+             {"role": "user", "content": user_prompt}],
+            cancel_check=cancel_check, model=gate_model,
+        )
+    except LlmError as exc:
+        logger.warning("Lead 节点决策调用失败，降级 continue: %s", exc)
+        return {"action": "continue", "reason": f"Lead 决策不可用：{exc}"}
+    data = _parse_json_dict(raw)
+    if not data or not isinstance(data.get("action"), str):
+        logger.warning("Lead 节点决策解析失败，降级 continue")
+        return {"action": "continue", "reason": "Lead 决策不可用"}
+    return data
+
+
 # ================= §12.6 主循环 =================
 def run_main_loop(message, module, params, tif_path, conversation_id, *,
                   event_sink=None, confirm_factory=None, cancel_check=None,
@@ -947,7 +1018,9 @@ def _build_todo(round_no, module, params, tif_path, message=None):
         if get_agent("vlm_vector") is not None:
             todo.append({
                 "agent": "vlm_vector", "task": "参照矢量面精修",
-                "inputs": {"module": module},
+                # 问题 1：把用户原始需求传给 vlm_vector（经 _resolve_agent_inputs 会再
+                # 回填 intent + 注入 outline_instruction，告知无参照时从零勾画什么）
+                "inputs": {"module": module, "intent_text": message},
             })
     return todo[:getattr(settings, "AGENT_DELEGATE_MAX_ROUNDS", 3)]
 
@@ -1177,7 +1250,7 @@ __all__ = [
     "generate_plan", "lead_decide", "delegate_to_agent_executor",
     "execute_plan", "_run_parallel_delegation", "generate_unified_reply",
     "param_gate", "run_main_loop", "_resolve_ref_gdf", "_SUB_AGENT_NAMES",
-    "_parse_decision_response",
+    "_parse_decision_response", "run_lead_gate",
     "start_workflow_executor", "query_workflow_executor", "resume_workflow_executor",
     "list_workflow_ids",
 ]

@@ -10,7 +10,7 @@
 注册表基础设施。分层依赖规则：`tools/` 禁止反向依赖 `agents/`。
 
 工具实例的构造与注册由各 agent 子包完成（`agents/llm_param/__init__.py` 注册
-6 个 param 工具、`agents/vlm_vector/__init__.py` 注册 5 个 vector 工具），
+6 个 param 工具、`agents/vlm_vector/__init__.py` 注册 7 个 vector 工具），
 本包不主动 import 子工具模块，避免装配顺序耦合。
 """
 from .base import Tool

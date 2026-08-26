@@ -1,8 +1,12 @@
-"""参照矢量面精修 Skill（vlm_vector agent，自包含单元，策划阶段一 A3）。
+"""VLM 第一原则主观勾画 Skill（vlm_vector agent，自包含单元，策划阶段一 A3）。
 
-输入：module + TIF 路径 + 4326 参照面 GDF + 用户意图；输出：精修面 GeoJSON
-（refined_polygons）+ 原面/精修面叠加预览图（orig_render/refined_render）+ confidence/
-actions/degraded/reason。全配置化（VECTOR_REFINE_*、VECTOR_REFINE_MODEL），熔断红线#2。
+输入：module + TIF 路径 + 用户意图（ref_gdf_4326 参照面**仅保留参数、不作为勾画起点**）；
+输出：勾画面 GeoJSON（refined_polygons）+ 影像/勾画面叠加预览图（orig_render/refined_render）+
+confidence/actions/degraded/reason。全配置化（VECTOR_REFINE_*、OUTLINE_*），熔断红线#2。
+
+勾画意图（用户需求 Q1）：**不依赖原始矢量面**——VLM 基于影像做第一原则主观判断，
+调用 scan_features/add_vector 从零勾画目标区域，delete/modify 修整自勾画面，finalize 提交。
+PostGIS 既有参照面不再作为「需保留/修正」的参照进提示词或初始叠画。
 
 精修模型用 VECTOR_REFINE_MODEL（默认 qwen3-vl-plus，比预检的 qwen3-vl-flash 更适合
 看图 + 多轮工具推理）。**强制工具**：tool_choice=VECTOR_REFINE_FORCE_TOOL_CHOICE
@@ -183,22 +187,22 @@ def _vector_result(orig_geojson, refined_geojson, steps, actions, *, degraded=Fa
 class VlmVectorAgent(BaseAgent):
     name = "vlm_vector"
     description = "VLM 参照矢量面精修"
-    tool_names = ("get_extent", "view_region", "add_vector", "delete_vector", "modify_vector",
-                  "finalize_polygon")
+    tool_names = ("get_extent", "view_region", "visualize_polygon", "scan_features",
+                  "add_vector", "delete_vector", "modify_vector", "finalize_polygon")
 
     @property
     def model(self):
         return getattr(settings, "VECTOR_REFINE_MODEL", "qwen3-vl-plus")
 
-    def run(self, *, module, tif_path, ref_gdf_4326, intent_text, max_steps=None,
-            cancel_check=None, confirm_handler=None):
-        """VLM 主导的参照矢量面精修（或空参照面从零勾画）。返回 dict；失败 → 降级返回。
+    def run(self, *, module, tif_path, ref_gdf_4326, intent_text, outline_instruction=None,
+            max_steps=None, cancel_check=None, confirm_handler=None, judge_retries_left=None):
+        """VLM 主导的**第一原则主观勾画**（不再以原始矢量面为参照）。返回 dict；失败 → 降级返回。
 
-        ref_gdf_4326：EPSG:4326 GeoDataFrame（参照面）。结果 `refined_polygons` 为
-        GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写 params.refine_vector）。
-        **空参照面（None/空 GDF）不再提前降级**：进入 VLM 工具循环**从零勾画**——VLM 基于
-        影像用 add_vector 逐个勾画目标区域，finalize 提交；勾画成功返回该面集，未产出任何
-        区域 → 降级"从零勾画失败"（不阻断主链路）。
+        ref_gdf_4326：EPSG:4326 GeoDataFrame（PostGIS 参照面，**仅作保留参数、不计入勾画起点**）。
+        结果 `refined_polygons` 为 GeoJSON FeatureCollection 字符串（供前端展示与任务级覆写
+        params.refine_vector）。VLM 直接基于影像做第一原则主观判断，调用 scan_features/add_vector
+        勾画目标区域（面集从零开始）、delete/modify 修整自勾画面，finalize 提交；未产出任何区域
+        → 降级"从零勾画失败"（不阻断主链路）。
         cancel_check：可选取消回调（用户点击「停止」），每轮 VLM 调用前/中检查，
         命中抛 LlmCancelled（不被熔断吞掉，由上层转为 cancelled 响应）。
         confirm_handler（plan §8.4）：可选回调 `(question, options) -> {ok, feedback}`，
@@ -213,19 +217,23 @@ class VlmVectorAgent(BaseAgent):
         desc = meta.get("desc", "")
         phase_type = "dual" if meta.get("min_files", 1) >= 2 else "single"
 
-        props = [None] * len(ref_gdf_4326) if ref_gdf_4326 is not None else []
-        polys = list(ref_gdf_4326.geometry) if ref_gdf_4326 is not None else []
+        # 用户需求（vlm 勾画意图变更，Q1）：**不再以原始矢量面作为参照** —— VLM 直接基于
+        # 影像做第一原则主观判断，调用 scan_features/add_vector 勾画目标区域，忽略传入的
+        # `ref_gdf_4326` 参照面（PostGIS 既有矢量仅作下游 refine_vector 候选，不作为勾画起点
+        # 或「需保留/修正」的参照）。故 poly 面集一律从零开始，提示词亦按空面集从零勾画引导。
+        props = []
+        polys = []
         orig_geojson = _polygons_geojson(polys, props)
         orig_polys = list(polys)  # 原面集快照：add/remove 只改列表成员，浅拷贝即可
-        # 空参照面不提前降级：进入 VLM 工具循环**从零勾画**（用户需求：vlm 根据视觉
-        # 矢量勾画目标区域，如"永定河"）。add_vector 用 bbox+像素检测生成几何，
-        # 从零勾画在机制上可行；勾画结果的降级判定统一在循环后处理。
-        from_scratch = not polys
+        from_scratch = True
 
         cache_ttl = _cfg("VECTOR_REFINE_CACHE_TTL", 3600)
         if cache_ttl > 0:
-            # 缓存 key 需基于面集几何摘要（原面 GeoJSON 字符串），不能传 int
-            cached = _cache_get(_cache_key(tif_path, module, orig_geojson))
+            # 勾画意图改变后（Q1 第一原则主观勾画）原面目为恒空，缓存区分度丢失，
+            # 故把 outline_instruction + intent_text 一并纳入 key，避免同一影像/模块下
+            # 不同勾画意图（如「只勾主渠」vs「勾全部水体」）误命中陈旧缓存。
+            coarse = f"{orig_geojson}|{outline_instruction or ''}|{intent_text or ''}"
+            cached = _cache_get(_cache_key(tif_path, module, coarse))
             if cached:
                 # 缓存只存 polygon 结果；预览图返回前现渲染，避免缓存带过期图/大 base64
                 cached = dict(cached)
@@ -299,6 +307,28 @@ class VlmVectorAgent(BaseAgent):
                 state["actions"].append({"action": name, "args": args, "result": result})
                 messages.append(self._assistant(tc))
                 messages.append(self._tool_result(tc, json.dumps(result, ensure_ascii=False)))
+            # visualize_polygon 的局部放大图：工具把 data_url 暂存 state.pending_visual，
+            # 在 tool_result 之后追加一条**独立 user 图消息**注入（tool 消息内嵌图各 provider
+            # 支持不一，独立 user 消息与初始 user image_url 同源，跨 provider 稳）。
+            pending = state.pop("pending_visual", None)
+            if pending is not None:
+                # 局部放大视图的判误检/收紧引导：模块感知（issue 2）——水体/耕地/林地等
+                # 各自目标与常见误检不同，由知识卡 screening_text 生成；不再写死「河谷/山坡/水面」。
+                from apps.foundation.geo.outlines import screening_text
+
+                caption = (
+                    f"这是 bbox={pending['bbox']} 的局部放大视图（overlap 当前面 "
+                    f"{pending['n_overlap']} 个，红面为当前面集）。\n{screening_text(module)}"
+                    "\n不要回显或猜测坐标，坐标由本机维护。"
+                )
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": caption},
+                        {"type": "image_url",
+                         "image_url": {"url": pending["data_url"]}},
+                    ],
+                })
             return False
 
         def on_no_tool_calls(msg, messages, step):
@@ -327,8 +357,9 @@ class VlmVectorAgent(BaseAgent):
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": _vector_user_prompt(module, label, intent_text,
-                                                                      len(polys), phase_type)},
+                        {"type": "text", "text": _vector_user_prompt(
+                            module, label, intent_text, len(polys), phase_type,
+                            outline_instruction=outline_instruction)},
                         {
                             "type": "image_url",
                             "image_url": {"url": f"data:image/jpeg;base64,{base64.b64encode(thumb).decode()}"},
@@ -348,6 +379,20 @@ class VlmVectorAgent(BaseAgent):
                 confirm_handler=confirm_handler,
             )
 
+            # 收尾拓扑净化：吞掉勾画循环 in-memory 编辑残留（自相交/碎斑/尖刺），
+            # 平行属性列表 props 按保留索引同步裁剪（保持与 polys 同序）。
+            if polys:
+                from apps.foundation.geo.geometry_clean import purify_polys
+
+                polys, kept_indices = purify_polys(
+                    polys,
+                    min_area_deg2=getattr(settings, "VECTOR_CLEAN_MIN_AREA_DEG2", 1e-9),
+                    max_sliver_ratio=getattr(settings, "VECTOR_CLEAN_MAX_SLIVER_RATIO", 0.02),
+                )
+                if kept_indices:
+                    props = [props[i] for i in sorted(kept_indices)]
+                    while len(props) < len(polys):
+                        props.append(None)
             refined_geojson = _polygons_geojson(polys, props)
             # 前端决策预览图：原面/精修面各渲染一张 1024px 影像+红面叠加图（本地渲染，非付费推理）
             orig_render = _render_preview_dataurl(tif_path, orig_polys)
@@ -360,17 +405,29 @@ class VlmVectorAgent(BaseAgent):
                                       reason="从零勾画失败：VLM 未勾画出任何目标区域（请人工标注或更换影像）",
                                       orig_render=orig_render, refined_render=refined_render)
             if not state["finalized"]:
-                # 未显式调 finalize：分两种情况——
-                #  a) 从零勾画已有产出（add_vector 添加了面）→ 勾画成功，仅收敛方式未走 finalize；
-                #     仍视为成功（置信度按工具结果判定），非降级。
-                #  b) 常规精修（已有参照面）→ 维持原降级语义「未提交 finalize 兜底，请人工确认」。
-                if not (from_scratch and polys):
-                    detail = f"（第{steps[0]}轮仍仅返回文本：{last_vlm_text[0]}）" if last_vlm_text[0] else ""
-                    return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=True,
-                                          reason=f"VLM 未提交 finalize_polygon，采用当前面集兜底（请人工确认）{detail}",
-                                          orig_render=orig_render, refined_render=refined_render)
+                # 未显式调 finalize：视为当前面集已收敛并自动提交，不再降级、不跳过确认。
+                # add/delete/modify 在循环中已实时作用于 `polys`，finalize 仅置位标志，
+                # 最终 `refined_polygons` 本就是当前面集——逐轮编辑不会因未 finalize 丢失。
+                # 根治「工具循环耗尽未提交 finalize → 直接降级且跳过 confirm 门」的伪故障：
+                # 部分 provider 不落 tool_choice 指定函数名，末轮强制 finalize（choose_tool_choice）
+                # 落空返回普通工具调用，既无 LlmError（不触发 auto 兜底）也无 finalize → finalized=False。
+                # 现统一视当前面集为最终提交，交由 confirm 门让用户批准/反馈重精修，
+                # 仅真正的 VLM 异常（except 熔断）与空产出（from_scratch）才降级。
+                state["actions"].append({
+                    "action": "finalize_polygon",
+                    "note": "工具循环耗尽自动提交当前面集（VLM 未显式调用 finalize）",
+                    "polygon_count": len(polys),
+                })
             result = _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"], degraded=False,
                                     orig_render=orig_render, refined_render=refined_render)
+            # Q2 独立 VLM 合规判定 + 预算内自动带反馈重精修一次（收尾，见 _auto_judge_retry）。
+            # 仅未降级且有渲染图时才判定；结果附 conformance，miss/overdraw/empty 触发一次重精修。
+            judge_budget = (getattr(settings, "OUTLINE_JUDGE_MAX_RETRY", 1)
+                            if judge_retries_left is None else judge_retries_left)
+            if not result.get("degraded"):
+                result = self._auto_judge_retry(
+                    module, tif_path, result, orig_geojson, intent_text,
+                    outline_instruction, cancel_check, judge_budget)
             # R2 §2.2 精修确认门：有 confirm_handler（执行循环委派路径）且未降级时，
             # Lead 带预览图询问用户精修面是否符合要求——approved 才让结果进入下行建任务。
             if confirm_handler is not None and not result.get("degraded"):
@@ -461,16 +518,92 @@ class VlmVectorAgent(BaseAgent):
                 module=module, tif_path=tif_path, ref_gdf_4326=start_gdf,
                 intent_text=f"{intent_text}\n用户补充要求：{feedback}",
                 cancel_check=cancel_check, confirm_handler=None,
+                judge_retries_left=0,  # 人类反馈重精修路径不再自动判定重试
             )
         return result
 
+    # ---------------- Q2 独立 VLM 合规判定 + 自动重精修 ----------------
+    def _judge_feedback(self, judge, verdict) -> str:
+        """把判定 verdict/issues 转成一条给 vlm_vector 重精修的反馈指令（中文）。"""
+        issues = (judge.get("issues") or [])[:2]
+        descs = "；".join(i.get("description") or "" for i in issues if i.get("description"))
+        extra = f"。判定说明：{descs}" if descs else ""
+        if verdict == "empty":
+            return (
+                f"系统自动判定：本次勾画未产出目标区域{extra}。请用 get_extent 了解整体范围，"
+                "再用 scan_features（bbox 缺省全幅，必要时分块）批量检测目标候选，确能识别时"
+                "勾出主要目标区域后 finalize；仍无法识别则 finalize 提交空面集。"
+            )
+        if verdict == "miss_target":
+            return (
+                f"系统自动判定漏勾/勾错目标{extra}。请补齐真正的目标区域（主体/主渠），"
+                "用 scan_features 批量补检或 add_vector 按需补上；避免只勾次要支流或杂碎斑块。"
+            )
+        if verdict == "overdraw":
+            return (
+                f"系统自动判定勾画过度（把岸/阴影/非目标包入）{extra}。请用 modify_vector "
+                "传更高 index_threshold（如 mndwi 收紧到 0.4）把边界收到目标边缘，"
+                "或 delete_vector 删除明显误包的杂面。"
+            )
+        return ""
 
-def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, max_steps=None,
-                  cancel_check=None, confirm_handler=None):
+    def _auto_judge_retry(self, module, tif_path, result, orig_geojson, intent_text,
+                          outline_instruction, cancel_check, retries_left):
+        """对勾画面跑一次独立 VLM 合规判定，预算内 miss/overdraw/empty 自动带反馈重精修。
+
+        视觉判据可信 → 附 `result["conformance"]`；判定不可用/图缺失 → 原样返回（走人类确认门）。
+        重精修用自身 run 递归（以外层面为参照起点注入反馈），预算递减防无限循环。
+        """
+        if retries_left <= 0:
+            return result
+        render = result.get("refined_render")
+        if not render:
+            return result
+        from apps.agent.util.outline_judge import judge_outline
+
+        try:
+            judge = judge_outline(
+                module=module, intent_text=intent_text,
+                outline_instruction=outline_instruction, image_url=render,
+                cancel_check=cancel_check,
+            )
+        except Exception:  # noqa: BLE001 —— 判定异常不外溢，走人类确认门
+            judge = {"verdict": None, "degraded": True}
+        if judge.get("degraded") or judge.get("verdict") is None:
+            return result  # 判定不可用 → 不附 conformance，维持人类确认门
+        result = dict(result)
+        result["conformance"] = judge
+        verdict = judge.get("verdict")
+        if verdict not in ("miss_target", "overdraw", "empty"):
+            return result
+        feedback = self._judge_feedback(judge, verdict)
+        if not feedback:
+            return result
+        start_gdf = None
+        try:
+            from apps.foundation.geo.ref_vector import refine_vector_to_gdf
+
+            start_gdf = refine_vector_to_gdf(result.get("refined_polygons"), str(tif_path))
+        except Exception:  # noqa: BLE001 —— 参照面重建失败则保持当前结果
+            start_gdf = None
+        if start_gdf is None or not len(start_gdf):
+            return result
+        return self.run(
+            module=module, tif_path=tif_path, ref_gdf_4326=start_gdf,
+            intent_text=f"{intent_text}\n系统判定反馈：{feedback}",
+            outline_instruction=outline_instruction,
+            cancel_check=cancel_check, confirm_handler=None,
+            judge_retries_left=retries_left - 1,
+        )
+
+
+def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, outline_instruction=None,
+                  max_steps=None, cancel_check=None, confirm_handler=None):
     """对外精修入口（模块级，兼容旧调用）：委派给 vlm_vector agent 单例。"""
     return get_agent(_AGENT).run(
         module=module, tif_path=tif_path, ref_gdf_4326=ref_gdf_4326,
-        intent_text=intent_text, max_steps=max_steps, cancel_check=cancel_check,
+        intent_text=intent_text, outline_instruction=outline_instruction,
+        max_steps=max_steps, cancel_check=cancel_check,
         confirm_handler=confirm_handler,
     )
 

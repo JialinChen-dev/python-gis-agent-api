@@ -107,7 +107,18 @@ class BaseViewSet(viewsets.GenericViewSet):
         file_path = Path(match)
         if not file_path.exists():
             raise ValidationError("输入文件不存在")
-        from apps.foundation.geo.raster import render_thumbnail
+        from apps.foundation.geo.raster import render_thumbnail, tif_bounds_4326
+        # ?bounds=1 → 返回该输入文件的 4326 地理范围（[minlon,minlat,maxlon,maxlat]）+ 像素尺寸，
+        # 供前端 ResultViewer 把 bbox/精修面叠加到任务缩略图上（无需依赖上传时 __preview 的 bounds）。
+        if request.query_params.get("bounds") == "1":
+            import rasterio
+            with rasterio.open(file_path) as s:
+                tw, th = s.width, s.height
+            return Response({
+                "bounds": tif_bounds_4326(str(file_path)),
+                "width": tw,
+                "height": th,
+            })
         jpeg = render_thumbnail(str(file_path))
         if jpeg is None:
             raise ValidationError("无法生成缩略图")

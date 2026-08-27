@@ -135,7 +135,7 @@ def resolve_effective_bbox(task, saved_files):
 
 
 def create_task_and_enqueue(module_name, params, input_files=None, file_refs=None,
-                            *, enqueue=None):
+                            *, enqueue=None, extra_result_data=None):
     """创建 TaskResult + 保存输入文件 + bbox 规整 + 入队算法任务（公共函数）。
 
     - params：算法请求参数 dict（不含 input_files/file_refs 文件字段）；
@@ -145,15 +145,26 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
       缺省用 `_default_enqueue`：优先模块自有任务 `<module>_task`（与各模块
       views.process 一致，正确处理各自 run() 签名），找不到才回退通用
       `execute_algorithm.delay`（apps.foundation.tasks.execute）。
+    - extra_result_data：**入队前**写入 result_data 的系统标记（如 `_lead_owned`），
+      必须在 enqueue 前落库，保证 eager 模式下 SUCCESS 信号也能读到（防双通知路径竞态）。
     返回 task_id。
     """
     from apps.foundation.models import TaskResult
 
-    task = TaskResult.objects.create(
-        module=module_name,
-        status=TaskResult.Status.PENDING,
-        params=dict(params or {}),
-    )
+    rd = dict(extra_result_data or {})
+    if rd:
+        task = TaskResult.objects.create(
+            module=module_name,
+            status=TaskResult.Status.PENDING,
+            params=dict(params or {}),
+            result_data=rd,
+        )
+    else:
+        task = TaskResult.objects.create(
+            module=module_name,
+            status=TaskResult.Status.PENDING,
+            params=dict(params or {}),
+        )
     init_task_stage(task)
     task.save(update_fields=["stage", "progress", "stage_log"])
 

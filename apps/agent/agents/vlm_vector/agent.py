@@ -195,7 +195,8 @@ class VlmVectorAgent(BaseAgent):
         return getattr(settings, "VECTOR_REFINE_MODEL", "qwen3-vl-plus")
 
     def run(self, *, module, tif_path, ref_gdf_4326, intent_text, outline_instruction=None,
-            max_steps=None, cancel_check=None, confirm_handler=None, judge_retries_left=None):
+            max_steps=None, cancel_check=None, confirm_handler=None, judge_retries_left=None,
+            progress_callback=None):
         """VLM 主导的**第一原则主观勾画**（不再以原始矢量面为参照）。返回 dict；失败 → 降级返回。
 
         ref_gdf_4326：EPSG:4326 GeoDataFrame（PostGIS 参照面，**仅作保留参数、不计入勾画起点**）。
@@ -235,6 +236,20 @@ class VlmVectorAgent(BaseAgent):
             coarse = f"{orig_geojson}|{outline_instruction or ''}|{intent_text or ''}"
             cached = _cache_get(_cache_key(tif_path, module, coarse))
             if cached:
+                # 缓存命中：同为一次有效勾画结果，也须走进度回调发一帧最终快照，
+                # 否则执行阶段重跑即时返回、前端 LIVE 恒「等待勾画事件」（看不到动画）。
+                # 回调异常绝不放大（与 _emit_progress 同一熔断语义）。
+                try:
+                    if progress_callback:
+                        progress_callback({
+                            "action": "finalize_polygon",
+                            "args": {},
+                            "geojson": cached.get("refined_polygons"),
+                            "bbox": None,
+                            "cached": True,
+                        })
+                except Exception:  # noqa: BLE001
+                    logger.warning("缓存命中进度回调异常（已忽略）", exc_info=True)
                 # 缓存只存 polygon 结果；预览图返回前现渲染，避免缓存带过期图/大 base64
                 cached = dict(cached)
                 cached["orig_render"] = _render_preview_dataurl(
@@ -252,6 +267,30 @@ class VlmVectorAgent(BaseAgent):
                  "actions": [], "finalized": False}
         by_name = {t.name: t for t in self._tools}
         last_vlm_text = [""]  # 诊断：最后一次纯文本返回，用于定位「未提交 finalize_polygon」
+
+        def _emit_progress(name, args=None, result=None):
+            """工具循环逐帧快照回调（动态勾画缩略图，见 CLAUDE.md「动态矢量勾画」）。
+
+            payload 轻量：当前面集 GeoJSON(全坐标，前端画 path)+ 涉及 bbox；不塞 base64 渲染图。
+            回调异常**绝不放大**——只打日志不阻断工具循环（红线，沿用熔断语义）。
+            progress_callback 缺省(parse/bbox_refine 同步路径) → 静默 no-op。
+            """
+            if not progress_callback:
+                return
+            bbox = None
+            if isinstance(result, dict):
+                bbox = result.get("bbox")
+            if not bbox and isinstance(args, dict):
+                bbox = args.get("bbox")
+            try:
+                progress_callback({
+                    "action": name,
+                    "args": dict(args or {}),
+                    "geojson": _polygons_geojson(polys, props),
+                    "bbox": bbox,
+                })
+            except Exception:  # noqa: BLE001 —— 实时回调异常不阻断工具循环
+                logger.warning("vlm_vector 进度回调异常（已忽略）", exc_info=True)
 
         def chat_func(msgs, tools_, choice, step):
             steps[0] = step
@@ -293,6 +332,7 @@ class VlmVectorAgent(BaseAgent):
                 if name == "finalize_polygon":
                     state["actions"].append({"action": "finalize_polygon", "note": args.get("note"),
                                              "polygon_count": len(polys)})
+                    _emit_progress("finalize_polygon", args)
                     messages.append(self._assistant(tc))
                     messages.append(self._tool_result(tc, json.dumps({"ok": True}, ensure_ascii=False)))
                     state["finalized"] = True
@@ -304,6 +344,7 @@ class VlmVectorAgent(BaseAgent):
                     result = {"error": f"该工具仅允许模型 {tool.allowed_models} 调用"}
                 else:
                     result = tool.run(args, state)
+                _emit_progress(name, args, result)
                 state["actions"].append({"action": name, "args": args, "result": result})
                 messages.append(self._assistant(tc))
                 messages.append(self._tool_result(tc, json.dumps(result, ensure_ascii=False)))
@@ -598,13 +639,13 @@ class VlmVectorAgent(BaseAgent):
 
 
 def refine_vector(module, tif_path, ref_gdf_4326, intent_text, *, outline_instruction=None,
-                  max_steps=None, cancel_check=None, confirm_handler=None):
+                  max_steps=None, cancel_check=None, confirm_handler=None, progress_callback=None):
     """对外精修入口（模块级，兼容旧调用）：委派给 vlm_vector agent 单例。"""
     return get_agent(_AGENT).run(
         module=module, tif_path=tif_path, ref_gdf_4326=ref_gdf_4326,
         intent_text=intent_text, outline_instruction=outline_instruction,
         max_steps=max_steps, cancel_check=cancel_check,
-        confirm_handler=confirm_handler,
+        confirm_handler=confirm_handler, progress_callback=progress_callback,
     )
 
 

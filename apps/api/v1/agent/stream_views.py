@@ -254,6 +254,7 @@ def _run_workflow_loop(conversation_id, run_id, tif_path, outbox):
 
     def confirm_factory(agent_name, step_id):
         """每节点独立确认点（复用 confirm.py 挂起-恢复 + journal 冗余持久化）。"""
+        rerun = [0]  # 该确认点用户提交修改建议的重跑轮次计数（前端「重跑中 · 第N轮」）
         def handler(question, options, content=None):
             confirm_id = resume_id if (step_id == resume_step and resume_id) else None
             if confirm_id is None:
@@ -272,6 +273,10 @@ def _run_workflow_loop(conversation_id, run_id, tif_path, outbox):
                 confirm_id, cancel_check=cancel_check,
                 on_poll=lambda: execstate.touch_exec(conversation_id, agent),
             )
+            # 用户提交修改建议（feedback 非空）→ 该节点带反馈重跑，即时下发 agent_rerun
+            if (answer.get("feedback") or "").strip():
+                rerun[0] += 1
+                event_sink("agent_rerun", {"index": step_id, "round": rerun[0]})
             execstate.clear_pending_confirm(conversation_id, agent)
             wf_journal.clear_pending_confirm(run_id)
             return {"ok": bool(answer.get("approved")), "feedback": answer.get("feedback")}
@@ -382,6 +387,33 @@ def _infer_default_province(module):
     return None
 
 
+def _ensure_guaranteed_delegation(steps, module, params, tif_path, message=None):
+    """TIF 检测需求的委派步骤补齐保证：恒含 planner + vlm_vector（对齐 `_build_todo` 语义，
+    与计划卡展示条一致）。LLM lead_decide 的 steps 常只给「参数提取」等伪步骤、漏真实
+    vlm_vector/planner 委派——直接按提交 steps 跑会导致执行阶段无 vlm 勾画事件（LIVE 恒空）。
+
+    仅补缺失的 agent 步、不覆盖 LLM 已给步骤；返回新 steps。**必须【前置】**：委派引擎
+    `_run_parallel_delegation` 内部会再按 `AGENT_DELEGATE_MAX_ROUNDS` 截断，追加在末尾的
+    保证步在 LLM 已排满真实 agent 步时会被截掉（vlm 仍不委派），前置则永不截断。"""
+    if not module or not tif_path:
+        return steps
+    from apps.agent.agents.lead.orchestrate import _build_todo as _lead_build_todo
+    have_agents = {
+        s.get("agent") for s in steps
+        if isinstance(s, dict) and s.get("agent")
+    }
+    guaranteed = [
+        w for w in _lead_build_todo(1, module, params or {}, tif_path, message)
+        if w.get("agent") and w.get("agent") not in have_agents
+    ]
+    if not guaranteed:
+        return steps
+    merged = guaranteed + [s for s in steps if isinstance(s, dict)]
+    logger.info("执行循环补齐委派保证步: %s（模块=%s, 有TIF=%s）",
+                [s.get("agent") for s in guaranteed], module, bool(tif_path))
+    return merged
+
+
 def _run_loop(conversation_id, steps, message, tif_path,
               prev_module, prev_params, outbox):
     """执行循环（阶段四 §8.8，后台线程内运行）：按 agent 分组并行委派 + 游标恢复。
@@ -426,6 +458,7 @@ def _run_loop(conversation_id, steps, message, tif_path,
 
     def confirm_factory(agent_name, step_index):
         """为每个步骤构造独立确认点 handler（并行时各自 create_confirm/续期）。"""
+        rerun = [0]  # 该确认点用户提交修改建议的重跑轮次计数（前端「重跑中 · 第N轮」）
         def handler(question, options, content=None):
             confirm_id = resume_id if (step_index == resume_step and resume_id) else None
             if confirm_id is None:
@@ -444,6 +477,11 @@ def _run_loop(conversation_id, steps, message, tif_path,
                 confirm_id, cancel_check=cancel_check,
                 on_poll=lambda: execstate.touch_exec(conversation_id, _AGENT),
             )
+            # 用户提交修改建议（feedback 非空）→ 子 agent（vlm_vector/planner）将带反馈重跑，
+            # 即时下发 agent_rerun 让执行卡该步骤回到「重跑中 · 第N轮」，否则显示与后端不一致。
+            if (answer.get("feedback") or "").strip():
+                rerun[0] += 1
+                event_sink("agent_rerun", {"index": step_index, "round": rerun[0]})
             execstate.clear_pending_confirm(conversation_id, _AGENT)
             return {"ok": bool(answer.get("approved")), "feedback": answer.get("feedback")}
         return handler
@@ -454,6 +492,17 @@ def _run_loop(conversation_id, steps, message, tif_path,
         "module": prev_module,
         "params": prev_params,
     }
+
+    # ---- 委派步骤补齐保证：TIF 检测需求恒委派 planner+vlm_vector（对齐 _build_todo 语义，
+    # ---- 与计划卡展示条一致）。LLM lead_decide 的 steps 可能只给参数提取等伪步骤、漏掉真实
+    # ---- vlm_vector/planner 委派——若直接按提交 steps 跑，执行阶段不会有 vlm 勾画事件
+    # ---- （LIVE 动态视图恒空）。仅当某 agent 步骤缺失时才补，不覆盖 LLM 已给步骤。
+    # ---- 注意必须【前置】而非追加：`_run_parallel_delegation` 内部会再按 AGENT_DELEGATE_MAX_ROUNDS
+    # ---- 截断，追加在末尾的保证步若 LLM 已排满真实 agent 步会被截掉 → vlm 仍不委派（LIVE 空）。
+    if prev_module and tif_path:
+        steps = _ensure_guaranteed_delegation(
+            steps, prev_module, prev_params or {}, tif_path, message)
+
     out = _run_parallel_delegation(
         steps, ctx,
         cancel_check=cancel_check,
@@ -463,13 +512,13 @@ def _run_loop(conversation_id, steps, message, tif_path,
     )
     ctx["agent_trace"] = out.get("agent_trace") or ctx.get("agent_trace") or []
 
-    # ---- Lead 直属执行兜底（§12.4/§12.6）：委派完成后，若 module + TIF 已知，
-    # ---- 就创建算法任务执行（planner/vlm_vector 只规划/精修，不建任务）。
-    # ---- 这是用户确认计划后"出结果"的关键：无此步骤则执行循环只跑委派、永不建任务。
+    # ---- Lead 直属审核-重跑循环（§12.4/§12.6）：委派完成后，若 module + TIF 已知，
+    # ---- 进入可见的 review 环——反复建任务→感知→决策门，按意见推进重跑，直至 pass/
+    # ---- 用户定夺（不再是建一个任务就 done，也不再依赖后台不可见的 Celery 子任务链）。
     module = prev_module or ctx.get("module")
     params = prev_params or {}
     if module and tif_path:
-        from apps.agent.agents.lead.orchestrate import _execute_lead_direct
+        from apps.agent.agents.lead.review_loop import run_lead_review_loop
 
         # 合并 planner 规划参数（优先执行参数），保证执行参数完整
         exec_params = dict(params)
@@ -490,21 +539,42 @@ def _run_loop(conversation_id, steps, message, tif_path,
         elif not exec_params.get("province"):
             # 无 VLM 面：回填语义省份（单省参照库时"永定河→北京市"），否则算法缺参照必挂
             exec_params.setdefault("province", _infer_default_province(module))
-        direct = _execute_lead_direct(module, exec_params, tif_path, ctx,
-                                      cancel_check=cancel_check, round_no=1)
-        if direct is not None:
-            ctx.setdefault("lead_direct", []).append(direct)
-            if isinstance(direct, dict) and direct.get("task_id"):
-                event_sink("lead_exec", {
-                    "agent": "lead", "task": "执行算法任务",
-                    "module": module, "task_id": direct["task_id"], "status": direct.get("status", "pending"),
-                })
-            elif isinstance(direct, dict) and (direct.get("degraded") or direct.get("skipped")):
-                out.setdefault("degradations", []).append({
-                    "agent": "lead", "task": "执行算法任务",
-                    "reason": str(direct.get("reason") or direct.get("error") or "降级/跳过")[:300],
-                    "impact": "该步骤结果不可作为最终依据（降级路径）",
-                })
+
+        # 审核-重跑的用户定夺通道：复用 confirm.py 挂起-恢复，每轮新建 confirm_id
+        # （不回用委派挂起的 resume_id——那是已答完的旧确认点）。content 标记 review，
+        # 前端执行卡据此渲染「结果审核」步骤；反馈里可带『key=value』参数覆盖。
+        def review_confirm_handler(question, options, content=None):
+            confirm_id = create_confirm(
+                conversation_id, _AGENT, question, options, content=content)
+            execstate.set_pending_confirm(conversation_id, _AGENT, confirm_id, "review")
+            outbox.put(("agent_confirm_request", {
+                "confirm_id": confirm_id,
+                "agent": "lead",
+                "question": question,
+                "options": options,
+                "content": content,
+            }))
+            answer = wait_answer(
+                confirm_id, cancel_check=cancel_check,
+                on_poll=lambda: execstate.touch_exec(conversation_id, _AGENT),
+            )
+            execstate.clear_pending_confirm(conversation_id, _AGENT)
+            return {"ok": bool(answer.get("approved")), "feedback": answer.get("feedback")}
+
+        result = run_lead_review_loop(
+            module, exec_params, tif_path, ctx,
+            event_sink=event_sink,
+            confirm_handler=review_confirm_handler,
+            cancel_check=cancel_check,
+        )
+        if result.get("accepted_task_id"):
+            task_id = result["accepted_task_id"]
+            event_sink("lead_exec", {
+                "agent": "lead", "task": "执行算法任务",
+                "module": module, "task_id": task_id, "status": "accepted",
+            })
+        for d in result.get("degradations") or []:
+            out.setdefault("degradations", []).append(d)
 
     # 最终 trace：游标保留全部（旧的已完成 + 本轮），按 index 升序
     final_state = execstate.get_exec(conversation_id, _AGENT)

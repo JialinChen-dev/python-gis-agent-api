@@ -429,11 +429,15 @@ class ExecuteAlgorithmTool(Tool):
         if not tif_path:
             return {"error": "缺少输入影像（TIF），无法执行算法，请先上传影像"}
         try:
+            # Lead 直属归类：ctx 带 _lead_owned → 任务标记为 Lead 编排自有，后台 review
+            # 信号对其跳过 auto_rerun（由可见的 lead_review_loop 单点审核，防双通知路径）。
+            extra = {"_lead_owned": True} if ctx.get("_lead_owned") else None
             task_id = create_task_and_enqueue(
                 module_name=module,
                 params=params,
                 input_files=[str(tif_path)],
                 file_refs=None,
+                extra_result_data=extra,
             )
         except Exception as exc:  # noqa: BLE001 —— 建任务失败返回 error，由 Lead 统一回复
             logger.warning("execute_algorithm 建任务失败（模块 %s）: %s", module, exc, exc_info=True)

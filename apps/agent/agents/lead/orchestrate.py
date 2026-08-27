@@ -46,6 +46,16 @@ logger = logging.getLogger(__name__)
 _SUB_AGENT_NAMES = ("vlm_vector", "planner", "llm_param", "report")
 
 
+def _log_progress(idx, action, cached):
+    """动态勾画进度回调的**观测日志**：让 /stream 执行时，后端控制台直接可读
+    「vlm_vector 正在一步步勾画」——cached 标记缓存回放。回调本身已由上层熔断。"""
+    try:
+        logger.info("[LIVE] vlm_vector 勾画进度 步#%s action=%s cached=%s",
+                    idx, action, bool(cached))
+    except Exception:  # noqa: BLE001 —— 观测日志失败绝不干扰事件流
+        pass
+
+
 def build_agents_catalog():
     """从 AGENTS 注册表派生可委派子 agent 目录（排除 Lead 自身）。"""
     catalog = []
@@ -490,6 +500,16 @@ def delegate_to_agent_executor(args, ctx):
         if agent_name == "planner" and not kw.get("instruction"):
             kw["instruction"] = "execute" if any(w in task for w in ("执行", "execute")) else "plan"
 
+        if agent_name == "vlm_vector" and ctx.get("event_sink"):
+            # 动态勾画缩略图：把 SSE event_sink 包成 vlm_vector 的逐帧进度回调。
+            # worker 线程内 outbox.put 线程安全；回调内部已 guard 异常不断工具循环。
+            _es = ctx.get("event_sink")
+            _idx = ctx.get("_step_index")
+            kw["progress_callback"] = lambda snap: (_es(
+                "vector_progress", {"index": _idx, **snap}),
+                _log_progress(_idx, snap.get("action"), snap.get("cached")))
+            kw["cancel_check"] = cancel_check
+
         if cancel_check or confirm_handler:
             # confirm_handler 仅对支持它的子 agent 透传（report/review 无确认点，
             # 硬传会 TypeError → 委派整体降级）。cancel_check 全支持。
@@ -644,6 +664,10 @@ def _run_parallel_delegation(steps, ctx, *, cancel_check=None, event_sink=None,
             if handler is not None:
                 step_ctx["confirm_handler"] = handler
             step_ctx["cancel_check"] = cancel_check
+            # SSE 实时事件透传（动态勾画缩略图）：子 agent 内部逐帧快照经 event_sink 推前端
+            if event_sink:
+                step_ctx["event_sink"] = event_sink
+            step_ctx["_step_index"] = idx
             out = delegate_to_agent_executor(
                 {"agent": a, "task": task, "inputs": step.get("inputs") or {}},
                 step_ctx,
@@ -1043,7 +1067,9 @@ def _execute_lead_direct(module, params, tif_path, ctx, *, cancel_check=None, ro
                 "reason": "缺少输入影像（TIF），无法执行算法"}
     result = tool.run(
         {"module": module, "params": params},
-        {"module": module, "tif_path": tif_path},
+        # _lead_owned：Lead 直属执行产物标记为编排自有 → 后台 review 信号跳过 auto_rerun，
+        # 由可见的 lead_review_loop 单点审核（防「后台不可见子任务链」与编排双跑）。
+        {"module": module, "tif_path": tif_path, "_lead_owned": True},
     )
     if result.get("error"):
         result["degraded"] = True

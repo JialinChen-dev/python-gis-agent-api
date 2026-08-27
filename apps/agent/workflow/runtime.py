@@ -149,7 +149,7 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
     gate_enabled = bool(getattr(settings, "WORKFLOW_LEAD_GATE_ENABLED", True))
     retry_budget = max(0, int(getattr(settings, "WORKFLOW_LEAD_GATE_MAX_LOOPS", 3)))
     gate_used: dict = {}                 # 每个决策门已用回退次数 {node_id: count}
-    pending_feedback: dict = {}          # 回退目标节点 id → 补充指令（下次运行注入）
+    pending_feedback: dict = {}          # 回退目标节点 id → {feedback, params_delta}（下次运行注入）
 
     index = 0
     while index < len(nodes):
@@ -198,7 +198,10 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
                 if t_idx >= 0 and budget_ok:
                     retry_budget -= 1
                     gate_used[node_id] = gate_used.get(node_id, 0) + 1
-                    pending_feedback[target] = gate_decision.get("feedback") or ""
+                    pending_feedback[target] = {
+                        "feedback": gate_decision.get("feedback") or "",
+                        "params_delta": gate_decision.get("params_delta") or {},
+                    }
                     index = t_idx
                     continue  # 回退重跑目标节点及其后
                 # budget 耗尽 / target 非法 → 降级中止（防死循环）
@@ -340,8 +343,11 @@ def _execute_node(node, resolved, ctx, conversation_id, *, run_id, vars, nodes, 
         return _run_report_node(
             node, resolved, ctx, conversation_id, run_id=run_id, vars=vars,
         )
-    return _run_agent_node(node, resolved, ctx, conversation_id,
-                           cancel_check=cancel_check, confirm_factory=confirm_factory)
+    return _run_agent_node(
+        node, resolved, ctx, conversation_id,
+        cancel_check=cancel_check, confirm_factory=confirm_factory,
+        event_sink=event_sink, index=index,
+    )
 
 
 # ---------------- Lead 决策门（decision 节点） ----------------
@@ -358,17 +364,46 @@ def _node_index_of(nodes, target) -> int:
 
 
 def _inject_feedback(resolved, feedback):
-    """把 Lead 回退补充指令附加到目标节点的意图字段（agent 节点）。"""
+    """把 Lead 回退补充指令附加到目标节点的输入。
+
+    - agent 节点（模板含 intent_text/message 键）：feedback 文本追加到意图字段；
+    - task 节点（无意图键）：params_delta（{字段: 值}）合并进 params（仅允许覆盖
+      已存在的键、标量值，防注入未知字段/构造非法参数），feedback 文本落到
+      `_gate_feedback` 备注（不进算法参数）。
+    - feedback 支持两种格式：dict {"feedback", "params_delta"}（retry 门新协议）；
+      传 str 保持旧行为（仅文本注入，agent 节点）。
+    """
     if not isinstance(resolved, dict) or not feedback:
         return
+    if isinstance(feedback, dict):
+        fb_text = str(feedback.get("feedback") or "").strip()
+        delta = feedback.get("params_delta")
+        params_delta = delta if isinstance(delta, dict) else {}
+    else:
+        fb_text = str(feedback).strip()
+        params_delta = {}
+    # 1) agent 节点：意图字段文本注入（优先，保持既有行为）
     for key in ("intent_text", "message"):
         if key in resolved:
+            if not fb_text:
+                return
             existing = str(resolved.get(key) or "").strip()
             resolved[key] = (
-                f"{existing} 补充指令：{feedback}".strip() if existing
-                else f"补充指令：{feedback}"
+                f"{existing} 补充指令：{fb_text}".strip() if existing
+                else f"补充指令：{fb_text}"
             )
             return
+    # 2) task 节点（无意图键）：params_delta 覆盖已存在参数键（标量值）
+    if params_delta:
+        params = resolved.get("params")
+        if isinstance(params, dict):
+            merged = dict(params)
+            for k, v in params_delta.items():
+                if k in merged and not isinstance(v, (dict, list)):
+                    merged[k] = v
+            resolved["params"] = merged
+    if fb_text:
+        resolved["_gate_feedback"] = fb_text
 
 
 def _decision_source_summary(after, src) -> str:
@@ -380,7 +415,36 @@ def _decision_source_summary(after, src) -> str:
     parts = [f"节点「{after}」"]
     for k, v in src.items():
         if k in ("orig_render", "refined_render", "refined_polygons", "actions",
-                 "review_data", "vars", "original_render"):
+                 "vars", "original_render"):
+            continue
+        if k == "review_data" and isinstance(v, dict):
+            # 审核节点：透出决策必需要素（verdict/建议/已自动重跑/转人工），
+            # 否则 Lead 只看到「不达标」却不知怎么改、也不知审核已自动重跑或转人工，
+            # 只能盲目回退 execute 原样重跑（gate_review 死循环根因）。
+            rd = v
+            sub = [f"review.verdict={rd.get('verdict') or '未知'}"]
+            if rd.get("review_status"):
+                sub.append(f"review.review_status={rd.get('review_status')}")
+            if rd.get("rerun_child_id"):
+                sub.append(
+                    f"review.rerun_child_id={rd.get('rerun_child_id')}（审核已发起自动重跑，"
+                    "后续闭环由重跑子任务链负责）"
+                )
+            if rd.get("pending_review_reason"):
+                sub.append(f"review.pending_review_reason={rd.get('pending_review_reason')}")
+            suggs = [
+                s for s in (rd.get("suggestions") or [])
+                if isinstance(s, dict) and s.get("action")
+            ]
+            if suggs:
+                s_lines = []
+                for s in suggs[:3]:
+                    if s.get("value") is not None:
+                        s_lines.append(f"{s.get('target')}={s.get('value')}({s.get('action')})")
+                    else:
+                        s_lines.append(f"{s.get('target')}({s.get('action')})")
+                sub.append("review.suggestions=" + "; ".join(s_lines))
+            parts.append("；".join(sub))
             continue
         if k == "params" and isinstance(v, dict):
             v = _params_summary(v) or "{}"
@@ -505,8 +569,14 @@ def _handle_decision_gate(node, vars, index, label, *, run_id, ctx, trace, event
     return decision
 
 
-def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm_factory):
-    """agent 节点：委派子智能体（llm_param 单轮提取 / 其余走 delegate executor）。"""
+def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confirm_factory,
+                    event_sink=None, index=None):
+    """agent 节点：委派子智能体（llm_param 单轮提取 / 其余走 delegate executor）。
+
+    event_sink/index：SSE 实时事件透传（与 `_run_parallel_delegation` 同语义）——
+    vlm_vector 逐帧勾画快照经 delegate_to_agent_executor 的 progress_callback 发
+    `vector_progress` 事件；缺失则工作流模式下 LIVE 动态勾画永远没有数据源。
+    """
     agent_name = _node_attr(node, "agent", "")
     # vlm_vector 守卫（workflow 内）：「仅无 TIF 或模块不可勾画」才跳过。
     # 有意去掉「无参照模型即 skipped」——无参照矢量时改由 Lead 注入 outline 引导 vlm
@@ -527,6 +597,13 @@ def _run_agent_node(node, resolved, ctx, conversation_id, *, cancel_check, confi
         "params": (resolved or {}).get("params") or (ctx or {}).get("params"),
         "agent_trace": [],
     }
+    # SSE 实时事件透传（LIVE 数据源）：工作流模式下若不注入 event_sink/_step_index，
+    # delegate_to_agent_executor 的 vector_progress 分支不会接通 → vlm_vector 逐帧勾画
+    # 快照全部到不了前端（前端 LIVE 恒「等待勾画事件」）。与 _run_parallel_delegation
+    # 的 step_ctx 装配保持一致（index 用当前节点序号，前端按该 index 定位执行步骤）。
+    if event_sink is not None:
+        step_ctx["event_sink"] = event_sink
+        step_ctx["_step_index"] = index
     if agent_name == "vlm_vector":
         # workflow 内精修确认收敛到 confirm_refine 预览弹窗（防双弹窗）；
         # 不注入 confirm_handler，vlm_vector 内部收敛判据交给 VLM 自检 + 外部用户确认。
@@ -885,7 +962,7 @@ def _run_review_node(node, resolved, ctx, conversation_id, *, run_id, vars, canc
         "review_status": reviewed.status if reviewed else None,
         "verdict": (review or {}).get("verdict"),
         "conclusion": ((reviewed.result_data or {}).get("conclusion") if reviewed else None),
-        "review_data": review,
+        "review_data": (reviewed.review_data if reviewed and reviewed.review_data else (review or {})),
         "task_id": task_id,
     }
 
@@ -1141,6 +1218,11 @@ def _trace_result_payload(result):
         }
     if isinstance(result.get("plan_params"), dict):
         out["plan_params"] = result["plan_params"]
+    # vlm_vector 精修/从零勾画的最终面集：随 trace 下发 → 前端 done 后回填
+    # LIVE 勾画视图（与 plan 模式 delegate 侧 trace_entry["refined_polygons"]
+    # 语义对齐；缺此键工作流模式前端「最终勾画面」恒空）。
+    if result.get("refined_polygons"):
+        out["refined_polygons"] = result["refined_polygons"]
     return out
 
 

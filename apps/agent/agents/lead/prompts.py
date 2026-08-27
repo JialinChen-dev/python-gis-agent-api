@@ -350,16 +350,23 @@ def _lead_gate_system_prompt(node_label, targets) -> str:
         f"可回退重跑的节点候选：\n{target_list}\n\n"
         "输出严格 JSON，四个动作之一：\n"
         '{"action": "continue", "reason": "<一句话理由>"}\n'
-        '{"action": "retry", "target": "<回退节点id>", "feedback": "<给该节点下轮执行的补充指令>", "reason": "<一句话理由>"}\n'
+        '{"action": "retry", "target": "<回退节点id>", "feedback": "<给该节点下轮执行的补充指令>", '
+        '"params_delta": {"<参数名>": <修正值>}, "reason": "<一句话理由>"}\n'
         '{"action": "user", "question": "<转给用户确认的问题>", "options": ["<选项>", ...], "reason": "<一句话理由>"}\n'
         '{"action": "abort", "reason": "<一句话理由>"}\n\n'
         "规则：\n"
         "1. 结果正常（未降级、无异常、产出符合预期）→ continue，不无谓迭代；\n"
         "2. 结果降级/空产出/低于预期，且回退重跑有实质改进空间 → retry（target 必须是候选之一，"
-        "feedback 具体说明要改什么）；\n"
+        "feedback 具体说明要改什么；若 target 是算法执行等不可改参数的节点，同时用 params_delta "
+        "给出要覆盖的参数修正值（只列需要变化的键、保持数值类型），否则重跑将原样重复不会改善）；\n"
         "3. 拿不准、需要用户拍板（如目标不明确、需补充信息）→ user；\n"
         "4. 重跑已无意义、需要停止整体或转人工 → abort；\n"
         "5. **不要过度迭代**：除非有明显错误或改进空间，优先 continue；宁少迭代勿空转烧钱。\n"
+        "6. **审核已自动重跑/转人工时不回退**：若摘要中出现 review.rerun_child_id 非空"
+        "（审核已发起自动重跑子任务）或 review.review_status 为 pending_review/rejected"
+        "（已转人工终审）→ 一律 continue，把后续闭环交给重跑子任务链/人工，绝不重复回退执行；\n"
+        "7. 审核建议（review.suggestions，如 params.xxx=值(动作)）可作 params_delta 的依据，"
+        "反馈已在摘要中列出。\n"
         "只输出 JSON。"
     )
 

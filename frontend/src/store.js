@@ -5,7 +5,7 @@ import {
   listConversations, createConversation, getConversation,
   deleteConversation as deleteConversationApi, summarizeConversation,
   refineVector, streamExecution, confirmPoint, cancelParse, uploadPreview,
-  parseParams,
+  parseParams, generateReport,
 } from './api'
 import { MODULES, getModule } from './modules'
 import config from './config'
@@ -123,6 +123,17 @@ export const store = reactive({
   refineConfirmed: false,
   // 确认用精修面时暂存的 GeoJSON FeatureCollection 字符串，submit 时透传 params.refine_vector
   refineVector: null,
+  // SSE 逐帧矢量勾画实时快照（ResultViewer 缩略图叠加动画；瞬时不持久化，断连可丢）
+  vectorProgress: null,
+  // 审核-重跑环状态（Lead 直属 review_loop SSE 事件消费）：
+  // reviewActive=当前正在审核的任务 {round,taskId,verdict}；reviewRounds=每轮记录；
+  // reviewDone=最终 {taskId,conclusion,verdict}。供执行卡「结果审核」步骤逐轮展示。
+  reviewActive: null,
+  reviewRounds: [],
+  reviewDone: null,
+  // 执行循环最终勾画/精修结果面（done 时从 vlm_vector trace.refined_polygons 落一份，
+  // 轮询任务时据 params.refine_vector 刷新 → 结果接入缩略图叠加）
+  resultRefineVector: null,
   // 执行前确认弹窗状态（RefineConfirmDialog.vue 消费；askRefineDecision 设置，settle 回传决策）
   refinePending: { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null },
 
@@ -161,6 +172,7 @@ export const store = reactive({
 
   // ---- 任务 ----
   task: null,
+  report: null,
   polling: false,
   history: loadHistory(),
 
@@ -381,7 +393,9 @@ export function handleStreamEvent(ev) {
       // 启动信息由执行循环卡片动态渲染，不再刷聊天消息
       break
     case 'agent_started': {
-      const step = store.execStepStates[store.execStepIndex]
+      // 并行委派 + 确认重跑会「回跳/乱序」，用事件携带的 index 定位该步骤（勿用自增指针，
+      // 否则 agent_rerun 置 active 后真正 agent_finished 到达时会被错位指针指向别处，绿色框/完成标记不同步）。
+      const step = Number.isInteger(ev.index) ? store.execStepStates[ev.index] : store.execStepStates[store.execStepIndex]
       if (step) step.state = 'active'
       store.execProgress = {
         current: store.execProgress.current + 1,
@@ -393,8 +407,10 @@ export function handleStreamEvent(ev) {
       break
     }
     case 'agent_finished': {
-      const step = store.execStepStates[store.execStepIndex]
-      if (step) { step.state = ev.ok ? 'done' : 'failed'; store.execStepIndex++ }
+      const step = Number.isInteger(ev.index) ? store.execStepStates[ev.index] : store.execStepStates[store.execStepIndex]
+      if (step) step.state = ev.ok ? 'done' : 'failed'
+      // 仅当事件不带 index（旧/worfklow 无 index 路径）回退指针自增；带 index 时精准落位，无需推进
+      if (!Number.isInteger(ev.index)) store.execStepIndex++
       // 完成态体现在卡片步骤徽标，不再刷聊天消息
       break
     }
@@ -428,6 +444,31 @@ export function handleStreamEvent(ev) {
         }
       }
       break
+    case 'agent_rerun':
+      // 用户对确认点提交修改建议 → 后端该步骤带反馈重跑；卡片回到「重跑中 · 第N轮」。
+      // 不计入 execProgress.current（由 agent_started/agent_finished 驱动，避免进度超 100%）。
+      {
+        const st = store.execStepStates[ev.index]
+        if (st) {
+          st.state = 'active'
+          st.reruns = (st.reruns || 0) + 1
+          st.rerunRound = ev.round || st.reruns
+        }
+      }
+      break
+    case 'vector_progress':
+      // VLM 工具循环逐帧快照（bbox 彩框 + 勾画面逐帧动画）→ 存 store 供 ResultViewer 叠加
+      // n：当前面数（features 数，缺省由几何推断），LIVE 视图文本步进与兜底小地图用
+      {
+        const _gj = ev.geojson
+        const _n = Array.isArray(_gj?.features) ? _gj.features.length
+          : (typeof ev.n === 'number' ? ev.n : 0)
+        store.vectorProgress = {
+          index: ev.index, action: ev.action, args: ev.args || null,
+          geojson: _gj || null, bbox: ev.bbox || null, n: _n,
+        }
+      }
+      break
     case 'lead_exec':
       // Lead 直属执行产出算法任务：记录 task_id 供结果反馈与生成报告使用
       if (ev.task_id) {
@@ -444,6 +485,29 @@ export function handleStreamEvent(ev) {
         // 执行结果与任务号由卡片「生成报告」区承载，不再刷聊天消息
       }
       break
+    case 'review_started':
+      // 经营-审核环：每轮开始感知审核该算法任务
+      store.reviewActive = { round: ev.round, taskId: ev.task_id, verdict: ev.verdict }
+      break
+    case 'review_round':
+      // 未达标轮：记录「标准未达 + 建议 + 下轮参数修正」，前端执行卡「结果审核」步骤逐轮展开
+      store.reviewRounds.push({
+        round: ev.round, taskId: ev.task_id,
+        auto: ev.auto, source: ev.source || (ev.auto ? 'auto' : 'user'),
+        verdict: ev.verdict, triggers: ev.triggers || [],
+        suggestions: ev.suggestions || [], params_delta: ev.params_delta || {},
+      })
+      store.reviewActive = { ...(store.reviewActive || {}), round: ev.round, verdict: ev.verdict, taskId: ev.task_id }
+      break
+    case 'review_done':
+      // 审核通过 / 用户接受：记结论；task_id 为最终接受任务（生成报告用它）
+      store.reviewDone = {
+        taskId: ev.task_id, round: ev.round, verdict: ev.verdict,
+        conclusion: ev.conclusion, source: ev.source || 'agent',
+      }
+      store.reviewActive = null
+      if (ev.task_id) store.task = { ...(store.task || {}), task_id: ev.task_id }
+      break
     case 'done':
       store.executing = false
       store.workflowRunId = null
@@ -457,13 +521,31 @@ export function handleStreamEvent(ev) {
           const st = store.execStepStates[t.index]
           if (st) st.trace = { ...(st.trace || {}), ...t }
         })
+        // 结果接入缩略图：取 vlm_vector 最终勾画面 refined_polygons（最后一次非空）落 store
+        const refined = ev.agent_trace
+          .filter((t) => t.agent === 'vlm_vector' && t.refined_polygons)
+          .map((t) => t.refined_polygons)
+        store.resultRefineVector = refined.length ? refined[refined.length - 1] : store.resultRefineVector
+        // 终态回填 LIVE 勾画视图：即使执行中途没赶上逐帧事件（缓存命中/进入太晚），
+        // done 后也用最终面集保留一帧，让「动态执行」视图恒有可看的勾画结果（不因结束清空）。
+        if (refined.length) {
+          const gj = refined[refined.length - 1]
+          const n = Array.isArray(gj?.features) ? gj.features.length : 0
+          store.vectorProgress = { action: 'finalize_polygon', geojson: gj, bbox: null, n }
+        }
       }
+      // 未回填到最终面对 vectorProgress 清空，避免残留上一任务的陈旧勾画
+      if (!store.vectorProgress?.geojson) store.vectorProgress = null
       // 结果反馈：明确告知结果任务号，并提示可生成报告
       const _tid = store.task?.task_id
       store.messages.push({
         role: 'system',
-        content: `🏁 执行循环完成${_tid ? `；结果任务号 ${_tid} 已就绪，可在「结果」节点查看，或点击下方「生成报告」` : ''}`,
+        content: `🏁 执行循环完成${_tid ? `；结果任务号 ${_tid} 已就绪` : ''}`,
       })
+      // SSE 执行循环结束后启动任务轮询，等待终态后自动生成报告
+      if (_tid && store.task?.module) {
+        startPolling()
+      }
       break
     case 'cancelled':
       store.executing = false
@@ -488,6 +570,8 @@ export async function approveAndExecute() {
   store.execAbort = abort
   store.executing = true
   store.execTrace = []
+  store.vectorProgress = null
+  store.resultRefineVector = null
   store.execProgress = { current: 0, total: p.steps.length, agent: '', task: '' }
   // 计划步骤拷入执行步骤状态表，供执行循环逐项高亮展示
   store.execStepStates = (p.steps || []).map((s) => ({
@@ -551,6 +635,8 @@ export async function startWorkflowExecution(runId) {
   store.execAbort = abort
   store.executing = true
   store.execTrace = []
+  store.vectorProgress = null
+  store.resultRefineVector = null
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
   store.execStepStates = []
   store.execStepIndex = 0
@@ -662,6 +748,7 @@ export async function startNewConversation() {
   store.summary = ''
   store.summaryTriggered = false
   store.parseResult = null
+  store.report = null
   store.plan = null
   store.pendingWorkflow = null
   store.workflowRunId = null
@@ -679,6 +766,8 @@ export async function startNewConversation() {
   store.vectorRefinement = null
   store.bboxCheck = null
   store.refineVector = null
+  store.vectorProgress = null
+  store.resultRefineVector = null
   store.refineConfirmed = false
   store.refinePending = { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null }
   store.messages = [
@@ -963,6 +1052,15 @@ export function startPolling() {
     else if (t.status === 'rejected') ElMessage.error('人工复核驳回')
     else if (t.status === 'failed') ElMessage.error(t.error_message || '任务执行失败')
     else ElMessage.success('任务执行完成')
+    // 任务终态：已有报告直接存入，没有则自动生成
+    if (['success', 'reviewed'].includes(t.status)) {
+      const existing = t.result_data?.report
+      if (existing) {
+        store.report = existing
+      } else {
+        _autoGenerateReport(t.task_id)
+      }
+    }
   }
   tick()
   store.pollTimer = setInterval(tick, config.POLL_INTERVAL)
@@ -973,6 +1071,16 @@ export function stopPolling() {
   if (store.pollTimer) {
     clearInterval(store.pollTimer)
     store.pollTimer = null
+  }
+}
+
+// 任务终态后自动生成报告（同步 API 调用，失败静默）
+async function _autoGenerateReport(taskId) {
+  try {
+    const res = await generateReport(taskId)
+    store.report = res?.result_data?.report || null
+  } catch {
+    // 报告生成失败静默，用户可手动点击「生成报告」重试
   }
 }
 
@@ -1020,9 +1128,12 @@ export function resetWorkflow() {
   store.leadConfirmPending = { visible: false, confirmId: null, question: '', options: [], resolve: null }
   store.moduleLocked = false
   store.task = null
+  store.report = null
   store.vectorRefinement = null
   store.bboxCheck = null
   store.refineVector = null
+  store.vectorProgress = null
+  store.resultRefineVector = null
   store.refineConfirmed = false
   store.refinePending = { visible: false, ref: null, module: null, tifFile: null, province: null, areaName: null, resolve: null }
   store.nodeStatus = {

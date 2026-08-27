@@ -87,6 +87,18 @@ function fmtObj(obj) {
     .join('，')
 }
 
+// 格式化审核建议数组：结构化 {target,value,action} → "目标=值(动作)" 文本
+function fmtSuggestions(list) {
+  if (!Array.isArray(list)) return list ? String(list) : ''
+  return list.map((s) => {
+    if (!s || typeof s !== 'object') return String(s)
+    const t = s.target || ''
+    const action = s.action ? `(${s.action})` : ''
+    if (s.value !== undefined && s.value !== null && s.value !== '') return `${t}=${s.value}${action}`
+    return `${t}${action}`
+  }).filter(Boolean).join('；')
+}
+
 const confidenceText = computed(() => {
   const c = store.parseResult?.confidence
   return { high: '置信度高', medium: '置信度中', low: '置信度低' }[c] || ''
@@ -331,6 +343,9 @@ async function onApproveWorkflow() {
 
 // 执行出结果后，一键生成 AI 报告（四段式）：写入任务 result_data.report 并回显摘要
 const reportGenerating = ref(false)
+const showReportPanel = ref(false)
+const reportQuestionInput = ref('')
+
 async function onGenerateReport() {
   const tid = store.task?.task_id
   if (!tid || reportGenerating.value) return
@@ -339,6 +354,7 @@ async function onGenerateReport() {
     const task = await generateReport(tid)
     await refreshTask()
     const report = task?.result_data?.report
+    store.report = report || null
     if (report?.summary) {
       store.messages.push({ role: 'ai', content: `📄 已生成报告：${report.summary}` })
     } else {
@@ -351,6 +367,52 @@ async function onGenerateReport() {
   } finally {
     reportGenerating.value = false
   }
+}
+
+function onDownloadReportInline() {
+  const r = store.report
+  if (!r || !store.task) {
+    ElMessage.info('暂无报告可下载')
+    return
+  }
+  const lines = []
+  const push = (t) => { if (t) lines.push(String(t).trim()) }
+  push(`# ${store.task.module || ''} 任务报告 #${store.task.task_id}`)
+  push('')
+  push(`> 任务状态：${store.task.status}`)
+  if (r.generated_at) push(`> 生成时间：${r.generated_at}`)
+  push('')
+  push('## 结论')
+  push(r.summary || '')
+  push('')
+  if (r.spatial_desc) { push('## 空间分布'); push(r.spatial_desc); push('') }
+  if (r.confidence) { push('## 置信度'); push(r.confidence); push('') }
+  ;(r.sections || []).forEach((s) => {
+    if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') }
+  })
+  if ((r.appendix || []).length) {
+    push('## 附表')
+    r.appendix.forEach((a) => {
+      if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') }
+    })
+  }
+  const name = `${store.task.module}-task-${store.task.task_id}-report.md`
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = name
+  document.body.appendChild(a); a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  ElMessage.success('报告已下载')
+}
+
+function onAskQuestionInline() {
+  const text = reportQuestionInput.value.trim()
+  if (!text || !store.task) return
+  store.pendingQuestion = text
+  reportQuestionInput.value = ''
+  ElMessage.success('已跳转到 AI 对话节点提问')
 }
 </script>
 
@@ -543,7 +605,10 @@ async function onGenerateReport() {
               <span class="exec-step-idx">{{ i + 1 }}</span>
               <code class="exec-step-agent" v-if="s.agent">{{ stepLabel(s.agent) }}</code>
               <span class="exec-step-task" v-if="s.task && s.task !== s.agent">{{ s.task }}</span>
-              <span class="exec-step-badge" v-if="s.state === 'active'">执行中</span>
+              <span class="exec-step-badge rerun" v-if="s.state === 'active' && s.reruns">
+                {{ `重跑中 · 第${s.rerunRound || s.reruns}轮` }}
+              </span>
+              <span class="exec-step-badge" v-else-if="s.state === 'active'">执行中</span>
               <span class="exec-step-badge done" v-else-if="s.state === 'done'">已完成</span>
               <span class="exec-step-badge skipped" v-else-if="s.state === 'skipped'">已跳过</span>
               <span class="exec-step-badge failed" v-else-if="s.state === 'failed'">已降级</span>
@@ -575,23 +640,92 @@ async function onGenerateReport() {
             </div>
           </div>
         </div>
+
         <div class="exec-agent" v-else-if="store.execProgress.agent && store.executing">
           正在委派「{{ stepLabel(store.execProgress.agent) }}」：{{ store.execProgress.task }}
         </div>
-        <!-- 结果反馈：执行出结果后，可一键生成 AI 报告（四段式） -->
+        <!-- Lead 审核-重跑环（review_loop）：「结果审核」步骤，逐轮展开未达标标准/建议/下轮修正。
+             经 confirm_handler 的确认弹窗（LeadConfirmDialog 复用），用户可批/拒/喂『key=值』反馈。 -->
+        <div class="exec-review" v-if="store.reviewRounds.length || store.reviewActive || store.reviewDone">
+          <div class="exec-review-head" :class="{ active: !!store.reviewActive }">
+            <span class="exec-dot"></span>
+            <span class="exec-review-title">结果审核</span>
+            <span class="exec-step-badge" v-if="store.reviewActive">审核中 · 第{{ store.reviewActive.round }}轮</span>
+            <span class="exec-step-badge done" v-else-if="store.reviewDone">审核通过</span>
+          </div>
+          <div class="exec-review-rounds" v-if="store.reviewRounds.length">
+            <div class="exec-review-round" v-for="(r, i) in store.reviewRounds" :key="i">
+              <div class="exec-review-rline">
+                <span class="exec-review-rno">第 {{ r.round }} 轮 · 任务#{{ r.taskId }}</span>
+                <span class="exec-review-verdict">未达标</span>
+              </div>
+              <div class="exec-review-triggers" v-if="r.triggers && r.triggers.length">
+                标准未达：{{ r.triggers.slice(0, 5).join('；') }}
+              </div>
+              <div class="exec-review-sug" v-if="r.suggestions && r.suggestions.length">
+                建议：{{ fmtSuggestions(r.suggestions) }}
+              </div>
+              <div class="exec-review-delta" v-if="r.params_delta && Object.keys(r.params_delta).length">
+                下轮修正：{{ fmtObj(r.params_delta) }}
+              </div>
+            </div>
+          </div>
+          <div class="exec-review-result" v-if="store.reviewDone">
+            <span v-if="store.reviewDone.conclusion">结论：{{ store.reviewDone.conclusion }}</span>
+            <span v-if="store.reviewDone.source === 'user'" class="exec-review-src">（用户确认接受）</span>
+          </div>
+        </div>
+        <!-- 结果反馈：执行出结果后，可生成/查看 AI 报告（四段式，可折叠面板） -->
         <div class="exec-result" v-if="store.task?.task_id && !store.executing">
-          <el-button
-            size="small"
-            type="primary"
-            plain
-            :loading="reportGenerating"
-            @click="onGenerateReport"
-          >
-            生成报告
-          </el-button>
-          <span class="exec-result-hint">
-            结果任务号 {{ store.task.task_id }}，可在「结果」节点查看详情
-          </span>
+          <div class="exec-result-row">
+            <el-button
+              size="small" type="primary" plain
+              :loading="reportGenerating"
+              @click="onGenerateReport"
+            >{{ store.report ? '重新生成' : '生成报告' }}</el-button>
+            <el-button v-if="store.report" size="small" @click="showReportPanel = !showReportPanel">
+              {{ showReportPanel ? '收起报告' : '查看报告' }}
+            </el-button>
+            <el-button v-if="store.report" size="small" @click="onDownloadReportInline">下载报告</el-button>
+            <span class="exec-result-hint">结果任务号 {{ store.task.task_id }}</span>
+          </div>
+          <transition name="report-slide">
+            <div v-if="showReportPanel && store.report" class="report-panel-inline">
+              <div class="report-inline-header">
+                <span class="report-inline-title">AI 报告</span>
+                <span class="report-inline-time" v-if="store.report.generated_at">{{ store.report.generated_at }}</span>
+                <el-button size="small" text @click="showReportPanel = false">关闭</el-button>
+              </div>
+              <div class="report-inline-summary">{{ store.report.summary || '' }}</div>
+              <div v-if="store.report.spatial_desc" class="report-inline-block">
+                <div class="report-inline-label">空间分布</div>
+                <div class="report-inline-text">{{ store.report.spatial_desc }}</div>
+              </div>
+              <div v-if="store.report.confidence" class="report-inline-block">
+                <div class="report-inline-label">置信度</div>
+                <div class="report-inline-text">{{ store.report.confidence }}</div>
+              </div>
+              <div v-for="(s, i) in (store.report.sections || []).filter(s => s?.heading)" :key="'s'+i" class="report-inline-block">
+                <div class="report-inline-label">{{ s.heading }}</div>
+                <div class="report-inline-text">{{ s.content }}</div>
+              </div>
+              <div v-if="(store.report.appendix || []).length" class="report-inline-block">
+                <div class="report-inline-label">附表</div>
+                <div v-for="(a, i) in store.report.appendix" :key="'a'+i" class="report-inline-appendix">
+                  <div class="report-inline-app-title">{{ a.title }}</div>
+                  <pre class="report-inline-app-content">{{ a.content }}</pre>
+                </div>
+              </div>
+              <div class="report-inline-actions">
+                <el-input
+                  v-model="reportQuestionInput" size="small" class="report-inline-q-input"
+                  placeholder="追问：如「为什么北岸浓度高？」（跳转到 AI 对话）"
+                  @keyup.enter="onAskQuestionInline"
+                />
+                <el-button size="small" :disabled="!reportQuestionInput.trim()" @click="onAskQuestionInline">追问</el-button>
+              </div>
+            </div>
+          </transition>
         </div>
       </div>
     </div>
@@ -778,9 +912,6 @@ async function onGenerateReport() {
   border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px;
 }
 .wf-desc { color: var(--ink-3); font-size: 12px; }
-/* 执行结果反馈区 */
-.exec-result { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.exec-result-hint { color: var(--ink-3); font-size: 12px; }
 .plan-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 .wf-card { border-left-color: var(--pine); }
 .wf-hint { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-2); color: var(--ink-3); font-size: 11px; }
@@ -891,6 +1022,8 @@ async function onGenerateReport() {
 }
 .exec-step-item.active .exec-dot { background: var(--pine); opacity: 1; animation: blink 1s infinite; }
 .exec-step-item.active .exec-step-badge { color: var(--pine); border-color: var(--pine); }
+.exec-step-item.active .exec-step-badge.rerun { color: #d97706; border-color: #d97706; }
+.exec-step-item.done .exec-step-badge.rerun { display: none; }
 .exec-step-item.done .exec-dot { background: var(--pine); opacity: .9; }
 .exec-step-item.done .exec-step-badge.done { color: var(--pine); border-color: var(--pine); }
 .exec-step-item.failed { border-color: var(--clay); background: color-mix(in srgb, var(--clay) 10%, var(--surface-2)); }
@@ -898,6 +1031,40 @@ async function onGenerateReport() {
 .exec-step-item.failed .exec-step-badge.failed { color: var(--clay); border-color: var(--clay); }
 .exec-step-item.skipped .exec-dot { background: var(--ink-3); opacity: .7; }
 .exec-step-item.skipped .exec-step-badge.skipped { color: var(--ink-3); border-color: var(--ink-3); }
+
+/* ---------- Lead 审核-重跑环「结果审核」步骤 ---------- */
+.exec-review {
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--surface-2);
+}
+.exec-review-head { display: flex; align-items: center; gap: 6px; }
+.exec-review-head .exec-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ink-3); opacity: .7; flex-shrink: 0;
+}
+.exec-review-head.active .exec-dot { background: var(--pine); animation: blink 1s infinite; }
+.exec-review-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.exec-review-rounds { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+.exec-review-round {
+  border-left: 2px solid var(--clay);
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  border-radius: 0 4px 4px 0;
+}
+.exec-review-rline { display: flex; align-items: center; gap: 6px; }
+.exec-review-rno { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+.exec-review-verdict {
+  font-size: 10px; color: var(--clay);
+  border: 1px solid var(--clay); border-radius: 3px; padding: 0 5px; letter-spacing: .06em;
+}
+.exec-review-triggers { font-size: 11px; color: var(--clay); margin-top: 3px; }
+.exec-review-sug { font-size: 11px; color: var(--ink-2); margin-top: 3px; }
+.exec-review-delta { font-size: 11px; color: var(--ochre); margin-top: 3px; word-break: break-word; }
+.exec-review-result { margin-top: 6px; font-size: 12px; color: var(--ink); }
+.exec-review-src { color: var(--ink-3); }
 .exec-agent { color: var(--ink-2); }
 
 /* 每步动态细节：完成摘要 / 耗时 */
@@ -919,4 +1086,59 @@ async function onGenerateReport() {
 }
 .chip:hover { border-color: var(--pine); color: var(--pine); }
 .chat-input { margin-top: 2px; }
+
+/* 执行结果行 */
+.exec-result-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.exec-result-hint { color: var(--ink-3); font-size: 12px; }
+
+/* 可折叠报告面板 */
+.report-panel-inline {
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--pine);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.report-inline-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.report-inline-title { font-weight: 600; font-size: 13px; }
+.report-inline-time { color: var(--ink-3); font-size: 11px; margin-left: auto; }
+.report-inline-summary { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.6; }
+.report-inline-block { margin-top: 8px; }
+.report-inline-label { font-size: 12px; color: var(--ink-3); margin-bottom: 2px; }
+.report-inline-text { font-size: 13px; color: var(--ink-2); line-height: 1.7; word-break: break-word; }
+.report-inline-appendix { margin-top: 6px; }
+.report-inline-app-title { font-size: 12px; color: var(--ink-2); }
+.report-inline-app-content {
+  margin: 4px 0 0; padding: 8px 10px;
+  background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 6px;
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+  white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 200px;
+}
+.report-inline-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.report-inline-q-input { flex: 1; min-width: 0; }
+
+/* 面板展开/收起动画 */
+.report-slide-enter-active,
+.report-slide-leave-active {
+  transition: max-height .3s ease, opacity .25s ease, margin-top .25s ease;
+  overflow: hidden;
+}
+.report-slide-enter-from,
+.report-slide-leave-to {
+  max-height: 0;
+  opacity: 0;
+  margin-top: 0;
+}
+.report-slide-enter-to,
+.report-slide-leave-from {
+  max-height: 800px;
+  opacity: 1;
+}
 </style>

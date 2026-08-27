@@ -1,10 +1,15 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import UTIF from 'utif2'
-import { uploadPreview } from '../api'
+import { uploadPreview, fetchTaskBounds } from '../api'
 import { store } from '../store'
+import { polygonPaths, bboxToRect } from '../geo'
 
 const active = ref(0)
+// 动态执行模式（LIVE）：检视台锁定输入底图大帧，恒叠加实时勾画面/bbox + 兜底小地图。
+// 由底部胶片条「动态执行」LIVE 小图入口显式开启（问题一：给勾画动画一个明确的观看入口），
+// 点其它普通帧自动退出 LIVE 回到逐帧浏览。
+const execDyn = ref(false)
 
 const MAX_PREVIEWS = 8
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
@@ -53,12 +58,35 @@ async function requestServerThumb(item, raw) {
   }
 }
 
+// 任务缩略图帧缺 bounds：向后端任务预览端点补取该输入文件的 4326 范围 + 像素尺寸，
+// 写入 item.__preview（deep watch 触发 rebuildInputFrames 重渲染），兼容旧任务/上传预览失败场景。
+function ensureTaskBounds(i, item, raw) {
+  const p = item.__preview = item.__preview || {}
+  if (p.bounds || item.__boundsFetching || !store.task?.id) return
+  item.__boundsFetching = true
+  fetchTaskBounds(store.moduleKey, store.task.id, raw.name)
+    .then((r) => {
+      if (r?.bounds) { p.bounds = r.bounds; p.width = r.width; p.height = r.height }
+    })
+    .catch(() => { /* 补取失败保持无叠加，不阻断 */ })
+    .finally(() => { item.__boundsFetching = false })
+}
+
 // 大图帧：优先用已生成的即时缩略；已提交任务则走任务缩略图；否则自动上传触发即时缩略
 function buildBigEntry(i, item, raw) {
   const fromCache = bigEntryFromCache(item)
   if (fromCache) return fromCache
   if (store.task?.id) {
-    return { key: `in:${i}`, name: raw.name, kind: 'big', group: 'input', src: serverThumbUrl(raw.name) }
+    // 任务缩略图路径也带上上传预览的 bounds/宽高：否则 polyOverlay 恒 null，
+    // 执行后回看时算法结果面/勾画面无法叠加到缩略图上；缺 bounds 则向任务端点补取。
+    const p = item?.__preview
+    const entry = {
+      key: `in:${i}`, name: raw.name, kind: 'big', group: 'input',
+      src: serverThumbUrl(raw.name),
+      bounds: p?.bounds || null, width: p?.width, height: p?.height,
+    }
+    if (!(p?.bounds)) ensureTaskBounds(i, item, raw)
+    return entry
   }
   if (item.__previewFailed) {
     return { key: `in:${i}`, name: raw.name, kind: 'big', group: 'input', failed: true, reason: 'preview' }
@@ -186,6 +214,14 @@ watch(frames, (f) => {
 
 const cur = computed(() => frames.value[active.value] || null)
 
+// 动态勾画到达时，若当前停留帧无法叠加（非带 bounds 的输入大图帧），自动切到第一个可叠加帧，
+// 保证用户一定能看到 bbox 彩框 / 勾画面的逐帧动画（解决「在某帧看不到动态勾画」的困惑）。
+function jumpToDrawableFrame() {
+  const f = cur.value
+  if (f && f.kind === 'big' && (f.src || f.loading)) return // 当前帧已可叠加（src 加载中亦可后续上框）
+  const idx = frames.value.findIndex((x) => x.kind === 'big' && x.bounds && x.src)
+  if (idx >= 0) active.value = idx
+}
 // 大图即时缩略帧上的 bbox 标记区域叠加（与影像地理范围同坐标系映射为像素矩形）
 const overlay = computed(() => {
   const f = cur.value
@@ -204,6 +240,76 @@ const overlay = computed(() => {
   const rh = ((b[3] - b[1]) / (n - s)) * H
   return { x, y, w: rw, h: rh }
 })
+
+// 动态矢量勾画/结果叠加：把实时勾画面 + 算法结果面 + 当前 bbox 提案映射到缩略图帧像素。
+// 帧本身不动，仅标记逐帧变化（问题一：bbox → 矢量面 动画 + 结果接入缩略图）。
+const polyOverlay = computed(() => {
+  const f = cur.value
+  if (!f || f.kind !== 'big' || !f.src || !f.bounds) return null
+  let paths = []
+  // ① 实时 VLM 工具循环快照（SSE vector_progress）
+  if (store.vectorProgress?.geojson) {
+    paths = paths.concat(polygonPaths(f, store.vectorProgress.geojson))
+  }
+  // ② 算法结果/最终勾画面（done 时落 store.resultRefineVector，轮询时随 params.refine_vector）
+  const resultGeo = store.resultRefineVector || store.refineVector
+  if (resultGeo) {
+    paths = paths.concat(polygonPaths(f, resultGeo))
+  }
+  // ③ 当前 bbox 提案（get_extent/add 等）虚线彩框
+  const liveBbox = bboxToRect(f, store.vectorProgress?.bbox)
+  return {
+    paths,
+    liveBbox,
+    hasMark: !!paths.length || !!liveBbox,
+  }
+})
+
+// ---------------- LIVE 动态执行模式（问题一：给勾画动画一个明确入口） ----------------
+// LIVE 底图帧：锁定首个可叠加的输入大图帧（优先带 bounds，否则兜底任意大图，保证本身恒可显）。
+// 注意【不随 execDyn 变化】——enterLive 要在 execDyn 置位之前取帧，若此处被 execDyn 反锁会自锁成 null。
+const liveFrame = computed(() => {
+  const bigs = frames.value.filter((f) => f.group === 'input' && f.kind === 'big' && f.src)
+  if (!bigs.length) return null
+  return bigs.find((f) => f.bounds) || bigs[0]
+})
+
+// LIVE 底图帧缺 bounds → 叠加无法锚定影像，改用兜底小地图 + 文本步进（恒可显动画）。
+const liveNoBounds = computed(() =>
+  execDyn.value && !!store.vectorProgress && !!(liveFrame.value) && !liveFrame.value.bounds)
+
+// 兜底小地图面集：自算外扩范围归一化 0-100 viewBox（miniVec），实时勾画面 + 结束后面集。
+const miniVec = computed(() => (execDyn.value ? unitPaths(store.vectorProgress?.geojson) : null))
+
+// 文本步进（几何之外的最低保障，动态执行模式下恒显示）：
+// 「● add_vector · 当前 3 面」；无实时事件时显示勾画面数或空态。
+const liveStep = computed(() => {
+  if (!execDyn.value) return null
+  const vp = store.vectorProgress
+  const n = vp?.n ?? (miniVec.value?.count ?? 0)
+  const action = (vp?.action || '').trim()
+  if (action) return `● ${action} · 当前 ${n} 面`
+  if (n) return `● 当前 ${n} 面`
+  return '● 等待勾画事件…'
+})
+
+// LIVE 入口：进入动态执行模式 → 锁定可叠加输入帧并设置 execDyn。
+function enterLive() {
+  if (!liveFrame.value) return
+  active.value = frames.value.indexOf(liveFrame.value)
+  execDyn.value = true
+}
+// 点任意普通帧 → 退出 LIVE 回到逐帧浏览
+function pickFrame(i) {
+  execDyn.value = false
+  active.value = i
+}
+
+// 动态勾画到达时：若已在 LIVE 模式保持视图不打断；否则自动跳到可叠加帧（既有行为）。
+watch(
+  () => !!store.vectorProgress,
+  (has) => { if (has && !execDyn.value) jumpToDrawableFrame() },
+)
 
 // 影像与叠加层同比例容器（aspect-ratio 撑开，避免 contain 错位）
 const stageStyle = computed(() => {
@@ -242,10 +348,11 @@ function collect(geom, out) {
   }
 }
 
-const vec = computed(() => {
-  const gj = cur.value?.data
-  if (!gj) return null
+// 把 GeoJSON 面片自算外扩范围归一化到 0-100 viewBox（不依赖影像地理 bounds）。
+// 既用于既有 GeoJSON 帧视图（vec），也用于 LIVE 无 bounds 兜底小地图（miniVec）。
+function unitPaths(gj) {
   const out = { pts: [], lines: [], polys: [] }
+  if (!gj) return null
   const features = gj.features || []
   features.slice(0, MAX_FEATURES).forEach((f) => collect(f.geometry, out))
   const coords = [
@@ -280,7 +387,9 @@ const vec = computed(() => {
       d: rings.map((r) => r.map(([x, y], i) => `${i ? 'L' : 'M'}${t(X(x))} ${t(Y(y))}`).join(' ') + ' Z').join(' '),
     })),
   }
-})
+}
+
+const vec = computed(() => unitPaths(cur.value?.data))
 
 const selFeat = ref(0)
 watch(
@@ -316,7 +425,8 @@ const feats = computed(() => cur.value?.data?.features || [])
         <i class="reg br" aria-hidden="true"></i>
 
         <template v-if="cur">
-          <div class="plate-tag mono" v-if="cur.kind === 'image'">{{ cur.group === 'input' ? 'INPUT · TIF → PNG' : 'TIF → PNG' }}</div>
+          <div class="plate-tag mono" v-if="execDyn && cur.kind === 'big'">LIVE · 动态勾画</div>
+          <div class="plate-tag mono" v-else-if="cur.kind === 'image'">{{ cur.group === 'input' ? 'INPUT · TIF → PNG' : 'TIF → PNG' }}</div>
           <div class="plate-tag mono" v-else-if="cur.kind === 'big' && cur.src">INPUT · 服务端缩略图</div>
           <div class="plate-tag mono" v-else-if="cur.kind === 'big' && cur.loading">INPUT · 生成缩略图中</div>
           <div class="plate-tag mono" v-else-if="cur.kind === 'big'">INPUT · 大图未预览</div>
@@ -325,16 +435,61 @@ const feats = computed(() => cur.value?.data?.features || [])
           <div class="plate-tag mono" v-else>INPUT · 无法预览</div>
 
           <div
-            v-if="cur.kind === 'image' || (cur.kind === 'big' && cur.src)"
+            v-if="execDyn && cur.kind === 'big' && cur.src"
+            class="stage live-stage" :class="{ 'with-mark': overlay || polyOverlay?.hasMark }"
+            :style="stageStyle" :key="cur.key"
+          >
+            <img :src="cur.src" :alt="cur.key" class="frame-img" />
+            <svg v-if="overlay || polyOverlay?.hasMark" class="bbox-overlay" :viewBox="`0 0 ${cur.width} ${cur.height}`"
+              preserveAspectRatio="none" aria-hidden="true"
+            >
+              <!-- 静态参数 bbox（既有） -->
+              <rect v-if="overlay" class="ov-bbox" :x="overlay.x" :y="overlay.y" :width="overlay.w" :height="overlay.h" />
+              <!-- 实时 bbox 提案（get_extent / add 等）虚线彩框 -->
+              <rect v-if="polyOverlay?.liveBbox" class="ov-live" :x="polyOverlay.liveBbox.x" :y="polyOverlay.liveBbox.y"
+                :width="polyOverlay.liveBbox.w" :height="polyOverlay.liveBbox.h" />
+              <!-- 动态勾画面 / 算法结果面（半透明红，逐帧动画） -->
+              <path v-for="(p, i) in (polyOverlay?.paths || [])" :key="'p' + i" class="ov-poly" :d="p.d" />
+            </svg>
+            <!-- LIVE 兜底小地图：底图缺 bounds（无法锚定影像）时，把勾画面自算外扩范围
+                 归一化渲染在右上角，保证不依赖影像几何也能逐帧看到勾画动画 -->
+            <div v-if="liveNoBounds" class="live-minimap">
+              <svg viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet" aria-label="动态勾画兜底小地图">
+                <g v-for="(p, i) in (miniVec?.polys || [])" :key="'mp' + i">
+                  <path :d="p.d" fill-rule="evenodd" class="mini-poly" />
+                </g>
+                <path v-for="(l, i) in (miniVec?.lines || [])" :key="'ml' + i" :d="l.d" class="mini-line" />
+              </svg>
+              <span class="mini-label mono">NO BOUNDS · 兜底小地图</span>
+            </div>
+            <!-- LIVE 文本步进行（几何之外的最低保障，动态执行模式下恒显示） -->
+            <span v-if="execDyn" class="live-step mono">{{ liveStep }}</span>
+            <span v-if="overlay" class="bbox-tag mono">标记区域 · BBOX</span>
+            <span v-else-if="polyOverlay?.hasMark" class="bbox-tag mono live">
+              {{ store.vectorProgress?.action ? `勾画中 · ${store.vectorProgress.action}` : '勾画/结果面' }}
+            </span>
+          </div>
+
+          <div
+            v-else-if="cur.kind === 'image' || (cur.kind === 'big' && cur.src)"
             class="stage" :class="{ 'with-mark': overlay }" :style="stageStyle" :key="cur.key"
           >
             <img :src="cur.src" :alt="cur.key" class="frame-img" />
-            <svg v-if="overlay" class="bbox-overlay" :viewBox="`0 0 ${cur.width} ${cur.height}`"
+            <svg v-if="overlay || polyOverlay?.hasMark" class="bbox-overlay" :viewBox="`0 0 ${cur.width} ${cur.height}`"
               preserveAspectRatio="none" aria-hidden="true"
             >
-              <rect :x="overlay.x" :y="overlay.y" :width="overlay.w" :height="overlay.h" />
+              <!-- 静态参数 bbox（既有） -->
+              <rect v-if="overlay" class="ov-bbox" :x="overlay.x" :y="overlay.y" :width="overlay.w" :height="overlay.h" />
+              <!-- 实时 bbox 提案（get_extent / add 等）虚线彩框 -->
+              <rect v-if="polyOverlay?.liveBbox" class="ov-live" :x="polyOverlay.liveBbox.x" :y="polyOverlay.liveBbox.y"
+                :width="polyOverlay.liveBbox.w" :height="polyOverlay.liveBbox.h" />
+              <!-- 动态勾画面 / 算法结果面（半透明红，逐帧动画） -->
+              <path v-for="(p, i) in (polyOverlay?.paths || [])" :key="'p' + i" class="ov-poly" :d="p.d" />
             </svg>
             <span v-if="overlay" class="bbox-tag mono">标记区域 · BBOX</span>
+            <span v-else-if="polyOverlay?.hasMark" class="bbox-tag mono live">
+              {{ store.vectorProgress?.action ? `勾画中 · ${store.vectorProgress.action}` : '勾画/结果面' }}
+            </span>
           </div>
 
           <template v-else-if="cur.kind === 'big'">
@@ -416,12 +571,26 @@ const feats = computed(() => cur.value?.data?.features || [])
             {{ g === 'input' ? 'INPUT' : 'OUTPUT' }}
             <template v-if="g === 'input' && store.uploadFiles.length > MAX_PREVIEWS">· {{ store.uploadFiles.length }}</template>
           </span>
+          <!-- 动态执行 LIVE 入口：INPUT 组内固定小格，点它进入 LIVE 模式看勾画逐帧动画。仅在存在可用输入大帧时渲染 -->
+          <button
+            v-if="g === 'input' && liveFrame"
+            class="frame-cell live-cell" :class="{ on: execDyn }" role="tab"
+            :aria-selected="execDyn" :aria-label="'动态执行 LIVE 视图'"
+            @click="enterLive"
+          >
+            <img v-if="liveFrame?.src" :src="liveFrame.src" alt="" />
+            <svg v-else class="cell-glyph big-glyph" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="4" y="5" width="16" height="14" stroke="currentColor" stroke-width="1.2" />
+              <path d="M4 18l4.5-4.5 3.5 3.5 3-3L20 18M9.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z" stroke="currentColor" stroke-width="1.2" />
+            </svg>
+            <span class="live-badge mono">LIVE</span>
+          </button>
           <button
             v-for="(f, i) in frames.filter((f) => f.group === g)" :key="f.key"
-            class="frame-cell" :class="{ on: frames.indexOf(f) === active }" role="tab"
+            class="frame-cell" :class="{ on: frames.indexOf(f) === active && !execDyn }" role="tab"
             :aria-selected="frames.indexOf(f) === active"
             :aria-label="`帧 ${frames.indexOf(f) + 1} · ${f.kind} · ${f.name || f.key}`"
-            @click="active = frames.indexOf(f)"
+            @click="pickFrame(frames.indexOf(f))"
           >
             <img v-if="f.kind === 'image' || (f.kind === 'big' && f.src)" :src="f.src" alt="" />
             <svg v-else-if="f.kind === 'geojson'" class="cell-glyph" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -543,6 +712,24 @@ const feats = computed(() => cur.value?.data?.features || [])
   stroke-dasharray: 7 4;
   vector-effect: non-scaling-stroke;
 }
+/* 实时 bbox 提案（动态勾画）：青绿虚线，区别于静态参数 bbox */
+.bbox-overlay .ov-live {
+  fill: rgba(96, 178, 162, .08);
+  stroke: rgba(96, 178, 162, .9);
+  stroke-dasharray: 5 3;
+  animation: ov-pulse 1.6s ease-in-out infinite;
+}
+/* 动态勾画面 / 结果面：半透明红填充 + 红描边，仅标记变化、图不动 */
+.bbox-overlay .ov-poly {
+  fill: rgba(214, 74, 60, .18);
+  stroke: rgba(214, 74, 60, .85);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  animation: ov-in .4s ease-out;
+}
+@keyframes ov-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ov-pulse { 50% { opacity: .4; } }
+.bbox-tag.live { background: rgba(96, 178, 162, .82); border-color: rgba(255,255,255,.35); }
 .bbox-tag {
   position: absolute;
   top: 8px;
@@ -723,6 +910,61 @@ const feats = computed(() => cur.value?.data?.features || [])
 }
 .frame-cell.on { border-color: var(--pine); box-shadow: 0 0 0 1px var(--pine); }
 .frame-cell:focus-visible { outline: 2px solid var(--pine); outline-offset: 1px; }
+
+/* ---------- LIVE 动态执行模式 ---------- */
+.stage.live-stage { box-shadow: 0 0 0 1px var(--pine), 0 0 0 3px rgba(74,155,132,.22), 0 0 24px rgba(74,155,132,.18); }
+.live-minimap {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 132px;
+  height: 132px;
+  background: rgba(23, 27, 31, .86);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 6px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  pointer-events: none;
+}
+.live-minimap svg { flex: 1; min-height: 0; width: 100%; }
+.mini-poly { fill: rgba(214, 74, 60, .30); stroke: rgba(214, 74, 60, .85); stroke-width: .25; }
+.mini-line { fill: none; stroke: rgba(214, 74, 60, .85); stroke-width: .3; }
+.mini-label { font-size: 8px; letter-spacing: .1em; color: var(--plate-ink); text-align: center; }
+.live-step {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  right: 48px;
+  font-size: 11px;
+  letter-spacing: .1em;
+  color: #f4f2ea;
+  background: rgba(23, 27, 31, .78);
+  border: 1px solid rgba(255, 255, 255, .22);
+  border-radius: 3px;
+  padding: 3px 8px;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-cell { position: relative; }
+.live-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  font-size: 8px;
+  letter-spacing: .06em;
+  color: #06222b;
+  background: var(--pine);
+  border-radius: 2px;
+  padding: 0 3px;
+  line-height: 1.5;
+  font-weight: 700;
+}
+.live-cell.on { border-color: var(--pine); box-shadow: 0 0 0 1px var(--pine), 0 0 0 3px rgba(74, 155, 132, .25); }
 
 @keyframes pulse { 50% { opacity: .35; } }
 @keyframes swell { from { opacity: 0; transform: scale(.985); } }

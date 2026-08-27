@@ -426,6 +426,8 @@ def _maybe_dispatch_review(sender, instance, **kwargs):
             return
         if (instance.result_data or {}).get("_workflow_run_id"):
             return  # WorkflowTool 流水线内任务：由 review 节点同步负责，免信号链双跑
+        if (instance.result_data or {}).get("_lead_owned"):
+            return  # Lead 编排自有任务：由可见的 lead_review_loop 单点审核，免信号链双跑
         prev = getattr(instance, "_prev_status", None)
         if prev == TaskResult.Status.SUCCESS:
             return  # 状态未迁移到 SUCCESS（审核/复核自身的保存）

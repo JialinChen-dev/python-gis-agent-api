@@ -44,13 +44,27 @@ def clip_tif_to_bbox_4326(src_path, out_path, bbox_4326):
 
 
 def tif_bounds_4326(tif_path):
-    """返回 TIF 地理矩形范围在 EPSG:4326 下的 [minlon, minlat, maxlon, maxlat]，失败返回 None。"""
+    """返回 TIF 地理矩形范围在 EPSG:4326 下的 [minlon, minlat, maxlon, maxlat]，失败返回 None。
+
+    __geographic 影像（WGS84 等，bounds 本就是经纬度）直接返回，不做 EPSG:4326 重投影——
+    规避本机 PROJ 数据库被 PostgreSQL 自带 proj.db 污染（布局版本不兼容）时
+    CRS.from_epsg('EPSG:4326') 查找失败、transform_bounds 抛异常 → bounds 恒 None 的坑。
+    """
     try:
         with rasterio.open(tif_path) as src:
             if src.crs is None:
                 return None
             left, bottom, right, top = src.bounds
-            w, s, e, n = transform_bounds(src.crs, "EPSG:4326", left, bottom, right, top)
+            if src.crs.is_geographic:
+                # 已经是地理经纬度（单位 degree）：返回源范围即近似 4326，跳过重投影
+                w, s, e, n = left, bottom, right, top
+            else:
+                try:
+                    w, s, e, n = transform_bounds(src.crs, "EPSG:4326", left, bottom, right, top)
+                except Exception:  # noqa: BLE001
+                    # PROJ 数据库缺失/损坏无法重投影：若源为地理影像仍直接返回近似范围，
+                    # 宁可给近似 bounds 叠加，也不让上传预览/结果叠加因 bounds=None 整体不可用
+                    return None
     except Exception:
         return None
     if w >= e or s >= n:

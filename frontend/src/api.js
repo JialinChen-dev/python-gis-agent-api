@@ -42,6 +42,12 @@ export function fetchTask(module, taskId) {
   return request(`/api/v1/${module}/tasks/${taskId}`)
 }
 
+// 任务输入文件的 4326 地理范围 + 像素尺寸（供 ResultViewer 把 bbox/精修面叠加到任务缩略图上，
+// 无需依赖上传时 __preview 的 bounds——旧任务/上传预览失败时也能补上）
+export function fetchTaskBounds(module, taskId, name) {
+  return request(`/api/v1/${module}/tasks/${taskId}/preview?bounds=1&file=${encodeURIComponent(name)}`)
+}
+
 // ---- 审核-反思-重跑闭环（plan §10.9）----
 // 人工复核：POST /api/v1/{module}/tasks/{id}/review（approve / reject + 修正参数重跑）
 export function submitTaskReview(module, taskId, { decision, correctedParams, feedback }) {

@@ -202,14 +202,14 @@ def register_default_workflows():
              "label": "结果审核",
              "task_id_ref": "execute.task_id",
              "auto_rerun": True},
-            # 7.5) 审核决策门★：Lead 读 review 结论（未达标/失败），决定回退 execute
-            #     （改参重跑）或接受转 report；叠加在 auto_rerun 之上的智能判断。
+            # 7.5) 审核决策门★：Lead 读 review 结论（未达标/失败），决定回退 execute/plan/refine
+            #     改参重跑，或回退 refine 补勾画；可带 params_delta 覆盖参数防空转。
             {"id": "gate_review", "type": "decision",
              "label": "Lead 决策：结果审核",
              "after": "review",
-             "targets": ["execute"],
+             "targets": ["execute", "plan", "refine"],
              "max_retry": 2,
-             "questions": ["审核未达标时是否回退 execute 改参重跑？"]},
+             "questions": ["审核未达标时是否回退 execute/plan/refine 改参重跑？"]},
             # 8) 生成报告：审核终态门控（REVIEWED / 无 review_data 的 SUCCESS）→
             #    同步幂等生成（复用 run_task_report_impl）。
             {"id": "report", "type": "report",

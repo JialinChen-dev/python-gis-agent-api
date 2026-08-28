@@ -945,30 +945,17 @@ def lead_rerun_decision(task, review, *, round_no=1, cancel_check=None):
       它看不到影像地理范围）；拿不出具体优化点 → 一律 accept（写明遗留问题），
       绝不空转烧 token（Q8/Q11 落地口径）；
     - **accept 也必给 grade/meets_minimum/conclusion**：结果分级 + 是否满足最低限度
-      （最低交付标准 = 无硬底线 + 软统计异常在预算内，§10.7 不拉高）为 UI 弹窗/审计留证据；
-    - **最低交付标准短路**：未命中硬底线且软统计异常（R03-R07）在预算内 → 直接 accept，
-      不再调 Lead LLM 决策（省 token；影像固有软特征重跑无法优化，硬判打回空转）。
-      只计 L0 规则 trigger，VLM 视觉异常照常升级；
-    - 失败/非法响应 → 降级 accept（不自动重跑、绝不抛、绝不卡停，由用户定夺）。
+      （v3 §10.7 最低交付标准 = **整体达成度语义**：大体合理、错误率低，主观 ~85%+ 即达标；
+      不再用「无硬底线 + 软统计异常预算内」的确定性公式——v2 预算制已弃用）为报告/审计留证据；
+    - **唯一硬底线 R01（产物文件缺失，系统级）**：由 review_task / lead_review_gate 在调本函数
+      前已直接转人工，本函数**不处理 R01**（不裁决、不吞）；
+    - **空面（R02）必须严谨归因**：先看审核摘要中的空面归因证据（`empty_attribution`：
+      合理空/异常空/无法归因）——合理空（影像无目标）→ accept 并写明「建议用户确认/换图」；
+      异常空 → 仅当有可落地 params_delta 才 rerun；无法归因 → 不得自行假定合理空，转用户；
+    - 软统计/视觉软异常并入整体达成度考量，不单独否决；失败/非法响应 → 降级 accept
+      （不自动重跑、绝不抛、绝不卡停，由用户定夺）。
     """
     from apps.agent.util.llm_client import LlmError
-
-    # §10.7 最低交付标准短路（确定性、零 LLM）：软统计异常在预算内即接受，免空转烧 token
-    from apps.agent.agents.review.rules import meets_minimum
-
-    gate_on = getattr(settings, "REVIEW_MINIMUM_GATE", True) is not False
-    budget = int(getattr(settings, "REVIEW_MIN_SOFT_BUDGET", 2))
-    min_result = meets_minimum((review or {}).get("triggers") or [], soft_budget=budget) \
-        if gate_on else {"ok": False, "stats": [], "blockers": []}
-    if min_result["ok"] and min_result["stats"]:
-        return {
-            "action": "accept", "grade": "中", "meets_minimum": True,
-            "reason": "结果满足最低交付标准（软统计异常在预算内"
-                      + f"：{', '.join(min_result['stats'])})，直接接受",
-            "optimization": "", "params_delta": {},
-            "conclusion": "满足最低交付标准，接受当前结果",
-            "soft_stats": min_result["stats"],
-        }
 
     summary = _review_summary_text(task, review)
     system_prompt = _lead_review_rerun_system_prompt()

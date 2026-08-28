@@ -131,6 +131,7 @@ class LoadResultSummaryTool(Tool):
         stats = load_task_statistics(task)
         result_files = list(task.result_files.keys()) if isinstance(task.result_files, dict) else []
         review = dict(task.review_data or {})
+        rd = dict(task.result_data or {})
         visual_desc = _vlm_visual_description(task, cancel_check=(ctx or {}).get("cancel_check"))
         return {
             "task_id": task.id,
@@ -140,6 +141,9 @@ class LoadResultSummaryTool(Tool):
             "stats": stats,
             "result_files": result_files,
             "review": review,
+            # v3 §10.7：Lead 裁决接受时写入的「遗留/优化建议」（如合理空→建议换图），报告需带出
+            "optimization_note": rd.get("optimization_note") or "",
+            "result_conclusion": rd.get("conclusion") or "",
             "visual_desc": visual_desc,
         }
 

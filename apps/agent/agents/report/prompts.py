@@ -138,12 +138,17 @@ def build_report_user_prompt(task_brief, materials, visual_desc, history):
         parts.append("结果文件清单：" + "、".join(str(f) for f in mfiles))
     parts.append(f"文件清单已如上。\n")
     review = (materials or {}).get("review") or {}
+    opt_note = (materials or {}).get("optimization_note") or ""
     if review:
         parts.append(
             f"【审核信息】verdict={review.get('verdict', '未知')}；"
-            f"conclusion={review.get('conclusion') or '无'}；"
-            f"原因={review.get('reason') or '无'}\n"
+            f"conclusion={review.get('conclusion') or (materials or {}).get('result_conclusion') or '无'}；"
+            f"原因={review.get('reason') or '无'}"
+            + (f"；遗留/优化建议={opt_note}" if opt_note else "")
+            + "\n"
         )
+    elif opt_note:
+        parts.append(f"【审核信息】遗留/优化建议={opt_note}\n")
     parts.append(f"【视觉描述】{visual_desc or '（未提供视觉描述，仅依据统计数据撰写。）'}\n")
     if history and isinstance(history, dict) and history.get("items"):
         items = []

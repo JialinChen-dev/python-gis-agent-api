@@ -134,6 +134,34 @@ class ReviewAgent(BaseAgent):
             hard, triggers, unexpected, visual, vlm_degraded, stats,
         )
 
+        # 4.1 v3 §10.7 空面归因（Q9 严谨性硬要求）：R02 空面必须区分「合理空（影像无目标，
+        # 正常无问题）」vs「异常空（算法/参数漏检或影像质量问题）」，且**判断必须严谨细致**。
+        # - VLM 可用且 verdict=normal 且无 missed_feature 指控 → 合理空（可接受，报告建议换图）；
+        # - VLM 指控漏检/视觉异常（missed_feature/光照/遮挡）→ 异常空（Lead 决策：有落地参数才重跑）；
+        # - VLM 不可用/降级/未启用 → **unattributed（不能静默假定合理空）**：由 Lead 转用户定夺。
+        # 产物文件缺失（R01）不进此归因——它是系统级异常（连产物都没有），由 review_task 直接转人工。
+        empty_attribution = None
+        if any((t or {}).get("rule_id") == "R02" for t in triggers):
+            if visual is None:
+                empty_attribution = {
+                    "kind": "unattributed",
+                    "basis": "空面但 VLM 视觉复核不可用/未启用，无法严谨归因，交由 Lead/用户裁决",
+                }
+            elif visual.get("verdict") == "normal" and not any(
+                (i or {}).get("type") == "missed_feature" for i in (visual.get("issues") or [])
+            ):
+                empty_attribution = {
+                    "kind": "reasonable_empty",
+                    "basis": "VLM 复核正常且无漏检指控：影像内未见目标，空面属合理结果（可接受，报告建议用户确认/换图）",
+                }
+            else:
+                empty_attribution = {
+                    "kind": "abnormal_empty",
+                    "basis": "VLM 视觉归因存在异常（verdict=" + str(visual.get("verdict"))
+                            + "，issues=" + str([(i or {}).get("type") for i in (visual.get("issues") or [])])
+                            + "）：疑似算法/参数漏检或影像质量问题",
+                }
+
         # 5. 收敛评分（P4：severity 加权）
         score = review_rules.triggers_score(triggers)
 
@@ -152,6 +180,7 @@ class ReviewAgent(BaseAgent):
             "reason": reason,
             "conclusion": conclusion,
             "visual": visual,
+            "empty_attribution": empty_attribution,
         }
 
     def _visual_triggers(self, visual, module):

@@ -19,16 +19,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# ---- 最低交付标准（Lead review 决策门短路，§10.7「质量门不拉高」）----
-# 与 L0 规则同源，但作为「可接受的交付底线」**主动降低高度、给出显式限度**：
-# - **硬底线（一票否决，绝不达标）**：产物缺失(R01)/空面(R02)/物理合理域越界(hard)——这些
-#   意味着无可交付物或数值不可信，无法作为交付，必须重跑或转人工；
-# - **统计/分布软异常（R03-R07）默认不再判不达标**：方差趋零/P95 离群/面积离群/零占比高/NaN
-#   多数是影像固有特征，重跑无法优化，硬按 not_meet 打回只会空转烧 token。设显式预算
-#   `MIN_SOFT_BUDGET`（条数），未超预算即视为满足最低交付标准 → 决策门短路 accept，不再调
-#   Lead LLM（省 token）；超过预算才进入 LLM/用户定夺。
-# - 只计 L0 规则 trigger（source != vlm）；VLM 视觉异常（光照/边界/遮挡）可修正性强，
-#   仍照旧升级，不影响视觉类可优化项。
+# ---- 最低交付标准（Lead review 决策门，v3 语义：整体达成度口径，§10.7 修订）----
+# 与 L0 规则同源，作为「可接受的交付底线」——**v3 起不再用「条数预算/一票否决」确定性短路**，
+# 改由 Lead LLM 按**整体达成度**语义裁决（大体合理、错误率低，主观 ~85%+ 即 meets_minimum=true）：
+# - **唯一保留的硬底线 = R01 产物文件缺失**（连产物文件都没有 = 系统级异常，无可交付可言）：
+#   review_task 直接转人工，不调 Lead LLM；物理合理域越界（R10）当前空表暂不判，后续增补需人工确认；
+# - **R02 空面/无标记降为 soft**：空面常是「影像本身无目标/正常无问题」或影像问题，重跑一般无法
+#   优化 → 由 VLM 视觉复核 + Lead LLM **严谨归因**（合理空 vs 异常空）：合理空 → accept + 写报告
+#   建议用户确认/换图；异常空 → 仅当有可落地 params_delta 时才 rerun（绝不空转）；
+# - **统计/分布软异常（R03-R07）与视觉软异常（V01）并入整体达成度考量，不单独否决**；
+#   `MIN_SOFT_BUDGET` 保留但仅作证据/审计参考，不再作短路判据（v2 预算制已弃用）。
 
 # severity 权重（P4 加权收敛）：hard=3 / soft=1（`SEVERITY_WEIGHT`）。
 SEVERITY_WEIGHT = {"hard": 3, "soft": 1}
@@ -127,11 +127,11 @@ def _generic_rules(module):
         },
     })
 
-    # R02 空面（硬错误）：GeoJSON 产物存在但 0 面
+    # R02 空面（v3 起 soft：影像语义，交 VLM/Lead 严谨归因合理空/异常空——不再一票否决）
     rules.append({
         "id": "R02",
         "name": "检出结果为空",
-        "severity": "hard",
+        "severity": "soft",
         "scope": "completeness",
         "root_cause": ROOT_CAUSE_EMPTY_RESULT,
         "check": lambda stats: (

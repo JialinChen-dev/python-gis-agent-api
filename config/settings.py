@@ -370,10 +370,11 @@ REVIEW_CONVERGENCE_WINDOW = int(os.environ.get("REVIEW_CONVERGENCE_WINDOW", "2")
 REVIEW_VLM_MAX_SIDE = int(os.environ.get("REVIEW_VLM_MAX_SIDE", "1024"))
 # 审核栅格统计降采样边长（内存有界）
 REVIEW_STATS_MAX_SIDE = int(os.environ.get("REVIEW_STATS_MAX_SIDE", "512"))
-# 最低交付标准（§10.7 质量门不拉高）：软统计异常（R03-R07）条数预算，未超预算即视为满足
-# 最低交付 → Lead review 决策门（SSE 环 + 信号链）短路 accept，不调 Lead LLM（省 token）
+# 【弃用 v3 §10.7，仅保留定义兼容旧环境变量】REVIEW_MIN_SOFT_BUDGET / REVIEW_MINIMUM_GATE：
+# 最低交付标准已改由 Lead LLM 按**整体达成度**语义裁决（大体合理、错误率低，主观 ~85%+ 即达标），
+# 不再用「软异常条数预算 + 一票否决」的确定性短路（v2 预算制已弃用）；代码（tasks/review.py、
+# agents/lead/review_loop.py、agents/lead/orchestrate.py）已停止读取本组配置。
 REVIEW_MIN_SOFT_BUDGET = int(os.environ.get("REVIEW_MIN_SOFT_BUDGET", "2"))
-# 最低交付标准短路总开关：false = 禁用短路，一律走既有 Lead LLM 决策（回归对照）
 REVIEW_MINIMUM_GATE = os.environ.get("REVIEW_MINIMUM_GATE", "true").lower() in ("1", "true", "yes")
 
 # === Report Agent：AI 报告生成 + 交互式问答（plan §13，阶段八）===

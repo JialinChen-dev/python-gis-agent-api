@@ -12,7 +12,9 @@
       （`_re_enqueue_task`：更新 params、status→PENDING、refine_rounds+1、沿用原图，
       不新建子任务、无 parent 链）；params_delta 过模块 schema（P6）、bbox 键须与
       TIF 范围相交（防占位符毒参）；
-    - Lead 裁决 accept / 无落地参数 / 达上限 / 收敛判停 → PENDING_REVIEW
+    - Lead 裁决 accept（v3 §10.7 整体达成度大体合理，主观 ~85%+）→ **直接 REVIEWED**
+      + `result_data.optimization_note`（报告带出"遗留与换图建议"，用户按报告调整影像）；
+    - 无落地参数 / 达上限 / 收敛判停 / R01 产物缺失（系统级） → PENDING_REVIEW
       （**告知用户由用户定夺**：前端弹窗二选一「按建议重跑/接受当前结果」，绝不卡停降级循环）。
 - **审计**：每次采纳/重跑写父任务 stage_log（stage="review"，扩展键 agent/latency_ms）。
 
@@ -44,16 +46,6 @@ def _auto_rounds():
 
 def _convergence_window():
     return int(getattr(settings, "REVIEW_CONVERGENCE_WINDOW", 2))
-
-
-def _minimum_gate_enabled():
-    """最低交付标准短路总开关（§10.7）：false 关闭，走既有 Lead LLM 决策（回归对照）。"""
-    return getattr(settings, "REVIEW_MINIMUM_GATE", True) is not False
-
-
-def _minimum_soft_budget():
-    """最低交付标准下软异常（R03-R07 + V01 视觉 soft）条数预算。"""
-    return int(getattr(settings, "REVIEW_MIN_SOFT_BUDGET", 2))
 
 
 # ---------------- 主流程 ----------------
@@ -89,22 +81,12 @@ def review_task(task_id, *, auto_rerun=True):
                              latency_ms=round((time.time() - started) * 1000, 1))
         return task, review
 
-    # ---- 最低交付标准短路（§10.7 质量门不拉高）：未命中硬底线且软异常（含视觉 V01）
-    # ---- 在预算内 → 直接接受当前结果（REVIEWED，mark_delivery），不再调 Lead LLM 决策、
-    # ---- 也不转 pending_review。与 lead_review_gate / lead_rerun_decision 同一门槛共用。
-    if _minimum_gate_enabled():
-        from apps.agent.agents.review.rules import meets_minimum
-        min_result = meets_minimum(review.get("triggers") or [], soft_budget=_minimum_soft_budget())
-        if min_result["ok"] and min_result["stats"]:
-            task.status = TaskResult.Status.REVIEWED
-            rd = dict(task.result_data or {})
-            rd["conclusion"] = f"满足最低交付标准（软异常在预算内：{', '.join(min_result['stats'])}），接受当前结果"
-            rd["_minimum_accept"] = True
-            task.result_data = rd
-            task.save(update_fields=["status", "result_data"])
-            task.add_stage_event("review", "满足最低交付标准，接受当前结果", agent="review",
-                                 latency_ms=round((time.time() - started) * 1000, 1))
-            return task, review
+    # ---- v3 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
+    # ---- 直接转人工，不调 Lead LLM 决策（唯一保留的"硬底线"，非影像语义）；
+    # ---- 空面（R02）已降 soft：属影像语义，交由 Lead LLM 严谨归因（合理空/异常空）裁决。
+    if any(isinstance(t, dict) and t.get("rule_id") == "R01" for t in (review.get("triggers") or [])):
+        _mark_human(task, "产物文件缺失（R01，系统级异常），转人工复核")
+        return task, review
 
     # ---- 不达标：Lead 决策（Lead 是主要决策人/关键评定专家）----
     r = task.refine_rounds
@@ -126,13 +108,18 @@ def review_task(task_id, *, auto_rerun=True):
 
     decision = _lead_rerun_decision(task, review, round_no=r + 1)
     if decision.get("action") != "rerun":
-        # Lead 裁决「接受」或决策不可用：带分级/遗留说明转用户终审（不卡停、不降级循环）
-        _mark_human(
-            task,
-            f"Lead 裁决接受当前结果（grade={decision.get('grade')}，"
+        # v3 §10.7：Lead 裁决「接受」（整体达成度大体合理、错误率低，主观 ~85%+）→
+        # **直接 REVIEWED**（不再转人工弹窗；唯二转人工保留：R01 产物缺失 / 无落地参数 /
+        # 达上限 / 收敛判停 / 手动端点）。分级/遗留/优化写入 result_data —— 报告节点自动带出
+        # 「遗留与换图建议」，用户此后按报告调整影像即可（重跑治不了影像问题，不再空转）。
+        note = (
+            f"Lead 裁决接受（grade={decision.get('grade')}，"
             f"meets_minimum={decision.get('meets_minimum')}）：{decision.get('reason') or ''}"
-            + (f"；遗留：{decision.get('optimization') or ''}" if decision.get("optimization") else ""),
         )
+        opt = (decision.get("optimization") or "").strip()
+        if opt:
+            note += f"；遗留：{opt}"
+        _mark_reviewed(task, review, note=note, optimization=opt)
         return task, review
 
     new_params, dropped = _apply_lead_delta(task, decision)
@@ -171,6 +158,31 @@ def _mark_human(task, reason):
     task.review_data["pending_review_reason"] = reason
     task.save(update_fields=["status", "review_data"])
     task.add_stage_event("review", reason, agent="review")
+    return task
+
+
+def _mark_reviewed(task, review, *, note="", optimization=""):
+    """v3 §10.7：Lead 裁决「接受」（整体达成度大体合理）→ **直接 REVIEWED**。
+
+    - 不再转人工弹窗（用户确认：达到最低限度即通过，遗留/优化写进流程结果报告）；
+    - 结论与遗留优化（`result_data.conclusion` / `result_data.optimization_note`）
+      由报告节点自动带出；R01 产物缺失仍走 `_mark_human`（唯一系统级兜底）。
+    """
+    task.status = TaskResult.Status.REVIEWED
+    rd = dict(task.result_data or {})
+    conclusion = (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"
+    if note:
+        conclusion = f"{conclusion}（{note}）"
+    rd["conclusion"] = conclusion
+    if optimization:
+        rd["optimization_note"] = optimization
+    else:
+        rd.pop("optimization_note", None)
+    task.result_data = rd
+    task.save(update_fields=["status", "result_data"])
+    task.add_stage_event(
+        "review", f"Lead 裁决接受当前结果（总体达成度大体合理）", agent="review",
+    )
     return task
 
 

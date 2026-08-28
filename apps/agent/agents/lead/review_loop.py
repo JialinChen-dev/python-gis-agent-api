@@ -12,7 +12,7 @@
   `review.py:_apply_lead_delta`，过模块 schema / bbox 与 TIF 相交门控）；无落地
   参数、参数未实质变化的轮**绝不盲跑**，转用户定夺——定点治「一直重跑没意见、
   最后终止无法推进」。
-- **质量门不松**：仅 `verdict == pass` 或**用户明确接受**才置 REVIEWED；不设「跑满 N 轮自动放行」。
+- **质量底线不虚设（v3 §10.7）**：`verdict == pass` / **Lead 裁决接受**（整体达成度大体合理、错误率低，主观 ~85%+）/ **用户明确接受** → REVIEWED；不设「跑满 N 轮自动放行」；软统计异常与视觉软异常**并入整体达成度**裁决，不单独一票否决（唯一硬底线 = R01 产物文件缺失，系统级转人工）。
 - **流程透明**：每轮发 `review_round_start / lead_exec / review_started / review_round /
   review_done` 事件，携带未达标标准(triggers)/审核建议(suggestions)/下轮参数修正(delta)；
   非决定性轮经 confirm_handler 弹窗，用户可批改喂反馈。
@@ -33,14 +33,8 @@ def _auto_rounds():
     return int(getattr(settings, "LEAD_REVIEW_AUTO_ROUNDS", 2))
 
 
-def _is_minimum_gate_enabled():
-    """最低交付标准短路总开关（§10.7）：false 关闭，走既有 Lead LLM 决策（回归对照）。"""
-    return getattr(settings, "REVIEW_MINIMUM_GATE", True) is not False
-
-
-def _minimum_soft_budget():
-    """最低交付标准下软统计异常（R03-R07）条数预算（默认 2）。"""
-    return int(getattr(settings, "REVIEW_MIN_SOFT_BUDGET", 2))
+# ---- v3 §10.7：最低交付标准不再用「条数预算/一票否决」确定性短路（v2 预算制已弃用）；
+# ---- 改由 Lead LLM 按整体达成度语义裁决（大体合理、错误率低，主观 ~85%+ 即达标）。
 
 
 def _review_only(task):
@@ -108,23 +102,13 @@ def lead_review_gate(task, review, *, auto_budget=0, lead_decision=None):
         return {"action": "accept", "verdict": verdict,
                 "reason": (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"}
 
-    # 最低交付标准短路（§10.7 质量门不拉高）：未命中硬底线且软统计异常在预算内 → 直接接受
-    # 当前结果，不再调 Lead LLM 决策（省 token）。只计 L0 规则 trigger；VLM 视觉异常照常升级。
-    if (_is_minimum_gate_enabled()
-            and (lead_decision is None or not isinstance(lead_decision, dict))):
-        from apps.agent.agents.review.rules import meets_minimum
-        min_result = meets_minimum(
-            (review or {}).get("triggers") or [], soft_budget=_minimum_soft_budget())
-        # 仅在确实有软统计 trigger 且未超预算时短路（triggers 全空是 degenerate，不静默吞）
-        if min_result["ok"] and min_result["stats"]:
-            return {
-                "action": "accept", "verdict": verdict,
-                "meets_minimum": True,
-                "reason": "结果满足最低交付标准（软统计异常在预算内"
-                          + f"：{', '.join(min_result['stats'])})，直接接受",
-                "soft_stats": min_result["stats"],
-                "suggestions": (review or {}).get("suggestions") or [],
-            }
+    # v3 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
+    # 直接转用户/人工定夺，不调 Lead LLM 决策（唯一保留的硬底线，非影像语义）；
+    # 空面（R02）已降 soft：影像语义，交由 Lead LLM 严谨归因（合理空/异常空）裁决。
+    if any(isinstance(t, dict) and t.get("rule_id") == "R01" for t in (review.get("triggers") or [])):
+        return {"action": "ask_user", "verdict": verdict,
+                "reason": "产物文件缺失（R01，系统级异常），交由用户定夺",
+                "suggestions": (review or {}).get("suggestions") or []}
 
     from apps.agent.tasks.review import _apply_lead_delta, _lead_rerun_decision
 
@@ -207,14 +191,23 @@ def _parse_param_overrides(feedback):
     return out
 
 
-def _mark_reviewed(task, review, *, note=""):
-    """用户或审核通过 → 置 REVIEWED + 写 conclusion（显式持久化 status）。"""
+def _mark_reviewed(task, review, *, note="", optimization=""):
+    """用户定夺或 Lead 裁决接受 → 置 REVIEWED + 写 conclusion（显式持久化 status）。
+
+    v3 §10.7：Lead 裁决接受（整体达成度大体合理）时把遗留/优化写进
+    `result_data.optimization_note` —— 流程结果报告自动带出「遗留与换图建议」，
+    用户按报告调整影像即可（重跑治不了影像问题，不再空转）。
+    """
     task.status = task.Status.REVIEWED
     rd = dict(task.result_data or {})
     conclusion = (review or {}).get("conclusion") or review.get("reason") or "审核通过"
     if note:
         conclusion = f"{conclusion}（{note}）"
     rd["conclusion"] = conclusion
+    if optimization:
+        rd["optimization_note"] = optimization
+    else:
+        rd.pop("optimization_note", None)
     task.result_data = rd
     task.save(update_fields=["status", "result_data"])
     task.add_stage_event("review", f"审核通过：{conclusion}", agent="review")
@@ -345,6 +338,22 @@ def run_lead_review_loop(module, params, tif_path, ctx, *,
         # 未达标 → 决策门
         auto_budget = max(0, auto_rounds - (round_no - 1))
         gate = lead_review_gate(task, review, auto_budget=auto_budget)
+        if gate["action"] == "accept":
+            # v3 §10.7：Lead 裁决「接受」（整体达成度大体合理，主观 ~85%+）→ **直接 REVIEWED**，
+            # 不再弹窗转用户（遗留/优化写进报告，用户按报告换图/调整影像即可）。
+            _mark_reviewed(
+                task, review,
+                note=gate.get("reason") or "Lead 裁决接受当前结果",
+                optimization=gate.get("optimization_note") or "")
+            accepted = task
+            status = "accepted"
+            if event_sink:
+                event_sink("review_done", {
+                    "round": round_no, "task_id": task_id, "verdict": verdict,
+                    "conclusion": gate.get("reason") or "Lead 裁决接受当前结果",
+                    "source": "lead"})
+            break
+
         if gate["action"] == "rerun":
             current = gate["new_params"]
             if event_sink:

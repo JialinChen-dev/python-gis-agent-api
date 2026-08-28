@@ -38,6 +38,8 @@ from .prompts import (
     _converge_user_prompt,
     _lead_gate_system_prompt,
     _lead_gate_user_prompt,
+    _lead_review_rerun_system_prompt,
+    _lead_review_rerun_user_prompt,
 )
 
 logger = logging.getLogger(__name__)
@@ -928,6 +930,91 @@ def run_lead_gate(node_label, summary_text, *, targets=None, retry_budget_left=0
         logger.warning("Lead 节点决策解析失败，降级 continue")
         return {"action": "continue", "reason": "Lead 决策不可用"}
     return data
+
+
+def lead_rerun_decision(task, review, *, round_no=1, cancel_check=None):
+    """Lead 审核-重跑决策（关键评定专家；非 workflow 信号链与 Lead 循环共用）。
+
+    读 review agent 输出的纯文本审核摘要（verdict/triggers/suggestions/convergence）
+    + 当前任务参数 → Lead 裁决：
+      {action: "rerun"|"accept", grade, meets_minimum, reason, optimization,
+       params_delta, conclusion}。
+
+    - **rerun 必须有意义**：Lead 必须同时给出 reason（重跑原因）与 optimization
+      （本轮优化/修正什么），params_delta 只列需要变化的键（不输出 bbox/经纬度——
+      它看不到影像地理范围）；拿不出具体优化点 → 一律 accept（写明遗留问题），
+      绝不空转烧 token（Q8/Q11 落地口径）；
+    - **accept 也必给 grade/meets_minimum/conclusion**：结果分级 + 是否满足最低限度
+      （L0 硬规则全过即基本盘）为 UI 弹窗/审计留证据；
+    - 失败/非法响应 → 降级 accept（不自动重跑、绝不抛、绝不卡停，由用户定夺）。
+    """
+    from apps.agent.util.llm_client import LlmError
+
+    summary = _review_summary_text(task, review)
+    system_prompt = _lead_review_rerun_system_prompt()
+    user_prompt = _lead_review_rerun_user_prompt(
+        task.module, round_no,
+        int(getattr(settings, "REVIEW_MAX_ROUNDS", 3)),
+        summary, task.params or {},
+    )
+    try:
+        raw = _orchestrator_chat(
+            [{"role": "system", "content": system_prompt},
+             {"role": "user", "content": user_prompt}],
+            cancel_check=cancel_check,
+            model=getattr(settings, "REVIEW_LEAD_MODEL", None) or None,
+        )
+    except LlmError as exc:
+        logger.warning("Lead 审核重跑决策不可用，降级 accept: %s", exc)
+        return {"action": "accept", "grade": "中", "meets_minimum": True,
+                "reason": f"Lead 决策不可用：{exc}", "optimization": "",
+                "params_delta": {}, "conclusion": "Lead 决策不可用，按可接受处理（请人工复核）"}
+    data = _parse_json_dict(raw)
+    if not data or data.get("action") not in ("rerun", "accept"):
+        logger.warning("Lead 审核重跑决策解析失败，降级 accept")
+        return {"action": "accept", "grade": "中", "meets_minimum": True,
+                "reason": "Lead 决策解析失败，按可接受处理", "optimization": "",
+                "params_delta": {}, "conclusion": "Lead 决策解析失败，按可接受处理（请人工复核）"}
+    data.setdefault("grade", "中")
+    data.setdefault("meets_minimum", True)
+    data.setdefault("params_delta", {})
+    data.setdefault("optimization", "")
+    data.setdefault("conclusion", "")
+    if not isinstance(data["params_delta"], dict):
+        data["params_delta"] = {}
+    return data
+
+
+def _review_summary_text(task, review):
+    """把 review dict 压成纯文本摘要（Lead 决策只读文本，几百 token，不重复看图）。"""
+    review = dict(review or {})
+    parts = [f"verdict={review.get('verdict')}"]
+    if review.get("reason"):
+        parts.append(f"reason={review['reason']}")
+    triggers = review.get("triggers") or []
+    for t in triggers[:5]:
+        if not isinstance(t, dict):
+            continue
+        parts.append(
+            f"trigger:{t.get('rule_id')}({t.get('severity')}) {t.get('name') or ''}"
+            + (f" ev={t.get('evidence') or ''}" if t.get("evidence") else "")
+        )
+    suggs = [
+        s for s in (review.get("suggestions") or []) if isinstance(s, dict) and s.get("action")
+    ]
+    for s in suggs[:3]:
+        target = s.get("target") or ""
+        action = s.get("action") or ""
+        if s.get("value") is not None:
+            parts.append(f"suggestion:{target}={s.get('value')}({action})")
+        else:
+            parts.append(f"suggestion:{target}({action})")
+    conv = review.get("convergence") or {}
+    if conv.get("score") is not None:
+        parts.append(f"score={conv['score']}")
+        if conv.get("trend"):
+            parts.append(f"trend={conv['trend']} delta={conv.get('score_delta')}")
+    return "；".join(parts) or "（无审核摘要）"
 
 
 # ================= §12.6 主循环 =================

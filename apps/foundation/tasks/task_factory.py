@@ -184,3 +184,30 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
     except Exception:
         logger.exception("Failed to enqueue task %s", task.id)
     return task.id
+
+
+def re_enqueue_task(task, params=None):
+    """同任务重新入队（审核-重跑改造：不再创建子任务/无 parent 链）。
+
+    更新 params（缺省沿用当前 task.params）、status→PENDING、refine_rounds+1、
+    沿用既有 input_files（原图不复制——同任务目录存活，无 cleanup 删图风险）、
+    复用模块自有任务入队逻辑（与 create_task_and_enqueue 同源）。
+    返回 task；异常/入队失败返回 None（调用方转用户定夺，绝不抛）。
+    """
+    from apps.foundation.models import TaskResult
+
+    try:
+        task.params = dict(params or task.params or {})
+        task.status = TaskResult.Status.PENDING
+        task.error_message = ""
+        task.refine_rounds = (task.refine_rounds or 0) + 1
+        task.save(update_fields=["params", "status", "error_message", "refine_rounds"])
+    except Exception:  # noqa: BLE001 —— 更新失败不抛，由调用方转用户
+        logger.exception("re_enqueue_task 更新任务状态失败（task %s）", getattr(task, "id", None))
+        return None
+    try:
+        _default_enqueue(task.module, task.id, task.input_files or [], task.params)
+    except Exception:  # noqa: BLE001
+        logger.exception("re_enqueue_task 入队失败（task %s）", getattr(task, "id", None))
+        return None
+    return task

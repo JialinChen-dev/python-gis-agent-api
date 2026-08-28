@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
-"""审核-反思-重跑闭环：Celery 任务链 + 信号钩子（plan §10.2/§10.6/§10.7，P4/P5/P6/P8）。
+"""审核-反思-重跑闭环：Lead 主决策 + 同任务重入队（plan §10.2/§10.6/§10.7，P4/P5/P6/P8，审核模式切换 v2）。
 
 - **信号钩子**（`register_signals`，由 AppConfig.ready() 调用）：TaskResult 迁移到
   SUCCESS 时自动入队 `run_task_review`（`REVIEW_ENABLED` + `REVIEW_TASK_HOOK` 守卫，
-  终态 REVIEWED/REJECTED/PENDING_REVIEW 不再审）；重跑子任务 SUCCESS 同样触发（round+1）；
+  终态 REVIEWED/REJECTED/PENDING_REVIEW 不再审）；同任务重入队后再次 SUCCESS 同样触发（round+1）；
 - **run_task_review**：调 review agent（get_agent("review").run）→ 落 `review_data`
   （含 round/triggers/suggestions/convergence）→ 按 verdict 决策：
   - pass → REVIEWED + `result_data.conclusion`（UX4）；
-  - fail → 达上限 / 需人工确认 / 收敛判停 / 建议冲突 → PENDING_REVIEW（转人工终审）；
-          否则自动重跑：建议过模块 JSON Schema 校验（P6）+ 防抖动方向守卫 + region bbox
-          覆盖（P5 子图重跑）→ create_task_and_enqueue 子任务（refine_rounds+1、
-          parent_task_id 链接、立即复制原图进子任务 uploads 防 cleanup 删图）。
+  - fail → **Lead 主决策**（Lead 是关键评定专家，只读文本审核摘要）：
+    - Lead 裁决 rerun 且给出可落地 params_delta → **同任务重新入队**
+      （`_re_enqueue_task`：更新 params、status→PENDING、refine_rounds+1、沿用原图，
+      不新建子任务、无 parent 链）；params_delta 过模块 schema（P6）、bbox 键须与
+      TIF 范围相交（防占位符毒参）；
+    - Lead 裁决 accept / 无落地参数 / 达上限 / 收敛判停 → PENDING_REVIEW
+      （**告知用户由用户定夺**：前端弹窗二选一「按建议重跑/接受当前结果」，绝不卡停降级循环）。
 - **审计**：每次采纳/重跑写父任务 stage_log（stage="review"，扩展键 agent/latency_ms）。
 
-红线（§10.7）：任何异常 → 降级（不改判/转人工），绝不向上抛；LlmCancelled 不适用本链路
+红线（§10.7）：任何异常 → 降级（不改判/转用户），绝不向上抛；LlmCancelled 不适用本链路
 （后台任务链无用户连接，取消经 REVIEW_ENABLED 总开关 + 人工复核 API）。
 """
 import logging
@@ -76,40 +79,51 @@ def review_task(task_id, *, auto_rerun=True):
                              latency_ms=round((time.time() - started) * 1000, 1))
         return task, review
 
-    # ---- 不达标：决策 自动重跑 / 转人工 ----
+    # ---- 不达标：Lead 决策（Lead 是主要决策人/关键评定专家）----
+    r = task.refine_rounds
     if not auto_rerun:
+        # 手动重审端点：不自动重跑，转用户定夺（PENDING_REVIEW 弹窗）
         _mark_human(task, f"审核未通过（{review.get('verdict')}）：{review.get('reason') or ''}")
         return task, review
 
     stop = _convergence_stop(task, review)
     if stop:
-        _mark_human(task, f"收敛判停（{stop}），转人工终审")
+        _mark_human(task, f"收敛判停（{stop}），交由用户定夺")
         return task, review
-
-    new_params, conflicts = _apply_suggestions(task, review)
-    if conflicts:
-        _mark_human(task, f"建议冲突转人工：{'; '.join(conflicts)}")
-        return task, review
-
-    r = task.refine_rounds
     if r >= _max_rounds():
-        _mark_human(task, f"已达重跑上限（{_max_rounds()} 轮），转人工终审")
+        _mark_human(task, f"已达重跑上限（{_max_rounds()} 轮），交由用户定夺")
         return task, review
     if r >= _auto_rounds():
-        _mark_human(task, f"第 {r + 1} 轮重跑需人工确认（前 {_auto_rounds()} 轮已静默自动）")
+        _mark_human(task, f"第 {r + 1} 轮重跑需用户确认（前 {_auto_rounds()} 轮已自动执行）")
         return task, review
 
-    child = _create_rerun(task, new_params, review)
-    if child is None:
-        _mark_human(task, "原图缺失，无法自动重跑，转人工")
+    decision = _lead_rerun_decision(task, review, round_no=r + 1)
+    if decision.get("action") != "rerun":
+        # Lead 裁决「接受」或决策不可用：带分级/遗留说明转用户终审（不卡停、不降级循环）
+        _mark_human(
+            task,
+            f"Lead 裁决接受当前结果（grade={decision.get('grade')}，"
+            f"meets_minimum={decision.get('meets_minimum')}）：{decision.get('reason') or ''}"
+            + (f"；遗留：{decision.get('optimization') or ''}" if decision.get("optimization") else ""),
+        )
         return task, review
-    # 前端跟随重跑链：子任务 id 写入父 review_data（父任务保持 SUCCESS，最终结果看链尾）
-    task.review_data = dict(task.review_data or {})
-    task.review_data["rerun_child_id"] = child.id
-    task.save(update_fields=["review_data"])
+
+    new_params, dropped = _apply_lead_delta(task, decision)
+    if not new_params or new_params == dict(task.params or {}):
+        _mark_human(task, f"Lead 建议重跑但无落地参数变化（{'; '.join(dropped) or '全部门控'}），交由用户定夺")
+        return task, review
+
+    ret = _re_enqueue_task(task, new_params)
+    if ret is None:
+        _mark_human(task, "同任务重新入队失败（原图缺失/入队异常），交由用户定夺")
+        return task, review
     task.add_stage_event(
-        "review", f"审核未通过，已发起第 {r + 1} 轮重跑（子任务 #{child.id}）",
-        agent="review", latency_ms=round((time.time() - started) * 1000, 1),
+        "review",
+        f"Lead 决策重跑 #{r + 1} 轮：{decision.get('optimization') or '按建议修正参数'}"
+        + (f"（grade={decision.get('grade') or ''}，{decision.get('reason') or ''}）"
+           if decision.get('reason') else ""),
+        agent="review",
+        latency_ms=round((time.time() - started) * 1000, 1),
     )
     return task, review
 
@@ -124,13 +138,100 @@ def _persist_review(task, review, *, elapsed=None):
 
 
 def _mark_human(task, reason):
-    """置 PENDING_REVIEW（转人工终审，§10.7）。显式持久化状态。"""
+    """置 PENDING_REVIEW（转人工终审/用户定夺，§10.7）。显式持久化状态。"""
     task.status = TaskResult.Status.PENDING_REVIEW
     task.review_data = dict(task.review_data or {})
     task.review_data["pending_review_reason"] = reason
     task.save(update_fields=["status", "review_data"])
     task.add_stage_event("review", reason, agent="review")
     return task
+
+
+# ---------------- Lead 决策（非 workflow 信号链共用；Lead 是主要决策人/关键评定专家） ----------------
+def _lead_rerun_decision(task, review, *, round_no):
+    """Lead 审核-重跑决策（转发 agents.lead.orchestrate.lead_rerun_decision）。
+
+    返回 {action: "rerun"|"accept", grade, meets_minimum, reason, optimization,
+          params_delta, conclusion}；任何失败由 orchestrate 降级 accept（绝不抛）。
+    """
+    from apps.agent.agents.lead.orchestrate import lead_rerun_decision
+
+    return lead_rerun_decision(task, review, round_no=round_no)
+
+
+def _bbox_intersects_tif(task, bbox):
+    """bbox 与任务输入 TIF 地理范围相交校验（防占位符毒参的最后防线）。
+
+    任一环节异常 → False（该建议丢弃）。TIF 缺省（无影像）→ False（不允许凭空 bbox）。
+    """
+    tif = _first_tif(task.input_files)
+    if not tif:
+        return False
+    try:
+        from apps.foundation.geo.raster import tif_bounds_4326
+
+        tx0, ty0, tx1, ty1 = tif_bounds_4326(tif)
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+    except Exception:  # noqa: BLE001 —— 读不到范围/格式非法按不相交处理
+        return False
+    return not (x1 < tx0 or x0 > tx1 or y1 < ty0 or y0 > ty1)
+
+
+def _apply_lead_delta(task, decision):
+    """落地 Lead 的 params_delta（P6 门控）：只采纳过模块 schema 的字段。
+
+    - bbox 键：**必须**与任务输入 TIF 范围相交（`_bbox_intersects_tif`），否则丢弃
+      ——Lead 看不到影像地理范围，凡给出的 bbox 一律按「需与 TIF 相交」校验，
+      不交即毒参（占位符 [0.1,0.2,0.3,0.4] 在此被拒，根因修复）；
+    - 其余字段过 `_schema_ok`；未过 → 丢弃并在 dropped 记录（供审计/弹窗展示）。
+    返回 ({落地后 params} | None, dropped 列表)。无delta/全丢弃 → None。
+    """
+    delta = (decision or {}).get("params_delta") or {}
+    if not isinstance(delta, dict) or not delta:
+        return None, ["Lead 未产出 params_delta"]
+    schema = _module_schema(task.module)
+    params = dict(task.params or {})
+    dropped = []
+    for k, v in delta.items():
+        if k == "bbox":
+            if _bbox_intersects_tif(task, v):
+                params["bbox"] = [float(x) for x in v]
+            else:
+                dropped.append("bbox(不与影像范围相交)")
+            continue
+        if _schema_ok(schema, k, v):
+            params[k] = v
+        else:
+            dropped.append(f"{k}(schema 校验未过)")
+    return params, dropped
+
+
+def _re_enqueue_task(task, new_params):
+    """同任务重新入队（删子任务重跑：不建 TaskResult、无 parent 链）。
+
+    复用 foundation.task_factory.re_enqueue_task（更新 params、status→PENDING、
+    refine_rounds+1、沿用原图、重新入队算法任务），成功后补落
+    `review_data.rerun_same_task=True`（任务 id 不变，供 report 门控/人工复核
+    端点识别「同任务重跑进行中」，与 views.py human_rerun 路径语义一致）。
+    失败返回 None（转用户）。
+    """
+    from apps.foundation.tasks.task_factory import re_enqueue_task
+
+    try:
+        ret = re_enqueue_task(task, params=new_params)
+    except Exception:  # noqa: BLE001 —— 兜底：失败转用户，绝不抛
+        logger.exception("同任务重入队异常（task %s）", task.id)
+        return None
+    if ret is None:
+        return None
+    try:
+        rd = dict(ret.review_data or {})
+        rd["rerun_same_task"] = True
+        ret.review_data = rd
+        ret.save(update_fields=["review_data"])
+    except Exception:  # noqa: BLE001 —— 标记失败不影响重跑本身
+        logger.warning("同任务重入队标记落库失败（task %s）", task.id)
+    return ret
 
 
 # ---------------- 收敛（P4 加权判定） ----------------
@@ -239,131 +340,12 @@ def _schema_ok(schema, field, value):
     return True
 
 
-def _valid_bbox(raw):
-    """region bbox 合法性（P5）：四角经纬度，min < max，范围粗校验。"""
-    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
-        return False
-    try:
-        x0, y0, x1, y1 = (float(v) for v in raw)
-    except (TypeError, ValueError):
-        return False
-    return (-180 <= x0 < x1 <= 180) and (-90 <= y0 < y1 <= 90)
-
-
-def _parent_suggestions(task):
-    parent = task.parent_task_id
-    if parent is None:
-        return []
-    return (parent.review_data or {}).get("suggestions") or []
-
-
-def _serializer_default(module, field):
-    """读取 serializer 字段默认值（P6 同源：与参数提取同一套字段定义）。"""
-    try:
-        from apps.agent.agents.llm_param.schemas import get_module_serializer_class
-
-        f = get_module_serializer_class(module)().fields.get(field)
-        if f is not None and getattr(f, "default", None) is not None:
-            return f.default
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
-def _resolve_suggestion_value(module, field, action, value, params):
-    """建议值解析：显式 value → 用；阈值类无值 → 按当前参数或 serializer 默认值乘系数。"""
-    if value is not None:
-        return value
-    if action not in ("decrease_threshold", "increase_threshold"):
-        return None
-    cur = params.get(field)
-    if cur is None or isinstance(cur, bool):
-        cur = _serializer_default(module, field)
-    if cur is None or isinstance(cur, bool) or not isinstance(cur, (int, float)):
-        return None
-    try:
-        factor = 0.6 if action == "decrease_threshold" else 1.5
-        return int(float(cur) * factor)
-    except (TypeError, ValueError):
-        return None
-
-
-def _apply_suggestions(task, review):
-    """采纳建议（§10.6）：过模块 schema 校验（P6）+ 防抖动方向守卫 + region bbox 覆盖（P5）。
-
-    返回 (new_params, conflicts)。conflicts 非空 → 转人工（不自动重跑）。
-    """
-    module = task.module
-    schema = _module_schema(module)
-    prev = {(s.get("target"), s.get("action")): s for s in _parent_suggestions(task) if isinstance(s, dict)}
-    params = dict(task.params or {})
-    conflicts, adopted = [], []
-
-    for s in (review.get("suggestions") or []):
-        if not isinstance(s, dict) or not s.get("action"):
-            continue
-        target = s.get("target") or ""
-        action = s.get("action") or ""
-        if target == "region":
-            bbox = s.get("bbox")
-            if _valid_bbox(bbox):
-                params["bbox"] = [float(v) for v in bbox]
-                adopted.append(f"region={bbox}")
-            continue
-        if not target.startswith("params."):
-            continue
-        field = target[len("params."):]
-        value = _resolve_suggestion_value(module, field, action, s.get("value"), params)
-        if not _schema_ok(schema, field, value):
-            # 阈值建议无法落地（无值可推/非法）→ 若标记 fallback_region 则退化为全图重检
-            if s.get("fallback_region"):
-                adopted.append(f"{field} 建议不可落地，回退区域重检")
-                continue
-            continue  # 非法建议丢弃（不阻断）
-        # 防抖动（§10.6）：同一 target 父轮有建议 → 同向采纳 / 反向（一升一降）冲突转人工
-        prev_s = next((ps for (tg, _a), ps in prev.items() if tg == target), None)
-        if prev_s is not None and prev_s.get("action") != action:
-            conflicts.append(f"{field}: {prev_s.get('action')} → {action}")
-            continue
-        params[field] = value
-        adopted.append(f"{field}={value}({action})")
-
-    if conflicts:
-        return params, conflicts
-    if not adopted:
-        return params, ["无可用建议（全部被 schema 校验剔除）"]
-    return params, []
-
-
-def _create_rerun(parent, new_params, review):
-    """创建重跑子任务（§10.6）：原图立即复制进子任务 uploads（防 cleanup 删图），
-    refine_rounds+1、parent 链接。失败返回 None（转人工）。"""
-    from apps.foundation.tasks.task_factory import create_task_and_enqueue
-
-    tif = _first_tif(parent.input_files)
-    if not tif:
-        return None
-    try:
-        child_id = create_task_and_enqueue(
-            module_name=parent.module,
-            params=new_params,
-            input_files=[tif],
-            file_refs=None,
-        )
-        child = TaskResult.objects.get(id=child_id)
-        child.refine_rounds = parent.refine_rounds + 1
-        child.parent_task_id = parent
-        child.save(update_fields=["refine_rounds", "parent_task_id"])
-        return child
-    except Exception as exc:  # noqa: BLE001 —— 建任务失败不阻断（转人工）
-        logger.exception("审核重跑建任务失败")
-        return None
-
-
 def human_rerun(task, corrected_params):
-    """人工复核「修正值重跑」（§10.9/P6）：修正参数过模块 JSON Schema 校验 → 创建子任务。
+    """人工复核「修正值重跑」（§10.9/P6，新语义：**同任务重新入队，不建子任务**）。
 
-    返回 (child, errors)：child=None 时 errors 为失败原因（前端提示，不抛）。
+    修正参数过模块 JSON Schema 校验 → 复用 `_re_enqueue_task` 更新同一任务的
+    params/status（PENDING）/rounds 并重新入队（原图沿用，无 parent 链）。
+    返回 (task, errors)：task=None 时 errors 为失败原因（前端提示，不抛）。
     """
     schema = _module_schema(task.module)
     params = dict(task.params or {})
@@ -375,10 +357,10 @@ def human_rerun(task, corrected_params):
             dropped.append(key)
     if dropped:
         return None, f"修正参数未通过模块 schema 校验，已忽略：{', '.join(dropped)}"
-    child = _create_rerun(task, params, {})
-    if child is None:
-        return None, "原图缺失或建任务失败，无法重跑"
-    return child, None
+    ret = _re_enqueue_task(task, params)
+    if ret is None:
+        return None, "原图缺失或任务重新入队失败，无法重跑"
+    return ret, None
 
 
 # ---------------- Celery 任务 ----------------

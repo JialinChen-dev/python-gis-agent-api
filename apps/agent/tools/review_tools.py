@@ -334,25 +334,30 @@ class VlmVisualReviewTool(Tool):
 
 
 def _normalize_visual_output(parsed):
-    """归一化 VLM 视觉输出：verdict 三分合法化、issues/suggestions 结构清洗。
+    """归一化 VLM 视觉输出（审核模式：VLM 只判向，绝不产出数值/参数）。
 
-    非法字段剔除、verdict 不在三分内 → 降级（degraded），由 agent 回退规则结论。
+    - verdict 三分合法化（normal/suspicious/abnormal）；非法 → 降级（degraded），
+      由 agent 回退规则结论（不改判、不转人工硬卡）；
+    - issues 仅保留 {type, description}——**丢弃任何 bbox/像素坐标/数值字段**
+      （VLM 看到的只是无地理参照系的渲染图，不可能产出可信经纬度/数值）；
+    - suggestions 一律清空（VLM 不再产出参数建议；参数修正统一由 Lead 决策门
+      的 params_delta 承担，过模块 schema 校验后落地）——防御式清洗，
+      即使模型违规输出字段也进不了 params。
     """
     verdict = parsed.get("verdict")
     if verdict not in ("normal", "suspicious", "abnormal"):
         return {"error": f"VLM verdict 非法：{verdict!r}", "degraded": True}
     issues = parsed.get("issues")
-    issues = [i for i in (issues if isinstance(issues, list) else []) if isinstance(i, dict)]
-    suggestions = parsed.get("suggestions")
-    suggestions = [
-        s for s in (suggestions if isinstance(suggestions, list) else [])
-        if isinstance(s, dict) and s.get("action")
+    issues = [
+        {"type": str(i.get("type") or ""), "description": str(i.get("description") or "")}
+        for i in (issues if isinstance(issues, list) else [])
+        if isinstance(i, dict) and i.get("type")
     ]
     return {
         "verdict": verdict,
         "issues": issues,
-        "suggestions": suggestions,
-        "reason": parsed.get("description") or parsed.get("reason") or "",
+        "suggestions": [],  # VLM 不再产出参数/区域建议（Lead 决策专用）
+        "reason": str(parsed.get("description") or parsed.get("reason") or ""),
         "degraded": False,
     }
 

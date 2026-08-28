@@ -177,7 +177,9 @@ class BaseViewSet(viewsets.GenericViewSet):
         """人工复核（plan §10.9）：POST /api/v1/{module}/tasks/{id}/review。
 
         decision=approve → REVIEWED（接受结果）；decision=reject → REJECTED，
-        附 corrected_params（修正参数，过模块 schema 校验）→ 创建修正值重跑子任务。
+        附 corrected_params（修正参数，过模块 schema 校验）→ **同任务重新入队**
+        （§10.9 新语义：无子任务、无 parent 链，修正参数更新同一任务 params 并
+        PENDING 重新排队执行，任务 id 不变；返回 rerun_task_id=原任务 id）。
         """
         from .serializers import TaskHumanReviewSerializer
 
@@ -217,25 +219,27 @@ class BaseViewSet(viewsets.GenericViewSet):
         task.add_stage_event(
             "review", "人工复核驳回" + (f"：{feedback}" if feedback else ""), agent="review",
         )
-        child_id = None
+        rerun_task = None
         corrected = data.get("corrected_params")
         if corrected:
             from apps.agent.tasks.review import human_rerun
 
-            child, errors = human_rerun(task, corrected)
-            if child is not None:
-                child_id = child.id
-                task.review_data["rerun_child_id"] = child_id
+            # 新语义（§10.9/P6）：同任务重新入队（无子任务、无 parent 链），
+            # human_rerun 返回 (task, errors) —— task 即修正参数重入队后的同一任务。
+            rerun_task, errors = human_rerun(task, corrected)
+            if rerun_task is not None:
+                task.review_data["rerun_same_task"] = True
                 task.add_stage_event(
-                    "review", f"已按修正参数创建重跑子任务 #{child_id}", agent="review",
+                    "review", "已按修正参数同任务重新入队重跑（任务 id 不变）", agent="review",
                 )
             else:
                 task.review_data["rerun_error"] = errors
                 task.add_stage_event("review", f"修正值重跑失败：{errors}", agent="review")
             task.save(update_fields=["review_data"])
         result = task.to_dict(request=request)
-        if child_id:
-            result["rerun_task_id"] = child_id
+        if rerun_task is not None:
+            # 同任务重入队：id 不变，前端按原任务刷新状态（PENDING 重新排队执行）
+            result["rerun_task_id"] = rerun_task.id
         return Response(result)
 
     @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)/review_evidence")

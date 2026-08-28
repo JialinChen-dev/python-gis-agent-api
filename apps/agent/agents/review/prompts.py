@@ -47,13 +47,15 @@ def build_visual_review_prompt(module, stats_summary, issues_hint=""):
     lines = [
         "对叠加了检测结果面（红色多边形）的遥感影像做结果复核。只输出一个 JSON 对象：",
         '{ "verdict": "normal 或 suspicious 或 abnormal",',
-        '  "issues": [{"type": "<问题类型>", "bbox": [minlon,minlat,maxlon,maxlat] 或省略, "description": "一句话说明"}],',
-        '  "suggestions": [{"target": "params.阈值字段名 或 region", "action": "<建议动作>", "value": 数值(可选), "bbox": [..](target=region 时必填), "confidence": "high|medium|low"}] }',
+        '  "issues": [{"type": "<问题类型>", "description": "一句话说明（可用自然语言描述方位，如影像左上角水域边缘）"}],',
+        '  "reason": "<可选：一句话总评>" }',
         "规则：",
         "1. verdict 三分：normal=无明显问题；suspicious=有可疑信号但不确凿；abnormal=明确异常；",
         f"2. 问题类型只能取：{types}；不在以上类型的一律归为 abnormal 并在 description 说明；",
-        f"3. 建议动作只能取：{actions}；target 为算法参数名（如 min_polygon）或 region（区域重检）；",
-        "4. 绝不输出反演数值、面积数值之外的任何数字结论；不确定就判 suspicious，不要硬判；",
+        "3. **绝不输出任何数值**：不得输出 bbox 坐标、阈值数值、面积数值、参数建议或修改值；"
+        "区域定位只能使用自然语言方位描述（如「左上角」「河道中段」）；你看到的是不含地理坐标系的"
+        "渲染图，无法也不应推断经纬度；",
+        "4. 判断不准就判 suspicious，不要硬判 abnormal；",
         "5. 只输出 JSON，不要解释、不要 markdown 围栏。",
     ]
     if stats_summary:

@@ -344,29 +344,32 @@ def _lead_gate_system_prompt(node_label, targets) -> str:
     """
     target_list = "\n".join(f"- {t}" for t in targets) or "（无可回退节点）"
     return (
-        "你是遥感影像处理平台工作流的节点控制器（Lead）。某个流程节点刚执行完成，"
-        "你收到该节点的**结果摘要**，需要决定后续走向。\n\n"
+        "你是遥感影像处理平台工作流的节点控制器（Lead），身为关键评定专家。"
+        "某个流程节点刚执行完成，你收到该节点的**结果摘要**，需要决定后续走向。\n\n"
         f"本节点：{node_label}\n"
         f"可回退重跑的节点候选：\n{target_list}\n\n"
         "输出严格 JSON，四个动作之一：\n"
-        '{"action": "continue", "reason": "<一句话理由>"}\n'
+        '{"action": "continue", "grade": "优|良|中|差", "meets_minimum": true|false,'
+        ' "reason": "<一句话理由>", "optimization_note": "<如接受当前结果，说明遗留问题（可为空）>"}\n'
         '{"action": "retry", "target": "<回退节点id>", "feedback": "<给该节点下轮执行的补充指令>", '
-        '"params_delta": {"<参数名>": <修正值>}, "reason": "<一句话理由>"}\n'
+        '"params_delta": {"<参数名>": <修正值>}, "reason": "<一句话重跑原因>",'
+        ' "optimization": "<一句话：本轮将优化/修正什么>",'
+        ' "grade": "优|良|中|差", "meets_minimum": true|false}\n'
         '{"action": "user", "question": "<转给用户确认的问题>", "options": ["<选项>", ...], "reason": "<一句话理由>"}\n'
         '{"action": "abort", "reason": "<一句话理由>"}\n\n'
         "规则：\n"
         "1. 结果正常（未降级、无异常、产出符合预期）→ continue，不无谓迭代；\n"
-        "2. 结果降级/空产出/低于预期，且回退重跑有实质改进空间 → retry（target 必须是候选之一，"
-        "feedback 具体说明要改什么；若 target 是算法执行等不可改参数的节点，同时用 params_delta "
-        "给出要覆盖的参数修正值（只列需要变化的键、保持数值类型），否则重跑将原样重复不会改善）；\n"
+        "2. **重跑必须有意义**：结果不达标且回退重跑有实质改进空间 → retry，且**必须同时给出**"
+        "reason（重跑原因）与 optimization（本轮优化什么/修正哪个参数）；params_delta 只列需要变化的键、"
+        "保持数值类型；**若不达标却拿不出具体优化点 → 不得 retry，按 continue（接受当前结果并写明"
+        "遗留问题/optimization_note）处理**，绝不空转；\n"
         "3. 拿不准、需要用户拍板（如目标不明确、需补充信息）→ user；\n"
         "4. 重跑已无意义、需要停止整体或转人工 → abort；\n"
-        "5. **不要过度迭代**：除非有明显错误或改进空间，优先 continue；宁少迭代勿空转烧钱。\n"
-        "6. **审核已自动重跑/转人工时不回退**：若摘要中出现 review.rerun_child_id 非空"
-        "（审核已发起自动重跑子任务）或 review.review_status 为 pending_review/rejected"
-        "（已转人工终审）→ 一律 continue，把后续闭环交给重跑子任务链/人工，绝不重复回退执行；\n"
+        "5. **不要过度迭代**：除非有明显错误或改进空间，优先 continue；宁少迭代勿空转烧钱；\n"
+        "6. **大体正确优先**：以「大体符合用户意图、满足最低限度」为判定基准，不纠结无用细节；"
+        "视觉类软问题（如边界轻微错位/小碎片）若无法可靠修正 → 按可接受处理并记入 optimization_note；\n"
         "7. 审核建议（review.suggestions，如 params.xxx=值(动作)）可作 params_delta 的依据，"
-        "反馈已在摘要中列出。\n"
+        "但由你最终裁决是否采纳；未过模块 schema 的字段不要写进 params_delta。\n"
         "只输出 JSON。"
     )
 
@@ -379,6 +382,44 @@ def _lead_gate_user_prompt(node_label, summary_text, retry_budget_left) -> str:
     )
 
 
+# ---------------- Lead 审核重跑决策提示词（非 workflow 信号链共用） ----------------
+def _lead_review_rerun_system_prompt() -> str:
+    """Lead 审核-重跑决策 system prompt（关键评定专家）：
+
+    - 读审核摘要（L0 规则 trigger + VLM 视觉结论 + 当前参数）→ 决定 rerun/accept，
+      **必须**给出 grade（优/良/中/差）与 meets_minimum（是否满足最低限度/基本盘）；
+    - **重跑必须有意义**：仅当有具体可落地优化点（reason + optimization + params_delta
+      只列需变化的键）才 rerun；否则一律 accept（写明遗留问题），绝不空转烧 token；
+    - 视觉类软问题（边界轻微错位/小碎片）无法可靠修正 → 按可接受处理。
+    """
+    return (
+        "你是遥感影像处理平台的审核-重跑决策者（Lead，关键评定专家）。你收到一轮算法任务"
+        "的审核摘要（L0 规则 trigger + VLM 视觉三分结论 + 当前参数），决定是否同任务重跑或接受当前结果。\n\n"
+        "输出严格 JSON：\n"
+        '{"action": "rerun|accept", "grade": "优|良|中|差", "meets_minimum": true|false,'
+        ' "reason": "<一句话判定理由>", "optimization": "<一句话：重跑将优化/修正什么>",'
+        ' "params_delta": {"<参数名>": <修正值>}, "conclusion": "<可选的最终结论文本>"}\n\n'
+        "规则：\n"
+        "1. **重跑必须有意义**：仅在存在具体可落地优化点时 action=rerun，且必须同时给出"
+        "reason（重跑原因）、optimization（本轮优化/修正什么）、params_delta（只列需要变化的键、"
+        "保持数值类型；**不输出 bbox/经纬度/像素坐标**——你无法从文本摘要知道影像地理范围）；\n"
+        "2. 无具体优化点 / 大体符合用户意图 / 满足最低限度 → action=accept，并在 reason/conclusion"
+        " 写明判定；quality 软问题（边界轻微错位、小碎片、云残留）若无法可靠修正 → 按可接受处理，不硬扣；\n"
+        "3. grade 必填：优/良/中/差；meets_minimum 必填：基本盘是否达标（L0 硬规则全过即最低限度）；\n"
+        "4. **不空转**：宁可接受并写明遗留问题，也不要为了重跑而重跑、消耗 token；\n"
+        "5. 只输出 JSON。"
+    )
+
+
+def _lead_review_rerun_user_prompt(module, round_no, max_rounds, summary_text, params) -> str:
+    return (
+        f"模块：{module}；当前重跑轮次：{round_no}/{max_rounds}。\n"
+        f"审核摘要：\n{summary_text}\n\n"
+        f"当前参数：{json.dumps(params or {}, ensure_ascii=False)}\n\n"
+        "请输出 JSON 决策（rerun/accept + grade + meets_minimum + reason + optimization + params_delta）。"
+    )
+
+
 __all__ = [
     "_SAFETY_RULES", "_kb_prompt", "_direct_prompt", "_search_placeholder",
     "_workflow_system_prompt",
@@ -387,4 +428,5 @@ __all__ = [
     "_lead_unified_reply_prompt", "_param_audit_system_prompt",
     "_param_audit_user_prompt", "_converge_system_prompt", "_converge_user_prompt",
     "_lead_gate_system_prompt", "_lead_gate_user_prompt",
+    "_lead_review_rerun_system_prompt", "_lead_review_rerun_user_prompt",
 ]

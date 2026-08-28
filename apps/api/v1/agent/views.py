@@ -308,17 +308,34 @@ class ParseViewSet(viewsets.ViewSet):
         测试使用。任务不存在 → 404。
         """
         from apps.agent.tasks.report import run_task_report_impl
+        from apps.foundation.models import TaskResult
 
         serializer = ReportTriggerSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         task_id = serializer.validated_data["task_id"]
-        task, _report = run_task_report_impl(task_id)
+        task, report = run_task_report_impl(task_id)
         if task is None:
             return Response(
                 {"error": "任务不存在", "status_code": status.HTTP_404_NOT_FOUND},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        return Response(task.to_dict(request=request))
+        data = task.to_dict(request=request)
+        # to_dict 对 pending_review/非终态任务不返回 result_data（状态门控），但报告已生成、
+        # 前端需立即拿到回显（手动/重生成端点）。故显式把本次生成的报告写回响应 result_data，
+        # 保证前端 `task?.result_data?.report` 一定有值（与 store.report 权威落点一致）。
+        if report and isinstance(report, dict):
+            rd = dict(data.get("result_data") or {})
+            rd["report"] = report
+            data["result_data"] = rd
+        elif data.get("status") in (TaskResult.Status.SUCCESS, TaskResult.Status.REVIEWED):
+            # 无 report 的终态可交付任务：从库读既有 report 兜底（重生成失败仅保留已有数据时）
+            rd = dict(data.get("result_data") or {})
+            if rd.get("report") is None:
+                existing = (task.result_data or {}).get("report")
+                if existing:
+                    rd["report"] = existing
+                    data["result_data"] = rd
+        return Response(data)
 
 
 class ConversationViewSet(viewsets.ModelViewSet):

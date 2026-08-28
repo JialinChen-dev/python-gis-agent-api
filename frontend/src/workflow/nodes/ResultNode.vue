@@ -111,7 +111,10 @@ function onClearHistory() {
 }
 
 // ---- AI 报告（plan §13：四段式 summary/spatial_desc/confidence/appendix/sections）----
-const report = computed(() => task.value?.result_data?.report || null)
+// report_ready 事件的权威落点是 store.report（report_ready 会写 store.report + 轮询时若终态
+// 结果数据被 pending_review 空对象覆盖，task.result_data.report 可能丢失）。故优先 store.report，
+// 回退 task.result_data.report（普通 process 任务无 report_ready，靠轮询/手动生成落 task）。
+const report = computed(() => store.report || task.value?.result_data?.report || null)
 
 const reportSections = computed(() => (report.value?.sections || []).filter((s) => s?.heading))
 const reportAppendix = computed(() => (report.value?.appendix || []).filter((s) => s?.title))

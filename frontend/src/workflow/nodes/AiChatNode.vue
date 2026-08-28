@@ -353,6 +353,10 @@ const reportGenerating = ref(false)
 const showReportPanel = ref(false)
 const reportQuestionInput = ref('')
 
+// 识别 chat 中的「报告已生成」提示消息（后端推送 ai 消息）：气泡下挂查看/下载报告入口
+const isReportMessage = (m) =>
+  m && m.role === 'ai' && typeof m.content === 'string' && m.content.includes('已生成报告')
+
 async function onGenerateReport() {
   const tid = store.task?.task_id
   if (!tid || reportGenerating.value) return
@@ -453,6 +457,11 @@ function onAskQuestionInline() {
     <div class="chat-list" ref="listRef">
       <div v-for="(m, i) in store.messages" :key="i" class="msg" :class="m.role">
         <div class="bubble">{{ m.content }}</div>
+        <!-- 「报告已生成」提示处直接给查看入口：气泡下挂 查看完整报告/下载报告 按钮 -->
+        <div v-if="isReportMessage(m)" class="msg-report-actions">
+          <el-button size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
+          <el-button size="small" @click="onDownloadReportInline">下载报告</el-button>
+        </div>
       </div>
       <div v-if="store.aiThinking" class="msg ai">
         <div class="bubble typing"><span></span><span></span><span></span></div>
@@ -827,6 +836,8 @@ function onAskQuestionInline() {
   color: var(--ink);
 }
 .msg.user .bubble { background: var(--pine); color: #f4f2ea; border: none; }
+/* 报告提示消息气泡下的操作行（查看完整报告 / 下载报告） */
+.msg-report-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .typing span {
   display: inline-block;
   width: 6px;

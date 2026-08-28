@@ -1136,6 +1136,8 @@ export async function restoreTask(item) {
   try {
     const t = await fetchTask(item.module, item.task_id)
     store.task = { module: item.module, ...t }
+    // 历史还原时同步回填报告落点：保证「查看完整报告」按钮/弹窗对已生成报告的历史任务可点
+    store.report = t.result_data?.report || null
     store.nodeStatus.result = t.status === 'success' ? 'done' : t.status === 'failed' ? 'failed' : 'running'
     if (t.status === 'pending' || t.status === 'processing') startPolling()
     ElMessage.success(`已恢复任务 ${item.task_id}`)

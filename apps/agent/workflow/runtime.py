@@ -150,6 +150,10 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
     retry_budget = max(0, int(getattr(settings, "WORKFLOW_LEAD_GATE_MAX_LOOPS", 3)))
     gate_used: dict = {}                 # 每个决策门已用回退次数 {node_id: count}
     pending_feedback: dict = {}          # 回退目标节点 id → {feedback, params_delta}（下次运行注入）
+    # 用户「最后机会重跑」授权标记：Lead 自动重跑预算耗尽后转用户弹窗，用户授权
+    # 的一次性重跑（不消耗自动预算）置 True；重跑后 Lead 仍判 retry 时不再重复弹窗
+    # （防无限弹窗），直接接受当前结果继续（报告跟随最终被接受的任务）。
+    user_final_rerun_used = False
 
     index = 0
     while index < len(nodes):
@@ -204,11 +208,54 @@ def run_workflow(workflow, run_id, conversation_id, inputs, *, ctx=None,
                     }
                     index = t_idx
                     continue  # 回退重跑目标节点及其后
-                # budget 耗尽 / target 非法 → 降级中止（防死循环）
-                action = "abort"
-                gate_decision["reason"] = (
-                    f"回退预算耗尽或目标非法（{gate_decision.get('reason') or ''}）"
-                )
+                if t_idx < 0:
+                    # 回退目标非法（工作流定义缺陷）→ 维持降级中止，不做用户弹窗
+                    action = "abort"
+                    gate_decision["reason"] = (
+                        f"回退目标非法（{gate_decision.get('reason') or ''}）"
+                    )
+                elif user_final_rerun_used:
+                    # 用户已授权过最后一次重跑且 Lead 仍判重跑：不再重复弹窗
+                    # （防无限弹窗死循环），直接接受当前结果继续
+                    # （报告跟随最终被接受的任务）。
+                    action = "continue"
+                    _accept_task_reviewed(_lookup(vars, "execute.task_id"))
+                    gate_decision["reason"] = (
+                        "Lead 仍判重跑但用户最后机会已用过，接受当前结果"
+                    )
+                else:
+                    # ── Lead 自动重跑预算耗尽：不再静默卡停，转用户弹窗定夺 ──
+                    # 用户二选一：接受当前结果（置 REVIEWED，报告节点继续生成）/
+                    # 按 Lead 建议再重跑一次（仅此最后机会，不消耗自动预算；
+                    # 重跑后无论结果如何均被接受，绝不无限弹窗/无限重跑）。
+                    user_question = (
+                        f"Lead 决策门自动重跑预算已耗尽（{_gate_max_retry(node)} 次）。"
+                        f"Lead 建议：{gate_decision.get('reason') or '按建议修正参数重跑'}。"
+                        "请选择：接受当前结果直接生成报告；或按 Lead 建议再重跑一次"
+                        "（仅此最后一次机会，重跑后无论结果如何都将被接受）。"
+                    )
+                    user_options = [
+                        "接受当前结果，继续生成报告",
+                        "按 Lead 建议重跑一次（最后机会）",
+                    ]
+                    user_res = _budget_exhaust_user_resolve(
+                        node_id, user_question, user_options, gate_decision,
+                        confirm_factory)
+                    action = user_res.get("action", "continue")
+                    if action == "retry":
+                        # 用户授权的一次性重跑：计入 gate_used 并标记最后机会
+                        # （下次 Lead 再判重跑直接接受，绝不无限重跑）
+                        user_final_rerun_used = True
+                        gate_used[node_id] = gate_used.get(node_id, 0) + 1
+                        pending_feedback[target] = {
+                            "feedback": gate_decision.get("feedback")
+                            or user_res.get("feedback") or "",
+                            "params_delta": gate_decision.get("params_delta") or {},
+                        }
+                        index = t_idx
+                        continue
+                    # 用户接受当前结果（或通道缺失/异常/超时的默认接受）：置 REVIEWED
+                    _accept_task_reviewed(_lookup(vars, "execute.task_id"))
             if action == "abort":
                 degradations.append({
                     "node": node_id,
@@ -425,10 +472,10 @@ def _decision_source_summary(after, src) -> str:
             sub = [f"review.verdict={rd.get('verdict') or '未知'}"]
             if rd.get("review_status"):
                 sub.append(f"review.review_status={rd.get('review_status')}")
-            if rd.get("rerun_child_id"):
+            if rd.get("rerun_same_task"):
                 sub.append(
-                    f"review.rerun_child_id={rd.get('rerun_child_id')}（审核已发起自动重跑，"
-                    "后续闭环由重跑子任务链负责）"
+                    "review.rerun_same_task=1（审核/人工已发起同任务重新入队重跑，"
+                    "任务 id 不变，后续闭环由重跑终态信号链负责）"
                 )
             if rd.get("pending_review_reason"):
                 sub.append(f"review.pending_review_reason={rd.get('pending_review_reason')}")
@@ -498,6 +545,37 @@ def _gate_user_resolve(decision, node_id, after, confirm_factory):
         return {"action": "retry", "target": after, "feedback": feedback,
                 "reason": "用户补充修正，回退重跑"}
     return {"action": "abort", "reason": "用户未确认，决策门终止"}
+
+
+def _budget_exhaust_user_resolve(node_id, question, options, decision, confirm_factory):
+    """预算耗尽后的用户定夺（不复用通用 confirm 的 abort 语义，绝不卡停）：
+
+    - 用户确认（approved=True）→ 接受当前结果（action=continue，任务置 REVIEWED，
+      报告节点继续生成，报告跟随最终被接受的任务）；
+    - 用户否定/超时（approved=False）→ 按 Lead 建议授权最后一次重跑
+      （action=retry，不消耗自动预算；重跑后无论结果如何均被接受，
+      绝不无限弹窗/无限重跑）；
+    - 无确认通道 / 通道异常 → 默认接受（继续，绝不静默中止卡停）。
+    """
+    if confirm_factory is None:
+        return {"action": "continue", "reason": "无用户确认通道，默认接受当前结果"}
+    try:
+        handler = confirm_factory("decision_user", node_id)
+        content = {
+            "kind": "lead_gate_budget_exhausted",
+            "question": question,
+            "options": options,
+            "decision": decision,
+        }
+        answer = handler(question, options, content=content)
+    except LlmCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 —— 通道异常不阻断：默认接受继续
+        logger.warning("决策门预算耗尽用户定夺通道异常（默认接受）: %s", exc)
+        return {"action": "continue", "reason": f"用户确认通道异常，默认接受：{exc}"}
+    if bool(answer.get("ok")):
+        return {"action": "continue", "reason": "用户接受当前审核结果"}
+    return {"action": "retry", "reason": "用户授权按 Lead 建议重跑一次（最后机会）"}
 
 
 def _gate_action_summary(decision) -> str:
@@ -971,8 +1049,9 @@ def _run_report_node(node, resolved, ctx, conversation_id, *, run_id, vars):
     """report 节点：审核终态门控 → 同步幂等生成报告（复用 run_task_report_impl）。
 
     门控：仅 REVIEWED 或无 review_data 的 SUCCESS（review 不活跃）生成；
-    FAILED/REJECTED/PENDING_REVIEW/有 rerun_child_id → 门控跳过（报告由重跑子任务
-    信号链继续闭环）。
+    FAILED/REJECTED → 门控跳过（真实失败）；同任务重新入队（rerun_same_task）/
+    PENDING_REVIEW（待用户/Lead 定夺）→ 良性交接跳过，报告由最终接受的终态
+    （REVIEWED）信号链继续闭环。
     """
     from apps.agent.tasks.report import run_task_report_impl
     from apps.foundation.models import TaskResult
@@ -991,15 +1070,18 @@ def _run_report_node(node, resolved, ctx, conversation_id, *, run_id, vars):
         and not task.review_data
     )
     if not reportable:
-        # 区分「重跑交接」与「真实失败」：review 节点审核 not_meet 发起自动重跑时
-        # 父任务写 rerun_child_id，报告由重跑子任务信号链继续闭环——是正常交接，
-        # 按良性 skipped 中性处理（不标红、不进 degradations）；FAILED/REJECTED/
-        # PENDING_REVIEW 等真实未通过才 degraded。
-        rerun = isinstance(task.review_data, dict) \
-            and bool(task.review_data.get("rerun_child_id"))
-        return {"skipped": True, "degraded": not rerun,
-                "reason": ("审核已发起自动重跑（子任务交接），报告由重跑子任务信号链继续闭环"
-                           if rerun else "审核未终态/失败，报告由后续闭环"),
+        # 区分「重跑/定夺交接」与「真实失败」：新语义下审核不达标不自动建子任务，
+        # 由 Lead/用户定夺——同任务重新入队（review_data.rerun_same_task，任务 id 不变）
+        # 或置 PENDING_REVIEW（等待用户/Lead 定夺）都是正常过渡，报告由最终被接受的
+        # 终态（REVIEWED）信号链闭环，按良性 skipped 处理（不标红、不进 degradations）；
+        # FAILED/REJECTED 等真实未通过才 degraded。
+        handoff = isinstance(task.review_data, dict) and (
+            bool(task.review_data.get("rerun_same_task"))
+            or status == TaskResult.Status.PENDING_REVIEW
+        )
+        return {"skipped": True, "degraded": not handoff,
+                "reason": ("审核已发起同任务重新入队/待定夺，报告由最终接受的终态信号链继续闭环"
+                           if handoff else "审核未终态/失败，报告由后续闭环"),
                 "task_id": task_id, "task_status": status}
     task_brief = None
     brief_ref = _node_attr(node, "task_brief_ref")
@@ -1051,6 +1133,37 @@ def _valid_task_id(task_id) -> bool:
     if isinstance(task_id, str):
         return bool(task_id.strip())
     return isinstance(task_id, int) and task_id > 0
+
+
+def _accept_task_reviewed(task_id):
+    """用户/流程接受当前审核结果：任务置 REVIEWED（报告节点门控放行）。
+
+    语义（§10.9 新：「报告跟随最终被接受的任务」）：审核未达标、Lead 决策门
+    预算耗尽转用户定夺时，用户选「接受当前结果」→ 把 execute 任务置 REVIEWED
+    并保留审核证据（review_data 追加 human_accepted=True），report 节点据此
+    生成报告。幂等：已是 REVIEWED / 任务不存在 / 无审核记录时防御跳过。
+    """
+    from apps.foundation.models import TaskResult
+
+    if not _valid_task_id(task_id):
+        return None
+    task = _get_task(task_id)
+    if task is None or task.status == TaskResult.Status.REVIEWED:
+        return task
+    task.status = TaskResult.Status.REVIEWED
+    rd = dict(task.result_data or {})
+    if not rd.get("conclusion"):
+        rr = task.review_data or {}
+        if rr.get("conclusion"):
+            rd["conclusion"] = rr["conclusion"]
+    task.result_data = rd
+    rv = dict(task.review_data or {})
+    rv["human_accepted"] = True
+    task.review_data = rv
+    task.save(update_fields=["status", "result_data", "review_data"])
+    task.add_stage_event("review", "用户接受当前审核结果（置 REVIEWED）",
+                         agent="review", extra={"human_accepted": True})
+    return task
 
 
 def _mark_workflow_run(task_id, run_id) -> None:

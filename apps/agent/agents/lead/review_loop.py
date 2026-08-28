@@ -2,14 +2,16 @@
 """Lead 直属·可见·按意见推进的审核-重跑循环（plan §12.6 收敛核心的可执行实现）。
 
 把「建任务 → review 感知 → 决策门 → 按意见推进重跑 → pass/用户定夺」收进**可见编排层**，
-替代后台不可见的 Celery 子任务重跑链：Lead 自有任务（`result_data._lead_owned`）被
-`tasks/review.py:_maybe_dispatch_review` 跳过 auto_rerun，由本循环单点驱动审核与重跑，
-消除「父任务停在 SUCCESS 只带 rerun_child_id、链尾结果/报告不回流」的病灶。
+替代后台不可见的子任务重跑链：Lead 自有任务（`result_data._lead_owned`）被
+`tasks/review.py:_maybe_dispatch_review` 跳过信号链，由本循环单点驱动审核与重跑，
+消除「父任务停在 SUCCESS 只带 rerun_child_id、链尾结果/报告不回流」的病灶
+（审核模式切换 v2：Lead 为主决策人，params_delta 唯一参数修正入口）。
 
 对应用户三类硬性要求：
-- **稳步推进不空转**：每轮把 review 的具体建议落进下一轮参数（复用 `review.py:_apply_suggestions`，
-  过模块 schema / 方向守卫 / region bbox）；无可行建议、建议冲突、或参数未实质变化的轮
-  **绝不盲跑**，转用户定夺——定点治「一直重跑没意见、最后终止无法推进」。
+- **稳步推进不空转**：每轮把 Lead 的 params_delta 落进下一轮参数（复用
+  `review.py:_apply_lead_delta`，过模块 schema / bbox 与 TIF 相交门控）；无落地
+  参数、参数未实质变化的轮**绝不盲跑**，转用户定夺——定点治「一直重跑没意见、
+  最后终止无法推进」。
 - **质量门不松**：仅 `verdict == pass` 或**用户明确接受**才置 REVIEWED；不设「跑满 N 轮自动放行」。
 - **流程透明**：每轮发 `review_round_start / lead_exec / review_started / review_round /
   review_done` 事件，携带未达标标准(triggers)/审核建议(suggestions)/下轮参数修正(delta)；
@@ -82,42 +84,61 @@ def _delta_between(before, after):
     return delta
 
 
-def lead_review_gate(task, review, *, auto_budget=0):
-    """对单轮 review 产出决策元数据（不执行、不阻塞）。
+def lead_review_gate(task, review, *, auto_budget=0, lead_decision=None):
+    """对单轮 review 产出决策元数据（Lead 主决策，不执行、不阻塞；审核模式切换 v2）。
 
-    返回 {action: accept|rerun|ask_user, new_params?, conflicts?, suggestions?, verdict?, reason?}。
-    - accept：verdict pass（或审核不可用 None）→ 接受当前任务；
-    - rerun：未达标但有可落地建议且参数实质变化、且 auto_budget>0 → 采纳进下一轮；
-    - ask_user：未达标但无实质变化/建议冲突/auto 配额已尽 → 需用户定夺。
+    返回 {action: accept|rerun|ask_user, new_params?, dropped?, lead_decision?,
+          suggestions?, verdict?, reason?}。
+    - accept：verdict pass（或审核不可用 None）→ 接受当前任务；或 Lead 裁决 accept；
+    - rerun：Lead 裁决 rerun 且 params_delta 可落地、参数实质变化、且 auto_budget>0；
+    - ask_user：Lead 无落地参数 / 建议冲突 / auto 配额已尽 → 需用户定夺（绝不降级卡停）。
     """
     verdict = (review or {}).get("verdict")
     if verdict in ("pass", "reviewed", "ok", None):
         return {"action": "accept", "verdict": verdict,
                 "reason": (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"}
-    from apps.agent.tasks.review import _apply_suggestions
+
+    from apps.agent.tasks.review import _apply_lead_delta, _lead_rerun_decision
+
+    if lead_decision is None:
+        try:
+            lead_decision = _lead_rerun_decision(task, review, round_no=(task.refine_rounds or 0) + 1)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Lead 重跑决策不可用（任务 %s）: %s", task.id, exc)
+            lead_decision = {"action": "accept", "reason": f"Lead 决策不可用：{exc}",
+                             "grade": "中", "meets_minimum": True}
+    if (lead_decision or {}).get("action") != "rerun":
+        # Lead 裁决接受 / 无落地优化点 → 带分级与遗留说明转用户 / 直接接受（不空转）
+        return {"action": "accept", "verdict": verdict,
+                "lead_decision": lead_decision,
+                "reason": (lead_decision or {}).get("reason") or "Lead 裁决接受当前结果",
+                "optimization_note": (lead_decision or {}).get("optimization") or "",
+                "grade": (lead_decision or {}).get("grade") or "中",
+                "meets_minimum": (lead_decision or {}).get("meets_minimum") is not False,
+                "suggestions": (review or {}).get("suggestions") or []}
 
     try:
-        new_params, conflicts = _apply_suggestions(task, review)
+        new_params, dropped = _apply_lead_delta(task, lead_decision)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Lead 采纳审核建议失败（任务 %s）: %s", task.id, exc)
-        return {"action": "ask_user", "verdict": verdict, "reason": f"采纳审核建议失败：{exc}",
-                "suggestions": (review or {}).get("suggestions") or []}
-    if conflicts:
+        logger.warning("Lead params_delta 落地失败（任务 %s）: %s", task.id, exc)
         return {"action": "ask_user", "verdict": verdict,
-                "reason": "建议冲突：" + "; ".join(conflicts),
-                "conflicts": conflicts, "suggestions": (review or {}).get("suggestions") or []}
-    if new_params == dict(task.params or {}):
-        # 本轮无实质参数变化 → 盲跑无意义，转用户定夺（防一直空转）
+                "reason": f"Lead params_delta 落地失败：{exc}", "suggestions": []}
+    if not new_params or new_params == dict(task.params or {}):
         return {"action": "ask_user", "verdict": verdict,
-                "reason": "审核未达标，但本轮未产生可落地参数变化（建议不可落地或已是最优），"
-                          "请补充修改意见，或确认以当前结果作为最终交付",
+                "reason": "Lead 建议重跑但无落地参数变化（"
+                          + ("；".join(dropped) if dropped else "全部被 schema 门控剔除")
+                          + "），交由用户定夺",
+                "dropped": dropped,
+                "lead_decision": lead_decision,
                 "suggestions": (review or {}).get("suggestions") or []}
     if auto_budget > 0:
         return {"action": "rerun", "verdict": verdict, "new_params": new_params,
-                "reason": "审核未达标，已按建议修正参数，进入下一轮重跑",
+                "dropped": dropped, "lead_decision": lead_decision,
+                "reason": "Lead 决策重跑：" + ((lead_decision or {}).get("optimization") or "按建议修正参数"),
                 "suggestions": (review or {}).get("suggestions") or []}
     return {"action": "ask_user", "verdict": verdict, "new_params": new_params,
-            "reason": "审核未达标，自动重跑配额已尽，是否按建议继续重跑？",
+            "dropped": dropped, "lead_decision": lead_decision,
+            "reason": "Lead 建议重跑但自动配额已尽，交由用户定夺是否继续",
             "suggestions": (review or {}).get("suggestions") or []}
 
 

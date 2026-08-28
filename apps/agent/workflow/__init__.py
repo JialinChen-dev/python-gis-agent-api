@@ -198,10 +198,14 @@ def register_default_workflows():
              }},
             # 7) 结果审核：轮询任务终态 → 同步幂等复跑审核（复用信号链实现；
             #    带 _workflow_run_id 标记任务信号链会跳过，故此处负责）。
+            #    auto_rerun=False：审核节点只做 L0 规则 + VLM 判向并落 review_data，
+            #    不达标置 PENDING_REVIEW（绝不自动建子任务重跑、绝不占位符 bbox 自写
+            #    参数重跑）；是否重跑、改什么参数统一由下一个 gate_review 决策门
+            #    （Lead 提建议 + 预算耗尽转用户定夺）裁决。
             {"id": "review", "type": "review",
              "label": "结果审核",
              "task_id_ref": "execute.task_id",
-             "auto_rerun": True},
+             "auto_rerun": False},
             # 7.5) 审核决策门★：Lead 读 review 结论（未达标/失败），决定回退 execute/plan/refine
             #     改参重跑，或回退 refine 补勾画；可带 params_delta 覆盖参数防空转。
             {"id": "gate_review", "type": "decision",

@@ -18,6 +18,7 @@ import logging
 import queue
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -59,6 +60,72 @@ def _sse(event, data) -> str:
     """序列化一个 SSE 事件：`data: {"event": ..., ...}\n\n`。"""
     payload = {"event": event, **(data or {})}
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+# Lead 编排自有任务（_lead_owned）报告等待上限（秒）：算法任务 ct0 由 celery `.delay` 异步入队，
+# 内联报告生成前必须等它产出 result_files（`fn.delay` 不阻塞；report agent 从任务现有数据读素材）。
+_INLINE_REPORT_WAIT_SECONDS = 180
+# 终态集合：任务到达这些状态即视为「结果已定」，可安全生成报告（PENDING 仍在执行/入队）
+_INLINE_TERMINAL = frozenset(
+    {"success", "failed", "reviewed", "rejected", "pending_review"}
+)
+
+
+def _inline_report(task_id, event_sink, cancel_check=None, wait_seconds=None):
+    """执行循环内进程内生成报告（Lead 编排自有任务的可见兜底，与信号链 `_lead_owned` 跳过对偶）。
+
+    算法任务 `ct0` 异步执行：先**有界等待**到终态且 result_files 就绪（可被取消；超时降级，
+    绝不无限阻塞），再生产报告并发 `report_ready` 事件。任何异常/降级 → 事件带
+    `degraded`/`reason` 明确下发，绝不静默（§13 红线：报告失败不中断主链路）。
+    返回报告 dict 或 None（降级）。
+    """
+    from apps.agent.tasks.report import run_task_report_impl
+    from apps.foundation.models import TaskResult
+
+    wait_secs = wait_seconds if wait_seconds is not None \
+        else int(getattr(settings, "LEAD_INLINE_REPORT_WAIT_SECONDS", _INLINE_REPORT_WAIT_SECONDS))
+    deadline = time.monotonic() + max(0, wait_secs)
+    task = None
+    while True:
+        if cancel_check is not None and cancel_check():
+            from apps.agent.util.llm_client import LlmCancelled
+            raise LlmCancelled("用户已停止内联报告生成")
+        task = TaskResult.objects.filter(pk=task_id).first()
+        if task is None:
+            break
+        if task.status in _INLINE_TERMINAL and (task.result_files or task.status != "success"):
+            break
+        if time.monotonic() >= deadline:
+            break  # 有界等待：未到终态即超时
+        time.sleep(1.5)
+    if task is None:
+        event_sink("report_ready", {"task_id": task_id, "degraded": True,
+                                    "reason": "任务不存在，无法生成报告"})
+        return None
+    if task.status not in _INLINE_TERMINAL or (task.status == "success" and not task.result_files):
+        # 超时仍未产出结果 → 降级（有限等待绝不无限阻塞），保留 lead_exec 已下发的任务状态
+        event_sink("report_ready", {"task_id": task_id, "degraded": True,
+                                    "reason": "等待算法任务产出结果超时，报告未生成（任务可能仍在执行）"})
+        return None
+    try:
+        task, report = run_task_report_impl(task_id)
+    except Exception as exc:  # noqa: BLE001 —— 报告生成失败降级，绝不中断执行主链路
+        logger.warning("执行循环内联报告生成失败（task %s）: %s", task_id, exc, exc_info=True)
+        event_sink("report_ready", {"task_id": task_id, "degraded": True,
+                                    "reason": f"报告生成失败：{exc}"})
+        return None
+    if report is None:
+        event_sink("report_ready", {"task_id": task_id, "degraded": True,
+                                    "reason": "报告生成未返回结果"})
+        return None
+    degraded = bool(report.get("degraded")) if isinstance(report, dict) else False
+    event_sink("report_ready", {
+        "task_id": task_id,
+        "report": report if not degraded else None,
+        "degraded": degraded,
+        "reason": report.get("reason") if isinstance(report, dict) else "",
+    })
+    return report if not degraded else None
 
 
 class StreamViewSet(viewsets.ViewSet):
@@ -573,6 +640,10 @@ def _run_loop(conversation_id, steps, message, tif_path,
                 "agent": "lead", "task": "执行算法任务",
                 "module": module, "task_id": task_id, "status": "accepted",
             })
+            # 进程内内联报告（Lead 自有任务的可见兜底）：任务异步执行 → 有界等待结果 →
+            # report agent 同步生成 → report_ready 事件。信号链对 _lead_owned 已跳过（ret）。
+            if event_sink:
+                _inline_report(task_id, event_sink, cancel_check=cancel_check)
         for d in result.get("degradations") or []:
             out.setdefault("degradations", []).append(d)
 

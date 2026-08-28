@@ -8,6 +8,7 @@ import {
   stopExecution, startWorkflowExecution, cancelPlan, refreshTask,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
+  openReportDialog,
 } from '../../store'
 import { parseParams, cancelParse, generateReport } from '../../api'
 import { getModule } from '../../modules'
@@ -175,6 +176,12 @@ watch(
       send({ text })
     }
   }
+)
+
+// ---- 报告就绪自动展开内联面板（Q2=C：report_ready 事件到来，仅在对话节点展开不抢大弹窗）----
+watch(
+  () => store.reportReadyTick,
+  () => { if (store.reportReadyTick && store.report) showReportPanel.value = true }
 )
 
 // ---- 对话记忆（长期记忆：恢复/历史/摘要）----
@@ -687,6 +694,7 @@ function onAskQuestionInline() {
               {{ showReportPanel ? '收起报告' : '查看报告' }}
             </el-button>
             <el-button v-if="store.report" size="small" @click="onDownloadReportInline">下载报告</el-button>
+            <el-button v-if="store.report" size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
             <span class="exec-result-hint">结果任务号 {{ store.task.task_id }}</span>
           </div>
           <transition name="report-slide">
@@ -723,6 +731,7 @@ function onAskQuestionInline() {
                   @keyup.enter="onAskQuestionInline"
                 />
                 <el-button size="small" :disabled="!reportQuestionInput.trim()" @click="onAskQuestionInline">追问</el-button>
+                <el-button size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
               </div>
             </div>
           </transition>

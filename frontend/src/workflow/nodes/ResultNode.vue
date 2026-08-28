@@ -1,7 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { store, submit, restoreTask, resetWorkflow, clearHistory, refreshTask, stopPolling } from '../../store'
+import { store, submit, restoreTask, resetWorkflow, clearHistory, refreshTask, stopPolling, openReportDialog } from '../../store'
 import { submitTaskReview, fetchReviewEvidence, generateReport } from '../../api'
 
 defineProps({ step: { type: Number, required: true } })
@@ -304,6 +304,7 @@ function onDownloadReport() {
           @click="onGenerateReport"
         >{{ report ? '重新生成' : '生成报告' }}</el-button>
         <el-button size="small" :disabled="!report" @click="onDownloadReport">下载报告</el-button>
+        <el-button size="small" :disabled="!report" @click="openReportDialog">查看完整报告</el-button>
         <el-input
           v-model="questionInput" size="small" class="report-q-input"
           placeholder="追问：如「为什么北岸浓度高？」（跳转到 AI 对话）"

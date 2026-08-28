@@ -174,6 +174,9 @@ export const store = reactive({
   task: null,
   report: null,
   polling: false,
+  // 大报告弹窗（ReportDialog.vue）：显隐 + 报告就绪内联自动展开信号（AiChatNode watch 消费）
+  reportDialogVisible: false,
+  reportReadyTick: 0,
   history: loadHistory(),
 
   // ---- AI 对话（头节点）----
@@ -507,6 +510,24 @@ export function handleStreamEvent(ev) {
       }
       store.reviewActive = null
       if (ev.task_id) store.task = { ...(store.task || {}), task_id: ev.task_id }
+      break
+    case 'report_ready':
+      // 进程内内联报告（Lead 编排自有任务）：report agent 已在执行循环内同步生成，
+      // 后端将报告随 SSE 事件送达——直接落 store，供第 5 步结果节点与报告大弹窗展示。
+      // 事件在 done 之前发出（_inline_report 阻塞于 accepted 后），故此后启动的轮询
+      // settle 命中「已有 report」分支，不会重复触发 _autoGenerateReport。
+      {
+        if (ev.degraded) {
+          ElMessage.error(ev.reason || '报告生成失败（降级）')
+        } else if (ev.task_id && ev.report) {
+          store.report = ev.report
+          store.task = { ...(store.task || {}), task_id: ev.task_id,
+            result_data: { ...(store.task?.result_data || {}), report: ev.report } }
+          store.nodeStatus.result = 'done'
+          store.nodeStatus.report = 'done'
+          store.reportReadyTick += 1  // 通知内联报告面板自动展开（Q2=C：仅展开不抢弹窗）
+        }
+      }
       break
     case 'done':
       store.executing = false
@@ -1074,6 +1095,19 @@ export function stopPolling() {
   }
 }
 
+// 打开大报告弹窗（ReportDialog.vue）：由内联报告的醒目「查看完整报告」按钮调用
+export function openReportDialog() {
+  if (!store.report) {
+    ElMessage.info('暂无报告可查看')
+    return
+  }
+  store.reportDialogVisible = true
+}
+
+export function closeReportDialog() {
+  store.reportDialogVisible = false
+}
+
 // 任务终态后自动生成报告（同步 API 调用，失败静默）
 async function _autoGenerateReport(taskId) {
   try {
@@ -1129,6 +1163,8 @@ export function resetWorkflow() {
   store.moduleLocked = false
   store.task = null
   store.report = null
+  store.reportDialogVisible = false
+  store.reportReadyTick = 0
   store.vectorRefinement = null
   store.bboxCheck = null
   store.refineVector = null

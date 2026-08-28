@@ -8,6 +8,7 @@ import AiDetectNode from './nodes/AiDetectNode.vue'
 import RefineNode from './nodes/RefineNode.vue'
 import RefineConfirmDialog from './nodes/RefineConfirmDialog.vue'
 import LeadConfirmDialog from './nodes/LeadConfirmDialog.vue'
+import ReportDialog from './nodes/ReportDialog.vue'
 import ResultNode from './nodes/ResultNode.vue'
 import ResultViewer from './ResultViewer.vue'
 import { store, restoreUploads } from '../store'
@@ -98,6 +99,8 @@ const modeLabel = computed(() => (config.LLM_PARSE_ENABLED ? 'AI PARSE' : 'LOCAL
     <RefineConfirmDialog />
     <!-- Lead 执行循环确认点弹窗（SSE agent_confirm_request 事件）-->
     <LeadConfirmDialog />
+    <!-- 大报告弹窗（report_ready 内联自动展开；此弹窗由「查看完整报告」按钮打开）-->
+    <ReportDialog />
   </div>
 </template>
 

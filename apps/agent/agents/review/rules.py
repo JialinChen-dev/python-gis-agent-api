@@ -19,8 +19,21 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# ---- severity 权重（P4 加权收敛）----
+# ---- 最低交付标准（Lead review 决策门短路，§10.7「质量门不拉高」）----
+# 与 L0 规则同源，但作为「可接受的交付底线」**主动降低高度、给出显式限度**：
+# - **硬底线（一票否决，绝不达标）**：产物缺失(R01)/空面(R02)/物理合理域越界(hard)——这些
+#   意味着无可交付物或数值不可信，无法作为交付，必须重跑或转人工；
+# - **统计/分布软异常（R03-R07）默认不再判不达标**：方差趋零/P95 离群/面积离群/零占比高/NaN
+#   多数是影像固有特征，重跑无法优化，硬按 not_meet 打回只会空转烧 token。设显式预算
+#   `MIN_SOFT_BUDGET`（条数），未超预算即视为满足最低交付标准 → 决策门短路 accept，不再调
+#   Lead LLM（省 token）；超过预算才进入 LLM/用户定夺。
+# - 只计 L0 规则 trigger（source != vlm）；VLM 视觉异常（光照/边界/遮挡）可修正性强，
+#   仍照旧升级，不影响视觉类可优化项。
+
+# severity 权重（P4 加权收敛）：hard=3 / soft=1（`SEVERITY_WEIGHT`）。
 SEVERITY_WEIGHT = {"hard": 3, "soft": 1}
+# 最低交付标准下统计软异常（R03-R07）的条数预算（≤ 该值即视为满足最低交付）
+MIN_SOFT_BUDGET = 2
 
 # ---- 归因类型（error_patterns 聚合键，§10.8）----
 ROOT_CAUSE_EMPTY_RESULT = "empty_result"          # 产物缺失/空面
@@ -287,6 +300,30 @@ def run_l0_checks(module, stats):
 def triggers_score(triggers):
     """加权 trigger 评分（P4）：sum(severity 权重)。"""
     return float(sum(SEVERITY_WEIGHT.get(t.get("severity"), 1) for t in (triggers or [])))
+
+
+def meets_minimum(triggers, *, soft_budget=None):
+    """判定结果是否满足**最低交付标准**（确定性、零 LLM，Lead review 决策门短路用）。
+
+    - 任何硬底线 trigger（R01 产物缺失 / R02 空面 / 物理域越界，severity=hard）→ 不达标；
+    - 其余软统计异常（R03-R07）按条数预算 `MIN_SOFT_BUDGET` 判定，未超预算 → 达标；
+    - 只计 L0 规则 trigger（source != vlm）；VLM 视觉异常不参与（可修正，照旧升级）。
+    返回 {"ok": bool, "blockers": [rule_id], "stats": [rule_id]}。
+    """
+    budget = soft_budget if soft_budget is not None else MIN_SOFT_BUDGET
+    blockers, stats = [], []
+    for t in (triggers or []):
+        if not isinstance(t, dict):
+            continue
+        if (t.get("scope") or "") == "visual":
+            continue  # VLM 视觉异常可修正，不参与最低交付判定
+        rid = t.get("rule_id") or t.get("id") or ""
+        if t.get("severity") == "hard":
+            blockers.append(rid)
+        elif t.get("severity") == "soft":
+            stats.append(rid)
+    ok = not blockers and len(stats) <= max(0, budget)
+    return {"ok": ok, "blockers": blockers, "stats": stats}
 
 
 def classify_unexpected(triggers, visual_issues):

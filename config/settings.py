@@ -370,6 +370,11 @@ REVIEW_CONVERGENCE_WINDOW = int(os.environ.get("REVIEW_CONVERGENCE_WINDOW", "2")
 REVIEW_VLM_MAX_SIDE = int(os.environ.get("REVIEW_VLM_MAX_SIDE", "1024"))
 # 审核栅格统计降采样边长（内存有界）
 REVIEW_STATS_MAX_SIDE = int(os.environ.get("REVIEW_STATS_MAX_SIDE", "512"))
+# 最低交付标准（§10.7 质量门不拉高）：软统计异常（R03-R07）条数预算，未超预算即视为满足
+# 最低交付 → Lead review 决策门（SSE 环 + 信号链）短路 accept，不调 Lead LLM（省 token）
+REVIEW_MIN_SOFT_BUDGET = int(os.environ.get("REVIEW_MIN_SOFT_BUDGET", "2"))
+# 最低交付标准短路总开关：false = 禁用短路，一律走既有 Lead LLM 决策（回归对照）
+REVIEW_MINIMUM_GATE = os.environ.get("REVIEW_MINIMUM_GATE", "true").lower() in ("1", "true", "yes")
 
 # === Report Agent：AI 报告生成 + 交互式问答（plan §13，阶段八）===
 # 总开关：false 时 report 不注册进 AGENTS、信号不派发（手动端点仍可用）

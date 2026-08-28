@@ -33,6 +33,16 @@ def _auto_rounds():
     return int(getattr(settings, "LEAD_REVIEW_AUTO_ROUNDS", 2))
 
 
+def _is_minimum_gate_enabled():
+    """最低交付标准短路总开关（§10.7）：false 关闭，走既有 Lead LLM 决策（回归对照）。"""
+    return getattr(settings, "REVIEW_MINIMUM_GATE", True) is not False
+
+
+def _minimum_soft_budget():
+    """最低交付标准下软统计异常（R03-R07）条数预算（默认 2）。"""
+    return int(getattr(settings, "REVIEW_MIN_SOFT_BUDGET", 2))
+
+
 def _review_only(task):
     """对任务跑 review agent，落 review_data，但**不改任务状态**（本轮可能被下一轮重跑替换）。
 
@@ -97,6 +107,24 @@ def lead_review_gate(task, review, *, auto_budget=0, lead_decision=None):
     if verdict in ("pass", "reviewed", "ok", None):
         return {"action": "accept", "verdict": verdict,
                 "reason": (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"}
+
+    # 最低交付标准短路（§10.7 质量门不拉高）：未命中硬底线且软统计异常在预算内 → 直接接受
+    # 当前结果，不再调 Lead LLM 决策（省 token）。只计 L0 规则 trigger；VLM 视觉异常照常升级。
+    if (_is_minimum_gate_enabled()
+            and (lead_decision is None or not isinstance(lead_decision, dict))):
+        from apps.agent.agents.review.rules import meets_minimum
+        min_result = meets_minimum(
+            (review or {}).get("triggers") or [], soft_budget=_minimum_soft_budget())
+        # 仅在确实有软统计 trigger 且未超预算时短路（triggers 全空是 degenerate，不静默吞）
+        if min_result["ok"] and min_result["stats"]:
+            return {
+                "action": "accept", "verdict": verdict,
+                "meets_minimum": True,
+                "reason": "结果满足最低交付标准（软统计异常在预算内"
+                          + f"：{', '.join(min_result['stats'])})，直接接受",
+                "soft_stats": min_result["stats"],
+                "suggestions": (review or {}).get("suggestions") or [],
+            }
 
     from apps.agent.tasks.review import _apply_lead_delta, _lead_rerun_decision
 

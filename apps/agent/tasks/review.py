@@ -46,6 +46,16 @@ def _convergence_window():
     return int(getattr(settings, "REVIEW_CONVERGENCE_WINDOW", 2))
 
 
+def _minimum_gate_enabled():
+    """最低交付标准短路总开关（§10.7）：false 关闭，走既有 Lead LLM 决策（回归对照）。"""
+    return getattr(settings, "REVIEW_MINIMUM_GATE", True) is not False
+
+
+def _minimum_soft_budget():
+    """最低交付标准下软异常（R03-R07 + V01 视觉 soft）条数预算。"""
+    return int(getattr(settings, "REVIEW_MIN_SOFT_BUDGET", 2))
+
+
 # ---------------- 主流程 ----------------
 def review_task(task_id, *, auto_rerun=True):
     """审核单个任务并落 review_data；按 verdict 决策状态迁移与（可选）自动重跑。
@@ -78,6 +88,23 @@ def review_task(task_id, *, auto_rerun=True):
         task.add_stage_event("review", "审核通过", agent="review",
                              latency_ms=round((time.time() - started) * 1000, 1))
         return task, review
+
+    # ---- 最低交付标准短路（§10.7 质量门不拉高）：未命中硬底线且软异常（含视觉 V01）
+    # ---- 在预算内 → 直接接受当前结果（REVIEWED，mark_delivery），不再调 Lead LLM 决策、
+    # ---- 也不转 pending_review。与 lead_review_gate / lead_rerun_decision 同一门槛共用。
+    if _minimum_gate_enabled():
+        from apps.agent.agents.review.rules import meets_minimum
+        min_result = meets_minimum(review.get("triggers") or [], soft_budget=_minimum_soft_budget())
+        if min_result["ok"] and min_result["stats"]:
+            task.status = TaskResult.Status.REVIEWED
+            rd = dict(task.result_data or {})
+            rd["conclusion"] = f"满足最低交付标准（软异常在预算内：{', '.join(min_result['stats'])}），接受当前结果"
+            rd["_minimum_accept"] = True
+            task.result_data = rd
+            task.save(update_fields=["status", "result_data"])
+            task.add_stage_event("review", "满足最低交付标准，接受当前结果", agent="review",
+                                 latency_ms=round((time.time() - started) * 1000, 1))
+            return task, review
 
     # ---- 不达标：Lead 决策（Lead 是主要决策人/关键评定专家）----
     r = task.refine_rounds

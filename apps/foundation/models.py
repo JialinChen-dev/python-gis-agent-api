@@ -61,13 +61,16 @@ class TaskResult(models.Model):
         ]
 
     def to_dict(self, request=None):
+        # 终态可交付：SUCCESS 与 REVIEWED（审核通过/达标接受）都返回结果文件与数据；
+        # 其余（pending/pending_review/rejected/failed）不暴露产物（防读到旧/未成形数据）。
+        deliverable = self.status in (self.Status.SUCCESS, self.Status.REVIEWED)
         d = {
             "task_id": self.id,
             "module": self.module,
             "status": self.status,
             "input_files": self.input_files or [],
-            "result_files": self.result_files if self.status == self.Status.SUCCESS else {},
-            "result_data": self.result_data if self.status == self.Status.SUCCESS else {},
+            "result_files": self.result_files if deliverable else {},
+            "result_data": self.result_data if deliverable else {},
             "error_message": self.error_message,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
@@ -80,7 +83,7 @@ class TaskResult(models.Model):
             "review_data": self.review_data or {},
         }
 
-        if self.status == self.Status.SUCCESS and self.result_files:
+        if deliverable and self.result_files:
             if request:
                 d["result_files"] = {
                     k: request.build_absolute_uri(

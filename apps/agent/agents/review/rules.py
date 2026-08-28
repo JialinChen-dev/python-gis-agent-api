@@ -315,12 +315,13 @@ def meets_minimum(triggers, *, soft_budget=None):
     for t in (triggers or []):
         if not isinstance(t, dict):
             continue
-        if (t.get("scope") or "") == "visual":
-            continue  # VLM 视觉异常可修正，不参与最低交付判定
         rid = t.get("rule_id") or t.get("id") or ""
         if t.get("severity") == "hard":
             blockers.append(rid)
         elif t.get("severity") == "soft":
+            # 统计软异常（R03-R07）与 VLM 视觉软异常（V01，边界轻微错位/漏检）一并计入
+            # 预算——都为「大体正确、可交付」考量，未超预算即视为满足最低交付；视觉 soft
+            # 同样不视为硬性不达标（用户确认：边界错位/漏检属可接受范围，不拉高门槛）。
             stats.append(rid)
     ok = not blockers and len(stats) <= max(0, budget)
     return {"ok": ok, "blockers": blockers, "stats": stats}

@@ -44,3 +44,15 @@ Thumbs.db
 
 # 本地工具
 .claude/
+
+# 模块 algorithms/ 下误提交的测试数据与运行产物（shapefile 系列，不推送）
+**/test.shp
+**/test.shx
+**/test.dbf
+**/test.prj
+**/test.cpg
+**/outmask.shp
+**/outmask.shx
+**/outmask.dbf
+**/outmask.prj
+**/outmask.cpg

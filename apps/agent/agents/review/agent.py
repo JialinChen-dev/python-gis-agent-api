@@ -134,32 +134,37 @@ class ReviewAgent(BaseAgent):
             hard, triggers, unexpected, visual, vlm_degraded, stats,
         )
 
-        # 4.1 v3 §10.7 空面归因（Q9 严谨性硬要求）：R02 空面必须区分「合理空（影像无目标，
-        # 正常无问题）」vs「异常空（算法/参数漏检或影像质量问题）」，且**判断必须严谨细致**。
-        # - VLM 可用且 verdict=normal 且无 missed_feature 指控 → 合理空（可接受，报告建议换图）；
-        # - VLM 指控漏检/视觉异常（missed_feature/光照/遮挡）→ 异常空（Lead 决策：有落地参数才重跑）；
-        # - VLM 不可用/降级/未启用 → **unattributed（不能静默假定合理空）**：由 Lead 转用户定夺。
-        # 产物文件缺失（R01）不进此归因——它是系统级异常（连产物都没有），由 review_task 直接转人工。
+        # 4.1 v4 §10.7 空面归因（并入「主体遗漏」维度，宏观标准唯一判定面）：
+        # R02 空面 → 按 VLM 宏观复核归因，**只接受「合理空」**：
+        # - VLM pass 且无「主体遗漏/拓扑断裂」指控（target_missing/topology_break）
+        #   → 合理空（影像内无目标 = 主体无遗漏，判定面通过；报告建议用户确认/换图）；
+        # - VLM not_meet 或含 target_missing/topology_break 指控 → 异常空
+        #   （主体大块漏画或拓扑断裂，宏观不达标 → not_meet，打回）；
+        # - VLM 不可用/降级/未启用 → **unattributed（判定依据缺失，不能静默假定合理空）**
+        #   → 转用户定夺（pending_review）。
+        # 产物文件缺失（R01）不进此归因——系统级异常（连产物都没有），由 review_task 直接转人工。
         empty_attribution = None
         if any((t or {}).get("rule_id") == "R02" for t in triggers):
-            if visual is None:
+            if visual is None or vlm_degraded:
                 empty_attribution = {
                     "kind": "unattributed",
-                    "basis": "空面但 VLM 视觉复核不可用/未启用，无法严谨归因，交由 Lead/用户裁决",
+                    "basis": "空面但 VLM 视觉复核不可用/降级（判定依据缺失），无法严谨归因，交由用户定夺",
                 }
-            elif visual.get("verdict") == "normal" and not any(
-                (i or {}).get("type") == "missed_feature" for i in (visual.get("issues") or [])
+            elif visual.get("verdict") == "pass" and not any(
+                (i or {}).get("type") in ("target_missing", "topology_break")
+                for i in (visual.get("issues") or [])
             ):
                 empty_attribution = {
                     "kind": "reasonable_empty",
-                    "basis": "VLM 复核正常且无漏检指控：影像内未见目标，空面属合理结果（可接受，报告建议用户确认/换图）",
+                    "basis": "VLM 宏观复核通过且无主体遗漏/拓扑断裂指控：影像内未见目标，"
+                            "空面属合理结果（判定通过，报告建议用户确认/换图）",
                 }
             else:
                 empty_attribution = {
                     "kind": "abnormal_empty",
-                    "basis": "VLM 视觉归因存在异常（verdict=" + str(visual.get("verdict"))
+                    "basis": "VLM 宏观归因存在异常（verdict=" + str(visual.get("verdict"))
                             + "，issues=" + str([(i or {}).get("type") for i in (visual.get("issues") or [])])
-                            + "）：疑似算法/参数漏检或影像质量问题",
+                            + "）：主体大块漏画/拓扑断裂或影像质量问题（不达标，打回）",
                 }
 
         # 5. 收敛评分（P4：severity 加权）
@@ -171,6 +176,7 @@ class ReviewAgent(BaseAgent):
 
         return {
             "verdict": verdict,
+            "grade": (visual or {}).get("grade") if isinstance(visual, dict) else None,
             "round": task.refine_rounds,
             "triggers": triggers,
             "root_cause": root_cause,
@@ -184,25 +190,29 @@ class ReviewAgent(BaseAgent):
         }
 
     def _visual_triggers(self, visual, module):
-        """把 VLM issues 转为 soft trigger（视觉类归因，§10.4），suggestion 取自 VLM 或回退。"""
+        """把 VLM 宏观问题转为 soft trigger（视觉证据，§10.4 v4）。
+
+        v4 Q5-A「建议实质化」：**只给落地类建议**——
+        - 主体遗漏（target_missing）→ 阈值调低（decrease_threshold，模块有阈值参数才落地）；
+        - 主体多余（target_extra）→ 阈值调高（increase_threshold）；
+        - 宏观形状/拓扑/重心（shape_mismatch/topology_break/centroid_offset）→ 影像/算法固有，
+          重跑难治，**不产泛建议**（转 Lead/报告写换图建议）；
+        - 描述型（cloud_residue/fragmentation）→ 影像固有特征，仅证据、不产建议。
+        """
         out = []
-        vlm_suggestions = [s for s in (visual.get("suggestions") or []) if isinstance(s, dict)]
         for issue in visual.get("issues") or []:
             itype = (issue or {}).get("type") or ""
-            root_cause = review_rules.VISUAL_ISSUE_ROOT_CAUSE.get(
-                itype, review_rules.ROOT_CAUSE_UNEXPECTED,
-            )
-            suggestion = next(
-                (s for s in vlm_suggestions if s.get("action")), None
-            )
-            if suggestion is None:
-                suggestion = {
-                    "target": "region", "action": "redetect_region",
-                    "confidence": "medium", "source": "vlm",
-                }
+            if itype not in review_rules.VISUAL_ISSUE_ROOT_CAUSE:
+                continue  # 未知类型交由 classify_unexpected 转人工，不生成证据 trigger
+            root_cause = review_rules.VISUAL_ISSUE_ROOT_CAUSE.get(itype)
+            suggestion = None
+            if itype == "target_missing":
+                suggestion = self._landable_suggestion(module, "decrease_threshold")
+            elif itype == "target_extra":
+                suggestion = self._landable_suggestion(module, "increase_threshold")
             out.append({
                 "rule_id": "V01",
-                "name": f"视觉复核：{itype or '未知问题'}",
+                "name": f"视觉复核：{itype}",
                 "severity": "soft",
                 "scope": "visual",
                 "evidence": {
@@ -214,9 +224,24 @@ class ReviewAgent(BaseAgent):
             })
         return out
 
+    @staticmethod
+    def _landable_suggestion(module, action):
+        """落地类建议：模块有阈值参数 → params.<field>=<动作>；否则 None（不产泛建议）。"""
+        sug, has_param = review_rules.threshold_suggestion(module, action)
+        return sug if has_param else None
+
     def _decide(self, hard, triggers, unexpected, visual, vlm_degraded, stats):
-        """verdict 判定：hard → rejected；意外 → pending_review；VLM abnormal/
-        suspicious → not_meet；normal/降级 → 视规则触发而定。"""
+        """verdict 判定（v4 宏观标准 §10.7）：**判定唯一依据 = VLM 视觉宏观复核**。
+
+        - hard（R01 产物缺失等系统级）→ rejected（代码层已提前转人工，此处兜底）；
+        - 意外模式（问题类型不在已知集合）→ pending_review（转人工，严谨兜底）；
+        - **VLM 不可用/降级 → pending_review（转用户）**：判定依据缺失时不静默放行
+          （旧版降级按规则放行已废弃）、也不无据打回——宏观一致性是唯一判定面；
+        - VLM verdict==pass → pass（宏观一致即过，写遗留/换图建议）；==not_meet → not_meet
+          （宏观级问题才打回）；
+        - **统计触发（triggers）不再直接判 not_meet**——只作证据/报告素材
+          （v4：影像固有统计特征并入宏观达成度考量，不单独判不达标）。
+        """
         if hard:
             rc = next((t.get("root_cause") for t in triggers if t.get("severity") == "hard"),
                       review_rules.ROOT_CAUSE_UNEXPECTED)
@@ -227,26 +252,22 @@ class ReviewAgent(BaseAgent):
                 f"出现未覆盖的异常模式（{len(unexpected)} 类），转人工确认",
                 review_rules.ROOT_CAUSE_UNEXPECTED,
             )
-        if triggers:
+        if vlm_degraded or visual is None:
+            # v4 §10.7：判定唯一依据 = VLM 视觉宏观复核；依据缺失 → 转用户定夺，
+            # 不静默放行（旧版「VLM 降级按规则放行」已废弃）、也不无据打回。
             return (
-                "not_meet",
-                f"规则统计异常 {len(triggers)} 条（含视觉 "
-                f"{sum(1 for t in triggers if t.get('scope')=='visual')} 条）",
-                triggers[0].get("root_cause") or review_rules.ROOT_CAUSE_STAT_ANOMALY,
+                "pending_review",
+                "VLM 视觉复核不可用/降级，宏观判定依据缺失，交由用户定夺",
+                review_rules.ROOT_CAUSE_UNEXPECTED,
             )
-        if vlm_degraded:
-            # 熔断：VLM 失败且无规则触发 → 不改判（§10.7）
-            return "pass", "规则无触发；VLM 视觉复核失败已降级（按规则结论放行）", None
-        if visual is None:
-            return "pass", "规则无触发", None
-        if visual.get("verdict") in ("suspicious", "abnormal"):
-            return "not_meet", f"VLM 视觉复核：{visual.get('verdict')}", (
+        if visual.get("verdict") == "not_meet":
+            return "not_meet", f"VLM 宏观复核不达标：{visual.get('reason') or ''}", (
                 review_rules.VISUAL_ISSUE_ROOT_CAUSE.get(
                     ((visual.get("issues") or [{}])[0].get("type") if visual.get("issues") else "") or "",
                     review_rules.ROOT_CAUSE_UNEXPECTED,
                 )
             )
-        return "pass", "规则无触发，VLM 视觉复核正常", None
+        return "pass", visual.get("reason") or "VLM 宏观复核通过（宏观一致性达标）", None
 
     def _conclusion(self, module, stats):
         """UX4 结论层：一句话结论（模板拼接，无额外 LLM 调用）。"""

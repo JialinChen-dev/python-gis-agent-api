@@ -12,8 +12,8 @@
       （`_re_enqueue_task`：更新 params、status→PENDING、refine_rounds+1、沿用原图，
       不新建子任务、无 parent 链）；params_delta 过模块 schema（P6）、bbox 键须与
       TIF 范围相交（防占位符毒参）；
-    - Lead 裁决 accept（v3 §10.7 整体达成度大体合理，主观 ~85%+）→ **直接 REVIEWED**
-      + `result_data.optimization_note`（报告带出"遗留与换图建议"，用户按报告调整影像）；
+    - Lead 裁决 accept（v4 §10.7 宏观一致性四维度达标，判定唯一依据 = VLM 宏观复核）→
+      **直接 REVIEWED** + `result_data.optimization_note`（报告带出"遗留与换图建议"，用户按报告调整影像）；
     - 无落地参数 / 达上限 / 收敛判停 / R01 产物缺失（系统级） → PENDING_REVIEW
       （**告知用户由用户定夺**：前端弹窗二选一「按建议重跑/接受当前结果」，绝不卡停降级循环）。
 - **审计**：每次采纳/重跑写父任务 stage_log（stage="review"，扩展键 agent/latency_ms）。
@@ -81,11 +81,19 @@ def review_task(task_id, *, auto_rerun=True):
                              latency_ms=round((time.time() - started) * 1000, 1))
         return task, review
 
-    # ---- v3 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
+    # ---- v4 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
     # ---- 直接转人工，不调 Lead LLM 决策（唯一保留的"硬底线"，非影像语义）；
-    # ---- 空面（R02）已降 soft：属影像语义，交由 Lead LLM 严谨归因（合理空/异常空）裁决。
+    # ---- 空面（R02）并入「主体遗漏」维度：VLM 宏观复核通过且无 target_missing/topology_break
+    # ---- 指控 → 合理空（主体无遗漏，通过）；异常空（大块漏画/拓扑断裂）→ not_meet。
     if any(isinstance(t, dict) and t.get("rule_id") == "R01" for t in (review.get("triggers") or [])):
         _mark_human(task, "产物文件缺失（R01，系统级异常），转人工复核")
+        return task, review
+
+    # ---- v4 §10.7 Q12-A：VLM 判定依据缺失（pending_review：视觉复核不可用/降级/无法严谨归因）
+    # ---- → **直接转人工**，不调 Lead LLM 决策（Lead 同样没有依据可严谨裁决，避免空转/拍脑袋）。
+    if review.get("verdict") == "pending_review":
+        basis = ((review.get("visual") or {}).get("reason")) or "VLM 视觉复核不可用/降级，宏观判定依据缺失"
+        _mark_human(task, f"视觉复核依据缺失（{basis}），交由用户定夺")
         return task, review
 
     # ---- 不达标：Lead 决策（Lead 是主要决策人/关键评定专家）----
@@ -108,10 +116,12 @@ def review_task(task_id, *, auto_rerun=True):
 
     decision = _lead_rerun_decision(task, review, round_no=r + 1)
     if decision.get("action") != "rerun":
-        # v3 §10.7：Lead 裁决「接受」（整体达成度大体合理、错误率低，主观 ~85%+）→
-        # **直接 REVIEWED**（不再转人工弹窗；唯二转人工保留：R01 产物缺失 / 无落地参数 /
-        # 达上限 / 收敛判停 / 手动端点）。分级/遗留/优化写入 result_data —— 报告节点自动带出
-        # 「遗留与换图建议」，用户此后按报告调整影像即可（重跑治不了影像问题，不再空转）。
+        # v4 §10.7：Lead 按宏观一致性四维度裁决「接受」（判定唯一依据 = VLM 宏观复核；
+        # 严禁对边缘几像素/小角不尖/1-2 米偏移吹毛求疵）→ **直接 REVIEWED**
+        # （不再转人工弹窗；唯二转人工保留：R01 产物缺失 / 无落地参数 /
+        # 达上限 / 收敛判停 / 手动端点 / pending_review 判定依据缺失）。分级/遗留/优化写入
+        # result_data —— 报告节点自动带出「遗留与换图建议」，用户此后按报告调整影像即可
+        # （重跑治不了影像问题，不再空转）。
         note = (
             f"Lead 裁决接受（grade={decision.get('grade')}，"
             f"meets_minimum={decision.get('meets_minimum')}）：{decision.get('reason') or ''}"
@@ -162,7 +172,7 @@ def _mark_human(task, reason):
 
 
 def _mark_reviewed(task, review, *, note="", optimization=""):
-    """v3 §10.7：Lead 裁决「接受」（整体达成度大体合理）→ **直接 REVIEWED**。
+    """v4 §10.7：Lead 按宏观一致性四维度裁决「接受」→ **直接 REVIEWED**。
 
     - 不再转人工弹窗（用户确认：达到最低限度即通过，遗留/优化写进流程结果报告）；
     - 结论与遗留优化（`result_data.conclusion` / `result_data.optimization_note`）
@@ -179,9 +189,14 @@ def _mark_reviewed(task, review, *, note="", optimization=""):
     else:
         rd.pop("optimization_note", None)
     task.result_data = rd
-    task.save(update_fields=["status", "result_data"])
+    # v4 Q9-A：Lead/用户「接受」= 最终判定通过 → 覆盖 review_data.verdict=pass，
+    # 前端结果节点标签从「未达标(not_meet)」翻转为「通过」——接受即终态放行，不再残留打回字样。
+    rvd = dict(task.review_data or {})
+    rvd["verdict"] = "pass"
+    task.review_data = rvd
+    task.save(update_fields=["status", "result_data", "review_data"])
     task.add_stage_event(
-        "review", f"Lead 裁决接受当前结果（总体达成度大体合理）", agent="review",
+        "review", f"Lead 裁决接受当前结果（宏观一致性达标）", agent="review",
     )
     return task
 

@@ -140,9 +140,11 @@ def build_report_user_prompt(task_brief, materials, visual_desc, history):
     review = (materials or {}).get("review") or {}
     opt_note = (materials or {}).get("optimization_note") or ""
     if review:
+        grade = review.get("grade") or ""
         parts.append(
             f"【审核信息】verdict={review.get('verdict', '未知')}；"
-            f"conclusion={review.get('conclusion') or (materials or {}).get('result_conclusion') or '无'}；"
+            + (f"勾画质量等级（grade）={grade}；" if grade else "")
+            + f"conclusion={review.get('conclusion') or (materials or {}).get('result_conclusion') or '无'}；"
             f"原因={review.get('reason') or '无'}"
             + (f"；遗留/优化建议={opt_note}" if opt_note else "")
             + "\n"

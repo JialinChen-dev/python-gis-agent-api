@@ -334,28 +334,37 @@ class VlmVisualReviewTool(Tool):
 
 
 def _normalize_visual_output(parsed):
-    """归一化 VLM 视觉输出（审核模式：VLM 只判向，绝不产出数值/参数）。
+    """归一化 VLM 视觉输出（审核模式 v4：VLM 按**宏观四维度**判向，绝不产出数值/参数）。
 
-    - verdict 三分合法化（normal/suspicious/abnormal）；非法 → 降级（degraded），
-      由 agent 回退规则结论（不改判、不转人工硬卡）；
-    - issues 仅保留 {type, description}——**丢弃任何 bbox/像素坐标/数值字段**
-      （VLM 看到的只是无地理参照系的渲染图，不可能产出可信经纬度/数值）；
+    - verdict 二分合法化（pass/not_meet）；非法 → 降级（degraded：判定依据缺失，
+      由上层转用户定夺——v4 §10.7 判定唯一依据 = 宏观一致性，无依据绝不静默放行）；
+    - issues 仅保留宏观型 {type, description}——**丢弃任何 bbox/像素坐标/数值字段**
+      （VLM 看到的只是无地理参照系的渲染图，不可能产出可信经纬度/数值）；问题类型
+      必须是宏观维度（target_missing/target_extra/shape_mismatch/topology_break/
+      centroid_offset），微观类型（cloud_residue/fragmentation 等影像固有特征）
+      仅作描述性证据、**不构成打回依据**；
+    - grade 透传（优/良/中/差）：**只作勾画质量描述、写入报告，不作为判定通道**；
+      缺失/非法 → 默认 "中"（不影响判定）；
     - suggestions 一律清空（VLM 不再产出参数建议；参数修正统一由 Lead 决策门
       的 params_delta 承担，过模块 schema 校验后落地）——防御式清洗，
       即使模型违规输出字段也进不了 params。
     """
     verdict = parsed.get("verdict")
-    if verdict not in ("normal", "suspicious", "abnormal"):
-        return {"error": f"VLM verdict 非法：{verdict!r}", "degraded": True}
+    if verdict not in ("pass", "not_meet"):
+        return {"error": f"VLM verdict 非法：{verdict!r}（应为 pass/not_meet）", "degraded": True}
     issues = parsed.get("issues")
     issues = [
         {"type": str(i.get("type") or ""), "description": str(i.get("description") or "")}
         for i in (issues if isinstance(issues, list) else [])
         if isinstance(i, dict) and i.get("type")
     ]
+    grade = str(parsed.get("grade") or "").strip()
+    if grade not in ("优", "良", "中", "差"):
+        grade = "中"
     return {
         "verdict": verdict,
         "issues": issues,
+        "grade": grade,
         "suggestions": [],  # VLM 不再产出参数/区域建议（Lead 决策专用）
         "reason": str(parsed.get("description") or parsed.get("reason") or ""),
         "degraded": False,

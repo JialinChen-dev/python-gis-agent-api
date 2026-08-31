@@ -12,7 +12,7 @@
   `review.py:_apply_lead_delta`，过模块 schema / bbox 与 TIF 相交门控）；无落地
   参数、参数未实质变化的轮**绝不盲跑**，转用户定夺——定点治「一直重跑没意见、
   最后终止无法推进」。
-- **质量底线不虚设（v3 §10.7）**：`verdict == pass` / **Lead 裁决接受**（整体达成度大体合理、错误率低，主观 ~85%+）/ **用户明确接受** → REVIEWED；不设「跑满 N 轮自动放行」；软统计异常与视觉软异常**并入整体达成度**裁决，不单独一票否决（唯一硬底线 = R01 产物文件缺失，系统级转人工）。
+- **质量底线不虚设（v4 §10.7，唯一判定面 = 宏观一致性四维度）**：主体不漏不赘 / 宏观形状匹配（允许 <10% 面积边缘偏差）/ 拓扑正确（封闭不越界）/ 视觉重心在目标内，四维度达标且**非 pending_review（判定依据缺失）**即接受；`verdict == pass` / **Lead 按宏观四维度裁决接受** / **用户明确接受** → REVIEWED；不设「跑满 N 轮自动放行」；**严禁对微观噪点吹毛求疵（几像素边缘/小角不尖/1-2 米偏移 = 错误打回）**；软统计异常与影像固有特征并入宏观一致性考量，不单独一票否决（唯一硬底线 = R01 产物文件缺失，系统级转人工；VLM 判定依据缺失 → 转用户，不静默放行）。
 - **流程透明**：每轮发 `review_round_start / lead_exec / review_started / review_round /
   review_done` 事件，携带未达标标准(triggers)/审核建议(suggestions)/下轮参数修正(delta)；
   非决定性轮经 confirm_handler 弹窗，用户可批改喂反馈。
@@ -33,8 +33,10 @@ def _auto_rounds():
     return int(getattr(settings, "LEAD_REVIEW_AUTO_ROUNDS", 2))
 
 
-# ---- v3 §10.7：最低交付标准不再用「条数预算/一票否决」确定性短路（v2 预算制已弃用）；
-# ---- 改由 Lead LLM 按整体达成度语义裁决（大体合理、错误率低，主观 ~85%+ 即达标）。
+# ---- v4 §10.7：最低交付标准不再用「条数预算/一票否决」确定性短路（v2 预算制已弃用），
+# ---- 也不再是「主观 ~85% 整体达成度」量化口径（v3 已弃用）；
+# ---- 判定唯一依据 = VLM 宏观一致性四维度（主体/形状 10% 容差/拓扑/重心），
+# ---- 微观噪点一律忽略；VLM 判定依据缺失（pending_review）→ 转用户，不静默放行。
 
 
 def _review_only(task):
@@ -102,7 +104,17 @@ def lead_review_gate(task, review, *, auto_budget=0, lead_decision=None):
         return {"action": "accept", "verdict": verdict,
                 "reason": (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"}
 
-    # v3 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
+    # v4 §10.7 Q12-A：pending_review = 判定依据缺失（VLM 复核不可用/降级/审核内部异常）→
+    # **直接转用户定夺，不调 Lead LLM 裁决**（v4 判定唯一依据 = VLM 宏观复核，依据缺失
+    # 不能静默放行、也不能无据打回）。
+    if verdict == "pending_review":
+        basis = (review or {}).get("empty_attribution") or {}
+        return {"action": "ask_user", "verdict": verdict,
+                "reason": "审核判定依据缺失（" + (basis.get("basis") or "视觉复核不可用/降级")
+                          + "），交由用户定夺",
+                "suggestions": (review or {}).get("suggestions") or []}
+
+    # v4 §10.7：R01 产物文件缺失 = 系统级异常（连产物文件都没有，无可交付可言）→
     # 直接转用户/人工定夺，不调 Lead LLM 决策（唯一保留的硬底线，非影像语义）；
     # 空面（R02）已降 soft：影像语义，交由 Lead LLM 严谨归因（合理空/异常空）裁决。
     if any(isinstance(t, dict) and t.get("rule_id") == "R01" for t in (review.get("triggers") or [])):
@@ -194,7 +206,7 @@ def _parse_param_overrides(feedback):
 def _mark_reviewed(task, review, *, note="", optimization=""):
     """用户定夺或 Lead 裁决接受 → 置 REVIEWED + 写 conclusion（显式持久化 status）。
 
-    v3 §10.7：Lead 裁决接受（整体达成度大体合理）时把遗留/优化写进
+    v4 §10.7：Lead 按宏观一致性四维度裁决接受时把遗留/优化写进
     `result_data.optimization_note` —— 流程结果报告自动带出「遗留与换图建议」，
     用户按报告调整影像即可（重跑治不了影像问题，不再空转）。
     """
@@ -209,7 +221,12 @@ def _mark_reviewed(task, review, *, note="", optimization=""):
     else:
         rd.pop("optimization_note", None)
     task.result_data = rd
-    task.save(update_fields=["status", "result_data"])
+    # v4 Q9-A：Lead/用户「接受」= 最终判定通过 → 覆盖 review_data.verdict=pass，
+    # 前端结果节点标签从「未达标(not_meet)」翻转为「通过」，与宏观一致性口径一致。
+    rvd = dict(task.review_data or {})
+    rvd["verdict"] = "pass"
+    task.review_data = rvd
+    task.save(update_fields=["status", "result_data", "review_data"])
     task.add_stage_event("review", f"审核通过：{conclusion}", agent="review")
 
 
@@ -339,8 +356,9 @@ def run_lead_review_loop(module, params, tif_path, ctx, *,
         auto_budget = max(0, auto_rounds - (round_no - 1))
         gate = lead_review_gate(task, review, auto_budget=auto_budget)
         if gate["action"] == "accept":
-            # v3 §10.7：Lead 裁决「接受」（整体达成度大体合理，主观 ~85%+）→ **直接 REVIEWED**，
-            # 不再弹窗转用户（遗留/优化写进报告，用户按报告换图/调整影像即可）。
+            # v4 §10.7：Lead 按宏观一致性四维度裁决「接受」（唯一判定面达标）→ **直接 REVIEWED**，
+            # 不再弹窗转用户（遗留/优化写进报告，用户按报告换图/调整影像即可；
+            # pending_review 判定依据缺失已在 gate 内转 ask_user，不进此分支）。
             _mark_reviewed(
                 task, review,
                 note=gate.get("reason") or "Lead 裁决接受当前结果",

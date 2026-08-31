@@ -46,10 +46,17 @@ ROOT_CAUSE_FRAGMENTATION = "fragmentation"
 ROOT_CAUSE_UNEXPECTED = "unexpected"
 
 # 视觉问题类型 → 归因类型映射（vlm_visual_review 输出问题 enum）
+# v4：宏观四维度为判定型；描述型（cloud_residue/fragmentation 影像固有特征）仅作证据，
+# 不构成打回依据（verdict 唯一依据 = 宏观一致性，见 review/agent.py:_decide）。
 VISUAL_ISSUE_ROOT_CAUSE = {
+    # ---- 判定型（宏观四维度）----
+    "target_missing": ROOT_CAUSE_MISSED_FEATURE,
+    "target_extra": ROOT_CAUSE_STAT_ANOMALY,
+    "shape_mismatch": ROOT_CAUSE_BOUNDARY_MISALIGNMENT,
+    "topology_break": ROOT_CAUSE_UNEXPECTED,
+    "centroid_offset": ROOT_CAUSE_UNEXPECTED,
+    # ---- 描述型（影像固有特征，不判不达标）----
     "cloud_residue": ROOT_CAUSE_CLOUD_RESIDUE,
-    "boundary_misalignment": ROOT_CAUSE_BOUNDARY_MISALIGNMENT,
-    "missed_feature": ROOT_CAUSE_MISSED_FEATURE,
     "fragmentation": ROOT_CAUSE_FRAGMENTATION,
 }
 
@@ -83,11 +90,12 @@ def _trigger(rule_id, name, severity, scope, evidence, root_cause, suggestion):
     }
 
 
-def _threshold_suggestion(module, action, value=None, confidence="medium"):
-    """构造阈值调整建议：模块有阈值参数 → params.<field>；否则退化 region 重检。
+def threshold_suggestion(module, action, value=None, confidence="medium"):
+    """构造阈值调整建议（v4 Q5-A「建议实质化」）：仅当模块有阈值参数才落地
+    `params.<field>` 建议；**没有可落地参数 → 返回 None（不产泛 region 建议）**。
 
-    返回 (suggestion, has_param_target)。loop 侧过模块 schema 校验，非法字段自动
-    丢弃并回退 region 建议（fallback_region=True 标记）。
+    返回 (suggestion|None, has_param_target)。old v2 曾退化 `redetect_region`
+    泛建议——v4 起删除：拿不出落地改进就只写宏观问题、不空转（§10.7 决策门收口）。
     """
     field = THRESHOLD_PARAM_HINT.get(module)
     if field:
@@ -97,14 +105,8 @@ def _threshold_suggestion(module, action, value=None, confidence="medium"):
             "value": value,
             "confidence": confidence,
             "source": "rule",
-            "fallback_region": True,
         }, True
-    return {
-        "target": "region",
-        "action": "redetect_region",
-        "confidence": confidence,
-        "source": "rule",
-    }, False
+    return None, False
 
 
 def _generic_rules(module):
@@ -138,7 +140,7 @@ def _generic_rules(module):
             stats.get("geojson") is not None
             and stats["geojson"].get("feature_count") == 0
         ),
-        "suggestion_factory": lambda m: _threshold_suggestion(m, "decrease_threshold", confidence="high")[0],
+        "suggestion_factory": lambda m: threshold_suggestion(m, "decrease_threshold", confidence="high")[0],
     })
 
     # R03 含 NaN（软异常 → 疑似，交视觉/人工）
@@ -228,7 +230,7 @@ def _generic_rules(module):
             and (stats["geojson"]["area_median"] or 1) > 1e-9
             and stats["geojson"]["area_max"] > 50 * stats["geojson"]["area_median"]
         ),
-        "suggestion_factory": lambda m: _threshold_suggestion(m, "increase_threshold", confidence="low")[0],
+        "suggestion_factory": lambda m: threshold_suggestion(m, "increase_threshold", confidence="low")[0],
     })
 
     # R08 物理合理域（模块级，P3 草案增补）

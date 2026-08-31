@@ -76,12 +76,17 @@ def _reportable(instance, prev):
 
     - `prev == status`：非状态迁移（如 agent 落 report/result_data 自身的保存）→ 不触发；
     - 迁移到 REVIEWED：审核已终态（review 通过/含结论）→ 报告；
+    - 迁移到 PENDING_REVIEW：转人工待定夺但结果已产出（result_files 存在），报告照常生成
+      ——人工复核需要报告作为可交付展示载体，不再「直接收尾」（v4 修复：原实现此态不触发，
+      前端轮询又只对 success/reviewed 读报告，双重断链导致 pending_review 报告弹窗永远为空）；
     - 迁移到 SUCCESS 且 review 不活跃（REVIEW 关闭/REVIEW_TASK_HOOK 关闭）且无 review_data
       → review 不会再处理，报告；否则（review 活跃）等 REVIEWED，不在此触发（防与审核竞态）。
     """
     if prev == instance.status:
         return False
     if instance.status == TaskResult.Status.REVIEWED:
+        return True
+    if instance.status == TaskResult.Status.PENDING_REVIEW:
         return True
     if instance.status != TaskResult.Status.SUCCESS:
         return False

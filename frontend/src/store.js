@@ -1040,7 +1040,15 @@ export function startPolling() {
     if (!store.task?.task_id) return
     try {
       const t = await fetchTask(store.task.module, store.task.task_id)
-      store.task = { module: store.task.module, ...t }
+      // 轮询合并而非整体覆盖：后端 to_dict 对 pending_review 状态门控不返回 result_data 时，
+      // 保留前端已写入的 result_data（report_ready 落过 store.task.result_data.report 不丢失）。
+      store.task = {
+        module: store.task.module,
+        ...t,
+        result_data: (t.result_data && Object.keys(t.result_data).length)
+          ? t.result_data
+          : (store.task?.result_data || {}),
+      }
       const noReview = !t.review_data || Object.keys(t.review_data || {}).length === 0
       // 审核-重跑闭环（plan §10）：任务 SUCCESS 后由后台审核链推进状态
       // （reviewed/rejected/pending_review 终态；success 无审核数据 = 未启用审核）
@@ -1066,15 +1074,18 @@ export function startPolling() {
   }
   const settle = (t) => {
     stopPolling()
-    store.nodeStatus.result = ['success', 'reviewed'].includes(t.status) ? 'done' : 'failed'
+    // pending_review 为终态且结果已产出：结果卡按「完成（待人工复核）」展示，不显失败红态
+    store.nodeStatus.result = ['success', 'reviewed', 'pending_review'].includes(t.status) ? 'done' : 'failed'
     store.nodeStatus.algorithm = 'done'
     if (t.status === 'reviewed') ElMessage.success('任务执行完成，审核通过')
     else if (t.status === 'pending_review') ElMessage.warning('算法执行完成，结果待人工复核')
     else if (t.status === 'rejected') ElMessage.error('人工复核驳回')
     else if (t.status === 'failed') ElMessage.error(t.error_message || '任务执行失败')
     else ElMessage.success('任务执行完成')
-    // 任务终态：已有报告直接存入，没有则自动生成
-    if (['success', 'reviewed'].includes(t.status)) {
+    // 任务终态：已有报告直接存入，没有则自动生成。
+    // pending_review（转人工待定夺）同样进入报告分支 —— 人工复核需要报告作为可交付展示载体，
+    // 不再「直接收尾」：后端 _reportable 已对 PENDING_REVIEW 触发报告信号链，此处兜底读/自动生成。
+    if (['success', 'reviewed', 'pending_review'].includes(t.status)) {
       const existing = t.result_data?.report
       if (existing) {
         store.report = existing
@@ -1095,12 +1106,17 @@ export function stopPolling() {
   }
 }
 
-// 打开大报告弹窗（ReportDialog.vue）：由内联报告的醒目「查看完整报告」按钮调用
+// 打开大报告弹窗（ReportDialog.vue）：由内联报告的醒目「查看完整报告」按钮调用。
+// 兜底回退：普通信号链任务（无 report_ready SSE，如 pending_review 终态）的 report 只落
+// task.result_data.report，store.report 可能未被 settle/restoreTask 写入——此处先从任务数据
+// 回填再打开，保证「已有报告必有查看途径」。
 export function openReportDialog() {
-  if (!store.report) {
+  const r = store.report || store.task?.result_data?.report
+  if (!r) {
     ElMessage.info('暂无报告可查看')
     return
   }
+  if (!store.report) store.report = r
   store.reportDialogVisible = true
 }
 
@@ -1108,13 +1124,18 @@ export function closeReportDialog() {
   store.reportDialogVisible = false
 }
 
-// 任务终态后自动生成报告（同步 API 调用，失败静默）
+// 任务终态后自动生成报告（同步 API 调用；失败/降级不再静默，明确提示用户）
 async function _autoGenerateReport(taskId) {
   try {
     const res = await generateReport(taskId)
-    store.report = res?.result_data?.report || null
-  } catch {
-    // 报告生成失败静默，用户可手动点击「生成报告」重试
+    const report = res?.result_data?.report
+    if (report && !report.degraded) {
+      store.report = report
+    } else {
+      ElMessage.error(report?.reason || '报告生成失败（后端未返回报告）')
+    }
+  } catch (e) {
+    ElMessage.error(e.message || '报告生成失败，请手动点击「生成报告」重试')
   }
 }
 

@@ -61,9 +61,12 @@ class TaskResult(models.Model):
         ]
 
     def to_dict(self, request=None):
-        # 终态可交付：SUCCESS 与 REVIEWED（审核通过/达标接受）都返回结果文件与数据；
-        # 其余（pending/pending_review/rejected/failed）不暴露产物（防读到旧/未成形数据）。
-        deliverable = self.status in (self.Status.SUCCESS, self.Status.REVIEWED)
+        # 终态可交付：SUCCESS / REVIEWED（审核通过/达标接受）/ PENDING_REVIEW（转人工待定夺，
+        # v4：结果已产出，须带出 result_data.report 供人工复核与报告弹窗展示，不再直接收尾）
+        # 都返回结果文件与数据；其余（pending/rejected/failed）不暴露产物（防读到旧/未成形数据）。
+        deliverable = self.status in (
+            self.Status.SUCCESS, self.Status.REVIEWED, self.Status.PENDING_REVIEW,
+        )
         d = {
             "task_id": self.id,
             "module": self.module,

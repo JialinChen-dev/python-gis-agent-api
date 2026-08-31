@@ -79,7 +79,11 @@ class BaseViewSet(viewsets.GenericViewSet):
     @action(detail=False, methods=["get"], url_path=r"tasks/(?P<task_id>\d+)/download")
     def download(self, request, task_id=None):
         task = get_object_or_404(TaskResult, id=task_id, module=self.get_module_name())
-        if task.status != TaskResult.Status.SUCCESS:
+        if task.status not in (
+            TaskResult.Status.SUCCESS,
+            TaskResult.Status.REVIEWED,
+            TaskResult.Status.PENDING_REVIEW,
+        ):
             raise ValidationError("任务尚未完成")
         filename = request.query_params.get("file")
         if not filename:

@@ -10,7 +10,7 @@ import {
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
   openReportDialog,
 } from '../../store'
-import { parseParams, cancelParse, generateReport } from '../../api'
+import { parseParams, cancelParse, generateReport, submitTaskReview, fetchReviewEvidence } from '../../api'
 import { getModule } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
@@ -380,6 +380,70 @@ async function onGenerateReport() {
   }
 }
 
+// ---- 人工复核（对话模式补齐，plan §10.9/UX7）：任务停在 pending_review（转人工待定夺）时，
+// ---- 对话结果卡同样提供「人工复核」入口 —— 工作流结果节点已有，对话节点此前缺失（v4 修复）。
+const reviewDialog = ref(false)
+const reviewBusy = ref(false)
+const reviewDecision = ref('approve')
+const reviewFeedback = ref('')
+const reviewCorrected = ref('')
+const evidenceImg = ref('')
+const evidenceLoading = ref(false)
+
+const reviewPendingReason = computed(() => store.task?.review_data?.pending_review_reason || '')
+const reviewTriggers = computed(() => store.task?.review_data?.triggers || [])
+
+async function openReviewDialog() {
+  reviewDecision.value = 'approve'
+  reviewFeedback.value = ''
+  reviewCorrected.value = ''
+  reviewDialog.value = true
+  await loadEvidence()
+}
+
+async function loadEvidence() {
+  if (!store.task?.task_id) return
+  evidenceLoading.value = true
+  evidenceImg.value = ''
+  try {
+    const res = await fetchReviewEvidence(store.task.module, store.task.task_id)
+    evidenceImg.value = res.image || ''
+  } catch {
+    evidenceImg.value = ''
+  } finally {
+    evidenceLoading.value = false
+  }
+}
+
+async function submitReview() {
+  if (!store.task?.task_id) return
+  reviewBusy.value = true
+  let correctedParams
+  if (reviewDecision.value === 'reject' && reviewCorrected.value.trim()) {
+    try {
+      correctedParams = JSON.parse(reviewCorrected.value)
+    } catch {
+      ElMessage.error('修正参数必须是合法 JSON 对象')
+      reviewBusy.value = false
+      return
+    }
+  }
+  try {
+    await submitTaskReview(store.task.module, store.task.task_id, {
+      decision: reviewDecision.value,
+      correctedParams,
+      feedback: reviewFeedback.value || '',
+    })
+    reviewDialog.value = false
+    ElMessage.success(reviewDecision.value === 'approve' ? '已通过复核' : '已驳回')
+    await refreshTask()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    reviewBusy.value = false
+  }
+}
+
 function onDownloadReportInline() {
   const r = store.report
   if (!r || !store.task) {
@@ -693,18 +757,28 @@ function onAskQuestionInline() {
         </div>
         <!-- 结果反馈：执行出结果后，可生成/查看 AI 报告（四段式，可折叠面板） -->
         <div class="exec-result" v-if="store.task?.task_id && !store.executing">
+          <!-- 报告可见性兜底:普通信号链任务(pending_review 等)report 落在 task.result_data.report,
+               可能未写 store.report —— hereReport 统一两者,按钮据此显示 -->
           <div class="exec-result-row">
             <el-button
               size="small" type="primary" plain
               :loading="reportGenerating"
               @click="onGenerateReport"
-            >{{ store.report ? '重新生成' : '生成报告' }}</el-button>
-            <el-button v-if="store.report" size="small" @click="showReportPanel = !showReportPanel">
+            >{{ store.report || store.task?.result_data?.report ? '重新生成' : '生成报告' }}</el-button>
+            <el-button v-if="store.report || store.task?.result_data?.report" size="small" @click="showReportPanel = !showReportPanel">
               {{ showReportPanel ? '收起报告' : '查看报告' }}
             </el-button>
-            <el-button v-if="store.report" size="small" @click="onDownloadReportInline">下载报告</el-button>
-            <el-button v-if="store.report" size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
+            <el-button v-if="store.report || store.task?.result_data?.report" size="small" @click="onDownloadReportInline">下载报告</el-button>
+            <el-button v-if="store.report || store.task?.result_data?.report" size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
+            <!-- v4：对话模式人工复核入口——任务停在 pending_review（转人工待定夺）时，
+                 结果卡提供「人工复核」按钮（工作流结果节点已有，对话节点此前缺失）。 -->
+            <el-button
+              v-if="store.task?.status === 'pending_review'"
+              size="small" type="warning" plain
+              @click="openReviewDialog"
+            >人工复核</el-button>
             <span class="exec-result-hint">结果任务号 {{ store.task.task_id }}</span>
+            <span v-if="store.task?.status === 'pending_review'" class="exec-result-hint review">结果待人工复核</span>
           </div>
           <transition name="report-slide">
             <div v-if="showReportPanel && store.report" class="report-panel-inline">
@@ -774,6 +848,39 @@ function onAskQuestionInline() {
         </template>
       </el-input>
     </div>
+
+    <!-- 人工复核弹窗（对话模式，v4：pending_review 转人工待定夺时的用户审核入口；
+         与工作流结果节点 ResultNode 同款：证据图 + 触发项/建议 + approve/reject/修正参数重跑） -->
+    <el-dialog v-model="reviewDialog" title="人工复核" width="640px" :close-on-click-modal="false">
+      <div class="review-dlg">
+        <div class="evidence-box">
+          <img v-if="evidenceImg" :src="evidenceImg" alt="审核证据图（结果面叠加）" class="evidence-img" />
+          <span v-else-if="evidenceLoading" class="evidence-empty">证据图加载中…</span>
+          <span v-else class="evidence-empty">无法生成证据图（任务无输入影像）</span>
+        </div>
+        <div v-if="reviewPendingReason" class="review-reason warn">{{ reviewPendingReason }}</div>
+        <div v-if="reviewTriggers.length" class="review-list">
+          <div v-for="(tr, i) in reviewTriggers" :key="i" class="review-item">
+            <el-tag size="small" :type="tr.severity === 'hard' ? 'danger' : 'warning'" effect="plain">{{ tr.rule_id }}</el-tag>
+            <span class="review-item-name">{{ tr.name }}</span>
+          </div>
+        </div>
+        <el-radio-group v-model="reviewDecision" style="margin: 8px 0">
+          <el-radio value="approve">通过（接受当前结果）</el-radio>
+          <el-radio value="reject">驳回</el-radio>
+        </el-radio-group>
+        <el-input
+          v-if="reviewDecision === 'reject'" v-model="reviewCorrected"
+          type="textarea" :rows="3" placeholder="修正参数（JSON 对象，可选），如 {&quot;min_polygon&quot;: 800}；留空则仅驳回不重跑"
+          class="review-input"
+        />
+        <el-input v-model="reviewFeedback" placeholder="复核意见（可选）" class="review-input" />
+      </div>
+      <template #footer>
+        <el-button @click="reviewDialog = false">取消</el-button>
+        <el-button type="primary" :loading="reviewBusy" @click="submitReview">提交</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -1110,6 +1217,23 @@ function onAskQuestionInline() {
 /* 执行结果行 */
 .exec-result-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .exec-result-hint { color: var(--ink-3); font-size: 12px; }
+.exec-result-hint.review { color: #b7791f; background: rgba(183, 121, 31, .08); border: 1px solid rgba(183, 121, 31, .35); border-radius: 4px; padding: 1px 6px; }
+
+/* 人工复核弹窗（v4 对话模式补齐，与 ResultNode 同款） */
+.review-dlg { display: flex; flex-direction: column; gap: 8px; }
+.evidence-box {
+  border: 1px solid var(--line-2); border-radius: 6px; overflow: hidden;
+  background: var(--surface-2); min-height: 120px;
+  display: flex; align-items: center; justify-content: center;
+}
+.evidence-img { max-width: 100%; max-height: 320px; display: block; }
+.evidence-empty { color: var(--ink-3); font-size: 12px; }
+.review-reason { margin: 4px 0; font-size: 12px; color: var(--ink-2); }
+.review-reason.warn { color: #b7791f; }
+.review-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; max-height: 160px; overflow: auto; }
+.review-item { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.review-item-name { color: var(--ink-2); }
+.review-input { margin-top: 4px; }
 
 /* 可折叠报告面板 */
 .report-panel-inline {

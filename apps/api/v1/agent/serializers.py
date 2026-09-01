@@ -63,6 +63,31 @@ def _validate_tif_refs(value):
     return out
 
 
+def _validate_tif_file(value, allowed_extensions, max_upload_size_mb, hint="仅支持 TIF 文件"):
+    """单个 TIF 上传校验：扩展名 / 大小上限 / 非空。None → None（可选字段）。"""
+    if value is None:
+        return None
+    name = (getattr(value, "name", "") or "").lower()
+    if not any(name.endswith(ext) for ext in allowed_extensions):
+        raise serializers.ValidationError(hint)
+    if value.size > max_upload_size_mb * 1024 * 1024:
+        raise serializers.ValidationError(f"TIF 文件超过 {max_upload_size_mb}MB 限制")
+    if value.size <= 0:
+        raise serializers.ValidationError("TIF 文件为空")
+    return value
+
+
+def _validate_tif_files(files, allowed_extensions, max_upload_size_mb):
+    """多 TIF 上传校验（双时相/多时相），逐项同 _validate_tif_file。"""
+    if not files:
+        return []
+    validated = []
+    for f in files:
+        _validate_tif_file(f, allowed_extensions, max_upload_size_mb)
+        validated.append(f)
+    return validated
+
+
 class PrecheckSerializer(BaseProcessSerializer):
     """阶段零：数据质量预检 + 智能大气校正选型请求。
 
@@ -171,36 +196,16 @@ class ParseRequestSerializer(serializers.Serializer):
     max_upload_size_mb = 2048
 
     def validate_tif_files(self, files):
-        if not files:
-            return []
-        for f in files:
-            name = (getattr(f, "name", "") or "").lower()
-            if not any(name.endswith(ext) for ext in self.allowed_extensions):
-                raise serializers.ValidationError("仅支持 TIF 文件")
-            if f.size > self.max_upload_size_mb * 1024 * 1024:
-                raise serializers.ValidationError(
-                    f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
-                )
-            if f.size <= 0:
-                raise serializers.ValidationError("TIF 文件为空")
-        return list(files)
+        return _validate_tif_files(files, self.allowed_extensions, self.max_upload_size_mb)
 
     def validate_tif_refs(self, value):
         return _validate_tif_refs(value)
 
     def validate_tif_file(self, value):
-        if value is None:
-            return None
-        name = (getattr(value, "name", "") or "").lower()
-        if not any(name.endswith(ext) for ext in self.allowed_extensions):
-            raise serializers.ValidationError("bbox 修正仅支持 TIF 文件")
-        if value.size > self.max_upload_size_mb * 1024 * 1024:
-            raise serializers.ValidationError(
-                f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
-            )
-        if value.size <= 0:
-            raise serializers.ValidationError("TIF 文件为空")
-        return value
+        return _validate_tif_file(
+            value, self.allowed_extensions, self.max_upload_size_mb,
+            hint="bbox 修正仅支持 TIF 文件",
+        )
 
     def validate_tif_ref(self, value):
         """校验 preview 落盘 TIF 路径（复用 common.file_refs 的安全校验：仅 preview 目录内既有文件）。"""
@@ -387,36 +392,15 @@ class StreamRequestSerializer(serializers.Serializer):
         return value or None
 
     def validate_tif_files(self, files):
-        if not files:
-            return []
-        for f in files:
-            name = (getattr(f, "name", "") or "").lower()
-            if not any(name.endswith(ext) for ext in self.allowed_extensions):
-                raise serializers.ValidationError("仅支持 TIF 文件")
-            if f.size > self.max_upload_size_mb * 1024 * 1024:
-                raise serializers.ValidationError(
-                    f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
-                )
-            if f.size <= 0:
-                raise serializers.ValidationError("TIF 文件为空")
-        return list(files)
+        return _validate_tif_files(files, self.allowed_extensions, self.max_upload_size_mb)
 
     def validate_tif_refs(self, value):
         return _validate_tif_refs(value)
 
     def validate_tif_file(self, value):
-        if value is None:
-            return None
-        name = (getattr(value, "name", "") or "").lower()
-        if not any(name.endswith(ext) for ext in self.allowed_extensions):
-            raise serializers.ValidationError("仅支持 TIF 文件")
-        if value.size > self.max_upload_size_mb * 1024 * 1024:
-            raise serializers.ValidationError(
-                f"TIF 文件超过 {self.max_upload_size_mb}MB 限制"
-            )
-        if value.size <= 0:
-            raise serializers.ValidationError("TIF 文件为空")
-        return value
+        return _validate_tif_file(
+            value, self.allowed_extensions, self.max_upload_size_mb,
+        )
 
     def validate_tif_ref(self, value):
         """校验 preview 落盘 TIF 路径（与 parse 一致：仅 preview 目录内既有 TIF）。"""

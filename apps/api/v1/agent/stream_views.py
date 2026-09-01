@@ -186,16 +186,15 @@ class StreamViewSet(viewsets.ViewSet):
         tif_path = None
         tif_paths = []
         tmp_dir = None
+        # 主影像 = 前端 uploadFiles[0]（tif_file / tif_ref），可为恢复条目（previewRef）或新上传 raw File。
         primary_file = data.get("tif_file")
         primary_ref = data.get("tif_ref")
         files = list(data.get("tif_files") or [])
         refs = list(data.get("tif_refs") or [])
         seen = set()
-        all_files = []
-        if primary_file:
-            all_files.append(primary_file)
-        all_files.extend(files)
-        for f in all_files:
+
+        def _write_tif(f):
+            nonlocal tmp_dir
             if tmp_dir is None:
                 tmp_dir = Path(settings.MEDIA_ROOT) / "stream" / uuid.uuid4().hex
                 tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -203,17 +202,29 @@ class StreamViewSet(viewsets.ViewSet):
             with open(dest, "wb") as buf:
                 for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
-            p = str(dest)
+            return str(dest)
+
+        def _add(p):
             key = Path(p).name
-            if key not in seen:
+            if p and key and key not in seen:
                 seen.add(key)
                 tif_paths.append(p)
-        for r in ([primary_ref] if primary_ref else []) + refs:
+
+        # 主影像（首张=前期/基线）恒排最前——保证 vlm/planner 取首张的 spec 语义在混排
+        # （首条为恢复条目 previewRef、后加新 raw File）下不破（review c1）。先写主影像再补其余，按 basename 去重。
+        if primary_file:
+            _add(_write_tif(primary_file))
+        elif primary_ref:
+            _add(str(primary_ref))
+        for f in files:
+            if sanitize_filename(getattr(f, "name", "") or "") in seen:
+                continue  # 主影像 raw 已写（同名）
+            _add(_write_tif(f))
+        for r in refs:
             r = str(r) if r else ""
-            key = Path(r).name if r else ""
-            if r and r not in tif_paths and key and key not in seen:
-                seen.add(key)
-                tif_paths.append(r)
+            if not r or (primary_ref and r == str(primary_ref)):
+                continue  # 主影像 ref 已排最前
+            _add(r)
         tif_path = tif_paths[0] if tif_paths else None
 
         # 会话上下文：上一轮解析出的模块/参数/区域（供 vlm_vector 步骤解析参照面）

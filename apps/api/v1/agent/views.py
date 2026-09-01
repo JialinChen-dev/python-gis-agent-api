@@ -93,6 +93,8 @@ class ParseViewSet(viewsets.ViewSet):
         data = serializer.validated_data
         # bbox 精修需要 TIF 像素：临时落盘供 VLM Agent 测量，请求结束即清理。
         # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
+        # 主影像（首张=前期/基线）供 vlm/planner 与计划决策；全量时相仅执行阶段（/stream）真正消费，
+        # 此处仍从 tif_files/tif_refs 兜底取主影像，保证双时相恢复条目（仅 tif_refs）也有主影像可用。
         tif_path = None
         tmp_dir = None
         tif_file = data.get("tif_file")
@@ -106,6 +108,9 @@ class ParseViewSet(viewsets.ViewSet):
             tif_path = str(dest)
         elif data.get("tif_ref"):
             tif_path = data["tif_ref"]
+        elif data.get("tif_refs"):
+            tif_refs = data["tif_refs"]
+            tif_path = tif_refs[0] if tif_refs else None
         try:
             result = run_parse(
                 message=data["message"],

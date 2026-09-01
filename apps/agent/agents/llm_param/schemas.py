@@ -182,3 +182,37 @@ def module_required_fields(module_key: str) -> list:
     }
     fields.update(SEMANTIC_REQUIRED.get(module_key, []))
     return sorted(fields)
+
+
+# 各模块工作流委派表（delegates）—— 经算法实际消费点核实（见 开发文档.md「模块差异化工作流」）。
+# - `vlm_vector` 仅在算法消费 PG 参照/`refine_vector`（create_shp→参照矢量作掩膜）时有意义；
+# - `planner` 仅在模块有影像驱动参数（PLANNABLE_PARAMS v1）时有意义；
+# - `sea_ea`（U-Net 权重缺失）不纳入工作流适配。
+_MODULE_DELEGATES = {
+    "atmos_trace": [], "black_water": [],          # 全幅、无参照、无影像驱动参数
+    "clip_connectfunc": ["vlm_vector"],            # 需 PG 参照，无 planner 参数
+    "est_ph": [],                                  # 全幅多时相反演、无参照
+    "forest_land_optics": ["vlm_vector"],          # 需 PG 参照（林地破坏掩膜），judgefunction/meter 非影像驱动
+    "leg_ena": ["planner", "vlm_vector"],          # 需参照 + min_polygon_area 可规划
+    "leg_occupy_land": ["planner", "vlm_vector"],  # 需参照 + min_polygon 可规划
+    "leg_tsm": ["vlm_vector"],                     # 参照可选（province），无 planner 参数
+    "vgt_des": ["planner", "vlm_vector"],          # 参照可选 + algo 可规划，按张数自动切
+    "water_auto": ["planner", "vlm_vector"],       # PG 参照（水体掩膜）+ algo/波段 可规划
+    "sea_ea": None,                                # 排除
+}
+
+
+def module_workflow_profile(module_key: str) -> dict:
+    """每模块工作流配置：min_files / max_files / delegates（委派哪些子 agent）。
+
+    供前端门禁（TIF 张数）、计划卡步骤展示、执行委派（_build_todo /
+    _ensure_guaranteed_delegation / _parse 兜底 steps）统一消费，one-source-of-truth。
+    """
+    m = MODULE_MAP.get(module_key)
+    if m is None:
+        return {"min_files": 1, "max_files": None, "delegates": []}
+    return {
+        "min_files": m["min_files"],
+        "max_files": m.get("max_files"),
+        "delegates": list(_MODULE_DELEGATES.get(module_key) or []),
+    }

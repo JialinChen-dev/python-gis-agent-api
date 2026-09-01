@@ -132,3 +132,14 @@ for (const m of MODULES) {
 export function getModule(key) {
   return MODULES.find((m) => m.key === key)
 }
+
+// 模块「所需 TIF 张数」{min,max}：vgt_des 按 algo（indextask=1、runtask=2）动态；
+// 其余按模块元数据 minFiles/maxFiles；无约束返回 null。
+// 供前端早期门禁（计划确认卡）、算法执行节点文件数提示统一消费。
+export function requiredFilesFor(moduleKey, algo) {
+  const m = getModule(moduleKey)
+  if (!m) return null
+  if (m.key === 'vgt_des') return (algo === 'indextask') ? { min: 1, max: 1 } : { min: 2, max: 2 }
+  if (m.minFiles || m.maxFiles) return { min: m.minFiles || 1, max: m.maxFiles || null }
+  return null
+}

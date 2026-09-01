@@ -213,20 +213,35 @@ def _generic_plan_text(steps) -> str:
     return "按通用编排执行：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector) → 算法执行"
 
 
-def _lead_workflow_steps() -> list:
-    """计划卡片展示用的完整工作流（类比 WorkflowTool 流水线）。
+def _lead_workflow_steps(module=None) -> list:
+    """计划卡片展示用的完整工作流（类比 WorkflowTool 流水线），按模块 profile 裁剪委派阶段。
 
-    仅用于前端展示，不驱动委派；真正的委派 steps 仍是 planner/vlm_vector，
-    算法执行由 Lead 直属兜底、审核由任务信号链自动闭环。该列表保证用户看清
-    「计划 → 执行 → 结果 → 反馈 →（可选）报告」全链路，明确计划必有结果。
+    仅用于前端展示，不驱动委派；真正的委派 steps 仍是 profile.delegates 对应 agent，
+    算法执行由 Lead 直属兜底、审核由任务信号链自动闭环。全幅无参照模块（atmos/black/est_ph）
+    去掉「影像参数规划」与「参照矢量面精修」阶段（Lead 直属直接执行）。
     """
+    delegates = []
+    if module:
+        try:
+            from ..llm_param.schemas import module_workflow_profile as _profile
+            delegates = set(_profile(module).get("delegates") or [])
+        except Exception:  # noqa: BLE001 —— profile 不可用回退全展示
+            pass
+    stages = [
+        ("解析参数", "从对话提取算法模块、参照区域与参数", "lead"),
+    ]
+    if "planner" in delegates or not module:
+        stages.append(("影像参数规划", "planner 依据影像元数据/直方图规划波段与阈值等", "planner"))
+    if "vlm_vector" in delegates or not module:
+        stages.append(("参照矢量面精修", "vlm_vector 用视觉大模型勾画/校正参照面", "vlm_vector"))
+    stages += [
+        ("执行算法任务", "Lead 直属创建并运行算法任务，产出结果", "lead"),
+        ("结果审核与反馈", "任务完成后自动进入审核-反思闭环，并将结果反馈给你", "review"),
+        ("生成报告（可选）", "结果就绪后你可一键生成 AI 报告（四段式）", "report"),
+    ]
     return [
-        {"stage": "解析参数", "desc": "从对话提取算法模块、参照区域与参数", "agent": "lead"},
-        {"stage": "影像参数规划", "desc": "planner 依据影像元数据/直方图规划波段与阈值等", "agent": "planner"},
-        {"stage": "参照矢量面精修", "desc": "vlm_vector 用视觉大模型勾画/校正参照面", "agent": "vlm_vector"},
-        {"stage": "执行算法任务", "desc": "Lead 直属创建并运行算法任务，产出结果", "agent": "lead"},
-        {"stage": "结果审核与反馈", "desc": "任务完成后自动进入审核-反思闭环，并将结果反馈给你", "agent": "review"},
-        {"stage": "生成报告（可选）", "desc": "结果就绪后你可一键生成 AI 报告（四段式）", "agent": "report"},
+        {"stage": s, "desc": d, "agent": a}
+        for (s, d, a) in stages
     ]
 
 
@@ -272,8 +287,9 @@ def lead_decide(message, module=None, context=None, tif_path=None, cancel_check=
     # 该计划如实反映即将执行的步骤）。无 TIF → 无委派，不弹计划。
     if tif_path:
         result["plan"] = decision.get("plan") or _generic_plan_text(steps)
-        # 计划卡片展示完整工作流（类比流水线），明确计划必有结果 + 报告可选
-        result["workflow"] = _lead_workflow_steps()
+        # 计划卡片展示完整工作流（类比流水线），明确计划必有结果 + 报告可选。
+        # 传 module 使全幅无参照模块（est_ph 等）计划卡去掉规划/精修阶段。
+        result["workflow"] = _lead_workflow_steps(module)
         result["awaiting_approval"] = bool(
             getattr(settings, "AGENT_PLAN_REQUIRE_APPROVAL", True)
         )
@@ -1118,14 +1134,20 @@ def run_main_loop(message, module, params, tif_path, conversation_id, *,
 
 
 def _build_todo(round_no, module, params, tif_path, message=None):
-    """构建本轮执行 todo：委派 planner 规划（若影像驱动参数）+ vlm_vector 精修（若 TIF）。
+    """构建本轮执行 todo：按模块工作流 profile 委派 planner/vlm_vector。
 
-    无 TIF / 无模块 → 空 todo（Lead 直属 execute_algorithm 承担执行）。
+    - delegates 由 `module_workflow_profile(module)` 决定（all 模块除 sea_ea）：
+      结果模块（leg_ena/leg_occupy/vgt/water）→ planner+vlm；参照无规划参数模块
+      （clip/forest/leg_tsm）→ 仅 vlm；全幅无参照模块（atmos/black/est_ph）→ 无委派，
+      Lead 直属 execute_algorithm 承担执行。
+    - 无 TIF / 无模块 → 空 todo。
     """
     todo = []
     has_tif = bool(tif_path)
     if has_tif:
-        if get_agent("planner") is not None:
+        from ..llm_param.schemas import module_workflow_profile as _profile
+        delegates = _profile(module).get("delegates") or []
+        if "planner" in delegates and get_agent("planner") is not None:
             todo.append({
                 "agent": "planner", "task": "AI 参数规划",
                 "inputs": {"module": module, "instruction": "plan",
@@ -1133,7 +1155,7 @@ def _build_todo(round_no, module, params, tif_path, message=None):
                            "conversation_id": None,
                            "intent_text": message},
             })
-        if get_agent("vlm_vector") is not None:
+        if "vlm_vector" in delegates and get_agent("vlm_vector") is not None:
             todo.append({
                 "agent": "vlm_vector", "task": "参照矢量面精修",
                 # 问题 1：把用户原始需求传给 vlm_vector（经 _resolve_agent_inputs 会再
@@ -1163,7 +1185,9 @@ def _execute_lead_direct(module, params, tif_path, ctx, *, cancel_check=None, ro
         {"module": module, "params": params},
         # _lead_owned：Lead 直属执行产物标记为编排自有 → 后台 review 信号跳过 auto_rerun，
         # 由可见的 lead_review_loop 单点审核（防「后台不可见子任务链」与编排双跑）。
-        {"module": module, "tif_path": tif_path, "_lead_owned": True},
+        # tif_paths：全量时相路径（双时相/多时相）供 input_files 收全量；缺省回退单张主影像。
+        {"module": module, "tif_path": tif_path, "_lead_owned": True,
+         "tif_paths": (ctx or {}).get("tif_paths") or []},
     )
     if result.get("error"):
         result["degraded"] = True

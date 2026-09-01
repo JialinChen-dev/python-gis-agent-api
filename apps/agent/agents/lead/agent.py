@@ -804,10 +804,15 @@ class LeadAgent(BaseAgent):
             # steps 为空数组表示「确认后按通用编排执行」（前端按钮提示「确认执行」）。
             steps = [s for s in (decision.get("steps") or []) if isinstance(s, dict)]
             if not steps:
-                steps = [
-                    {"agent": "planner", "task": "影像参数规划"},
-                    {"agent": "vlm_vector", "task": "参照矢量面精修"},
-                ]
+                # 兜底委派按模块 profile：全幅无参照模块（est_ph 等）→ 空 steps（Lead 直属 execute）
+                from ..llm_param.schemas import module_workflow_profile as _profile
+                _d = _profile(module).get("delegates") or []
+                steps = []
+                for _a in _d:
+                    if _a == "planner":
+                        steps.append({"agent": "planner", "task": "影像参数规划"})
+                    elif _a == "vlm_vector":
+                        steps.append({"agent": "vlm_vector", "task": "参照矢量面精修"})
             plan = decision.get("plan") or (
                 "完整工作流：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector)"
                 " → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告"
@@ -816,11 +821,12 @@ class LeadAgent(BaseAgent):
             extracted = self._plan_param_extract(
                 message, module, prev_module, prev_params, convo.id, tif_path, cancel_check,
             )
+            plan_module = extracted.get("module") or module
             data = {
                 "mode": "plan",
                 "plan": plan,
                 "steps": steps,
-                "workflow": _lead_workflow_steps(),
+                "workflow": _lead_workflow_steps(plan_module),
                 "awaiting_approval": True,
                 "module": extracted.get("module"),
                 "params": extracted.get("params") or {},

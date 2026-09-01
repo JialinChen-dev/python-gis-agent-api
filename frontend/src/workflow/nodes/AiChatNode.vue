@@ -11,7 +11,7 @@ import {
   openReportDialog,
 } from '../../store'
 import { parseParams, cancelParse, generateReport, submitTaskReview, fetchReviewEvidence } from '../../api'
-import { getModule } from '../../modules'
+import { getModule, requiredFilesFor } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
 const input = ref('')
@@ -66,6 +66,32 @@ const hasExecParams = computed(() =>
   !!(execParamSource.value?.params && Object.keys(execParamSource.value.params).length))
 const execModule = computed(() => execParamSource.value?.module)
 const overviewEntries = computed(() => tracedParams(execParamSource.value))
+
+// ---- 计划卡早期门禁（仅前端）----
+// 模块所需 TIF 张数 vs 已上传张数：不足 → 禁用「确认执行」+ 醒目提示。
+// 核心诉求：双时相模块（est_ph/forest/vgt runtask）只传 1 张时，在计划确认前就明确告知
+// 「需要双时相」，不委派 planner/vlm、不烧 token、也看不到「lead_review 系统原因终止」。
+const planGateModule = computed(() => store.plan?.module || store.pendingWorkflow?.module)
+const planFileLimit = computed(() => {
+  const m = planGateModule.value
+  if (!m) return null
+  return requiredFilesFor(m, store.params?.algo || 'runtask')
+})
+const planFileGateFail = computed(() => {
+  const r = planFileLimit.value
+  if (!r) return false
+  const n = store.uploadFiles?.length || 0
+  return n < r.min || (r.max != null && n > r.max)
+})
+const planFileGateMsg = computed(() => {
+  const r = planFileLimit.value
+  if (!r) return ''
+  const m = planGateModule.value
+  const label = getModule(m)?.label || m
+  const n = store.uploadFiles?.length || 0
+  const need = r.min === r.max ? `恰好 ${r.min}` : `至少 ${r.min}`
+  return `「${label}」需要 ${need} 张时相 TIF 影像，当前已上传 ${n} 张，当前影像无法执行该模块。请在上传节点上传 ${r.min} 张对应的时相影像后再确认。`
+})
 
 // 计划卡「参数提取（第一步）」条目：仅读各计划状态自身 params（不跨源回退）
 function entriesOf(obj) {
@@ -586,8 +612,12 @@ function onAskQuestionInline() {
             <span class="plan-task">{{ s.task }}</span>
           </span>
         </div>
+        <div v-if="planFileGateFail" class="plan-file-gate">
+          <span role="img" aria-label="warning">⚠️</span>
+          {{ planFileGateMsg }}
+        </div>
         <div class="plan-actions">
-          <el-button size="small" type="primary" :disabled="store.executing" @click="approveAndExecute">
+          <el-button size="small" type="primary" :disabled="store.executing || planFileGateFail" @click="approveAndExecute">
             确认执行
           </el-button>
           <el-button size="small" @click="cancelPlan">取消计划</el-button>
@@ -1040,6 +1070,11 @@ function onAskQuestionInline() {
 }
 .wf-desc { color: var(--ink-3); font-size: 12px; }
 .plan-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.plan-file-gate {
+  margin-top: 8px; padding: 8px 10px; border-radius: 6px;
+  background: var(--flag-bg, #fef3c7); color: #92400e;
+  border: 1px solid #f59e0b; font-size: 12px; line-height: 1.5;
+}
 .wf-card { border-left-color: var(--pine); }
 .wf-hint { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-2); color: var(--ink-3); font-size: 11px; }
 

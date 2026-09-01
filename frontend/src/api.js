@@ -111,7 +111,7 @@ export function refineVector({ module, tifFile, province, areaName, refPolygons,
 // approvedPlan：Lead 计划确认后重发（跳过计划段直接执行）
 // approvedWorkflow：WorkflowTool 通用流水线计划确认后重发（R1，mode=plan_workflow 时带
 //   {workflow_id, inputs} 重发 → 后端真正启动流水线返回 run_id）
-export function parseParams({ module, message, history, files, conversationId, tifFile, tifRef, signal, approvedPlan, approvedWorkflow }) {
+export function parseParams({ module, message, history, files, conversationId, tifFile, tifRef, tifFiles, tifRefs, signal, approvedPlan, approvedWorkflow }) {
   const form = new FormData()
   if (module) form.append('module', module)
   form.append('message', message)
@@ -120,6 +120,9 @@ export function parseParams({ module, message, history, files, conversationId, t
   if (conversationId != null) form.append('conversation_id', String(conversationId))
   if (tifFile) form.append('tif_file', tifFile)
   if (tifRef) form.append('tif_ref', tifRef)
+  // 全量时相（双时相/多时相）：tif_files 多同名、tif_refs JSON 数组
+  for (const f of tifFiles || []) if (f) form.append('tif_files', f)
+  if (tifRefs?.length) form.append('tif_refs', JSON.stringify(tifRefs))
   if (approvedPlan) form.append('approved_plan', JSON.stringify(approvedPlan))
   if (approvedWorkflow) form.append('approved_workflow', JSON.stringify(approvedWorkflow))
   return request('/api/v1/llm/parse', { method: 'POST', body: form, signal })
@@ -140,7 +143,7 @@ export function cancelParse({ conversationId, scope = 'round' }) {
 // 事件：plan / agent_started / agent_finished / agent_confirm_request / agent_trace / done
 // workflowRunId：WorkflowTool 模式（可选）——提供时后端走流水线执行（事件含 workflow_started）
 // onEvent：每收到一个事件回调 {event, ...payload}；signal 用于「停止」中止
-export async function streamExecution({ conversationId, plan, workflowRunId, message, tifFile, tifRef, signal, onEvent }) {
+export async function streamExecution({ conversationId, plan, workflowRunId, message, tifFile, tifRef, tifFiles, tifRefs, signal, onEvent }) {
   const form = new FormData()
   form.append('conversation_id', String(conversationId))
   if (plan) form.append('plan', JSON.stringify(plan))
@@ -148,6 +151,8 @@ export async function streamExecution({ conversationId, plan, workflowRunId, mes
   if (message) form.append('message', message)
   if (tifFile) form.append('tif_file', tifFile)
   if (tifRef) form.append('tif_ref', tifRef)
+  for (const f of tifFiles || []) if (f) form.append('tif_files', f)
+  if (tifRefs?.length) form.append('tif_refs', JSON.stringify(tifRefs))
   const res = await fetch('/api/v1/llm/stream', { method: 'POST', body: form, signal })
   if (!res.ok) {
     const data = await res.json().catch(() => ({}))

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, reactive, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { MODULES, getModule } from '../../modules'
+import { MODULES, getModule, requiredFilesFor } from '../../modules'
 import { store, setModule, onParamsFilled } from '../../store'
 import { fetchRefCandidates } from '../../api'
 
@@ -69,14 +69,17 @@ const fileCountOk = computed(() => {
   return n >= r.min && (r.max == null || n <= r.max)
 })
 
-const requiredFiles = computed(() => {
-  const m = store.currentModule
-  if (!m) return null
-  if (m.key === 'vgt_des') {
-    return store.params.algo === 'indextask' ? { min: 1, max: 1 } : { min: 2, max: 2 }
-  }
-  if (m.minFiles || m.maxFiles) return { min: m.minFiles || 1, max: m.maxFiles || null }
-  return null
+const requiredFiles = computed(() => requiredFilesFor(store.currentModule?.key, store.params?.algo))
+
+// 已传张数 / 还差多少（规范化提示，双时相模块明确告诉缺几张开）
+const fileCountText = computed(() => {
+  const r = requiredFiles.value
+  if (!r) return null
+  const n = store.uploadFiles.length
+  const need = r.min === r.max ? `恰好 ${r.min}` : `至少 ${r.min}`
+  if (n < r.min) return { ok: false, text: `${need} 张时相 TIF，当前 ${n} 张，还差 ${r.min - n} 张` }
+  if (r.max != null && n > r.max) return { ok: false, text: `最多 ${r.max} 张，当前 ${n} 张` }
+  return { ok: true, text: `${need} 张时相 TIF（已传 ${n} 张）` }
 })
 
 const ready = computed(() => store.uploadReady && filled.value && fileCountOk.value)
@@ -125,8 +128,7 @@ const statusTone = computed(() => {
           />
         </el-select>
         <div class="module-desc" v-if="current">{{ current.desc }}</div>
-        <div class="module-desc" v-if="requiredFiles && requiredFiles.min === requiredFiles.max">本模块需要恰好 {{ requiredFiles.min }} 个 TIF 影像</div>
-        <div class="module-desc" v-else-if="requiredFiles">本模块至少需要 {{ requiredFiles.min }} 个 TIF 影像</div>
+        <div class="module-desc file-hint" v-if="fileCountText" :class="{ 'file-short': !fileCountText.ok }">{{ fileCountText.text }}</div>
       </el-form-item>
 
       <el-form-item
@@ -171,6 +173,7 @@ const statusTone = computed(() => {
 
 <style scoped>
 .module-desc { color: var(--ink-2); font-size: 12px; line-height: 1.5; margin-top: 6px; }
+.module-desc.file-short { color: #b45309; font-weight: 500; }
 .field-help { color: var(--ink-3); font-size: 12px; line-height: 1.4; margin-top: 2px; }
 :deep(.el-form-item) { margin-bottom: 16px; }
 :deep(.el-form-item__label) { font-size: 12px; color: var(--ink-2); }

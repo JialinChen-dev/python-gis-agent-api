@@ -29,6 +29,12 @@ def _ctx_tif_path(ctx):
     return (ctx or {}).get("tif_path") or None
 
 
+def _ctx_tif_paths(ctx):
+    """取上下文中的全量 TIF 路径列表（双时相/多时相；vlm/planner 用首张主影像，任务收全量）。"""
+    paths = (ctx or {}).get("tif_paths") or []
+    return [str(p) for p in paths if p]
+
+
 def _ctx_module(ctx):
     """取上下文中的模块 key。"""
     return (ctx or {}).get("module") or None
@@ -423,10 +429,11 @@ class ExecuteAlgorithmTool(Tool):
         module = args.get("module") or _ctx_module(ctx)
         params = args.get("params") if isinstance(args.get("params"), dict) else {}
         tif_path = _ctx_tif_path(ctx)
+        tif_paths = _ctx_tif_paths(ctx) or ([str(tif_path)] if tif_path else [])
         if not module:
             return {"error": "未指定模块，无法执行算法"}
         # 无输入影像（精修开关关闭/恢复条目无 raw File）：拒绝执行并提示，绝不空跑
-        if not tif_path:
+        if not tif_paths:
             return {"error": "缺少输入影像（TIF），无法执行算法，请先上传影像"}
         try:
             # Lead 直属归类：ctx 带 _lead_owned → 任务标记为 Lead 编排自有，后台 review
@@ -435,7 +442,7 @@ class ExecuteAlgorithmTool(Tool):
             task_id = create_task_and_enqueue(
                 module_name=module,
                 params=params,
-                input_files=[str(tif_path)],
+                input_files=tif_paths,
                 file_refs=None,
                 extra_result_data=extra,
             )

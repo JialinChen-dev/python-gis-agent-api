@@ -180,20 +180,41 @@ class StreamViewSet(viewsets.ViewSet):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # TIF 原图：临时落盘供 vlm_vector 测量像素，请求结束即清理。
-        # tif_ref（preview 落盘 TIF，刷新恢复条目免二次上传）直接复用，不落盘。
+        # 全量 TIF（双时相/多时相）：tif_files 逐个落盘、tif_refs 直接复用；请求结束即清理。
+        # 主影像 tif_path=首张（前期/基线）供 vlm_vector/planner；全量 tif_paths 供 execute_algorithm
+        # 建任务（input_files 收全量时相）。刷新恢复条目（无 raw File）经 tif_refs 复用。
         tif_path = None
+        tif_paths = []
         tmp_dir = None
-        if tif_file:
-            tmp_dir = Path(settings.MEDIA_ROOT) / "stream" / uuid.uuid4().hex
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            dest = tmp_dir / sanitize_filename(tif_file.name)
+        primary_file = data.get("tif_file")
+        primary_ref = data.get("tif_ref")
+        files = list(data.get("tif_files") or [])
+        refs = list(data.get("tif_refs") or [])
+        seen = set()
+        all_files = []
+        if primary_file:
+            all_files.append(primary_file)
+        all_files.extend(files)
+        for f in all_files:
+            if tmp_dir is None:
+                tmp_dir = Path(settings.MEDIA_ROOT) / "stream" / uuid.uuid4().hex
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+            dest = tmp_dir / sanitize_filename(f.name)
             with open(dest, "wb") as buf:
-                for chunk in tif_file.chunks(chunk_size=8 * 1024 * 1024):
+                for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
                     buf.write(chunk)
-            tif_path = str(dest)
-        elif data.get("tif_ref"):
-            tif_path = data["tif_ref"]
+            p = str(dest)
+            key = Path(p).name
+            if key not in seen:
+                seen.add(key)
+                tif_paths.append(p)
+        for r in ([primary_ref] if primary_ref else []) + refs:
+            r = str(r) if r else ""
+            key = Path(r).name if r else ""
+            if r and r not in tif_paths and key and key not in seen:
+                seen.add(key)
+                tif_paths.append(r)
+        tif_path = tif_paths[0] if tif_paths else None
 
         # 会话上下文：上一轮解析出的模块/参数/区域（供 vlm_vector 步骤解析参照面）
         prev_module, prev_params = _last_parse_result(convo)
@@ -212,7 +233,7 @@ class StreamViewSet(viewsets.ViewSet):
                         )
                     else:
                         _run_loop(
-                            conversation_id, steps, message, tif_path,
+                            conversation_id, steps, message, tif_path, tif_paths,
                             prev_module, prev_params, outbox,
                         )
                 except LlmCancelled:
@@ -464,6 +485,14 @@ def _ensure_guaranteed_delegation(steps, module, params, tif_path, message=None)
     保证步在 LLM 已排满真实 agent 步时会被截掉（vlm 仍不委派），前置则永不截断。"""
     if not module or not tif_path:
         return steps
+    # 按模块工作流 profile 剪除全幅无参照模块（est_ph 等）误排的 planner/vlm 步，
+    # 仅保留 profile.delegates 允许的委派（Lead 直属 execute 承担执行）。
+    from apps.agent.agents.llm_param.schemas import module_workflow_profile as _profile
+    allowed = set(_profile(module).get("delegates") or [])
+    steps = [
+        s for s in steps
+        if s.get("agent") not in ("planner", "vlm_vector") or s.get("agent") in allowed
+    ]
     from apps.agent.agents.lead.orchestrate import _build_todo as _lead_build_todo
     have_agents = {
         s.get("agent") for s in steps
@@ -481,7 +510,7 @@ def _ensure_guaranteed_delegation(steps, module, params, tif_path, message=None)
     return merged
 
 
-def _run_loop(conversation_id, steps, message, tif_path,
+def _run_loop(conversation_id, steps, message, tif_path, tif_paths,
               prev_module, prev_params, outbox):
     """执行循环（阶段四 §8.8，后台线程内运行）：按 agent 分组并行委派 + 游标恢复。
 
@@ -556,6 +585,7 @@ def _run_loop(conversation_id, steps, message, tif_path,
     ctx = {
         "conversation_id": conversation_id,
         "tif_path": tif_path,
+        "tif_paths": tif_paths or [],
         "module": prev_module,
         "params": prev_params,
     }
@@ -599,6 +629,9 @@ def _run_loop(conversation_id, steps, message, tif_path,
                 refined_polygons = t["refined_polygons"]
         if plan_params:
             exec_params = {**exec_params, **plan_params}
+        # vgt_des 按影像张数兜底切 algo（防直接调流绕过前端：2 张→runtask、1 张→indextask）
+        if module == "vgt_des" and not exec_params.get("algo"):
+            exec_params["algo"] = "runtask" if len(tif_paths or []) >= 2 else "indextask"
         if refined_polygons:
             exec_params["refine_vector"] = refined_polygons
             # 参照面已由 VLM 视觉提供，province 不再必需（算法优先用 refine_vector 覆写）

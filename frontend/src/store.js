@@ -227,6 +227,14 @@ export function setModule(key) {
   store.moduleLocked = true
   store.params = defaultParams(key)
   store.extraFiles = {}
+  syncVgtAlgoByFileCount()
+}
+
+// vgt_des 草地破坏：按影像张数自动切 algo——1 张 → indextask（单时相指标），≥2 张 → runtask（双时相变化检测）。
+// 与 AlgorithmNode.requiredFiles 分支一致（1→{1,1}、2→{2,2}），保证上传/模块变化时门禁与执行参数同步。
+export function syncVgtAlgoByFileCount() {
+  if (store.moduleKey !== 'vgt_des') return
+  store.params.algo = (store.uploadFiles || []).length >= 2 ? 'runtask' : 'indextask'
 }
 
 export function setParams(partial) {
@@ -276,12 +284,16 @@ export function clearParseResult() {
 
 // ---------------- Lead 双循环编排（plan §8）----------------
 // 恢复条目（刷新恢复，无 raw File，仅 __previewRef=preview 落盘 TIF 路径）经 tif_ref 复用
-// TIF 免二次上传；新上传条目（有 raw File）走 tif_file。二者二选一，后端 serializer 同校验。
+// TIF 免二次上传；新上传条目（有 raw File）走 tif_file。主影像=首张（前期/基线）供
+// vlm/planner；全量时相（tifFiles/tifRefs）供后端建任务收 input_files（双时相/多时相）。
 function resolveTifPayload() {
-  const first = store.uploadFiles[0] || {}
-  const raw = first.raw
-  if (raw instanceof File) return { tifFile: raw, tifRef: null }
-  return { tifFile: null, tifRef: first.__previewRef || null }
+  const files = store.uploadFiles || []
+  const first = files[0] || {}
+  const primaryRaw = first.raw instanceof File ? first.raw : null
+  const primaryRef = !primaryRaw ? (first.__previewRef || null) : null
+  const tifFiles = files.filter((f) => f.raw instanceof File).map((f) => f.raw)
+  const tifRefs = files.filter((f) => !(f.raw instanceof File) && f.__previewRef).map((f) => f.__previewRef)
+  return { tifFile: primaryRaw, tifRef: primaryRef, tifFiles, tifRefs }
 }
 // applyPlan：parse 响应 mode=plan 时填充待确认计划（不填参数卡片、不推算法节点）
 // 方案一：计划卡第一步即返回 llm_param 提取的 module/params，随计划存下供卡片与执行概览展示。
@@ -334,7 +346,7 @@ export async function approveWorkflow() {
   if (store.aiThinking) return null
   const confirmText = '确认执行该 AI 工作流计划'
   const cid = await ensureConversation()
-  const { tifFile, tifRef } = resolveTifPayload()
+  const { tifFile, tifRef, tifFiles, tifRefs } = resolveTifPayload()
   store.messages.push({ role: 'user', content: confirmText })
   store.aiThinking = true
   try {
@@ -344,6 +356,8 @@ export async function approveWorkflow() {
       conversationId: cid,
       tifFile: store.vectorRefineEnabled ? tifFile : null,
       tifRef: store.vectorRefineEnabled ? tifRef : null,
+      tifFiles: store.vectorRefineEnabled ? tifFiles : [],
+      tifRefs: store.vectorRefineEnabled ? tifRefs : [],
       approvedWorkflow: { workflow_id: wf.workflow_id || '', inputs: wf.inputs || {} },
     })
     store.conversationId = res.conversation_id || cid
@@ -603,13 +617,15 @@ export async function approveAndExecute() {
   }))
   store.execStepIndex = 0
   store.plan = null // 清掉计划卡片，进入执行
-  const { tifFile, tifRef } = resolveTifPayload()
+  const { tifFile, tifRef, tifFiles, tifRefs } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       plan: { steps: p.steps },
       tifFile: store.vectorRefineEnabled ? tifFile : null,
       tifRef: store.vectorRefineEnabled ? tifRef : null,
+      tifFiles: store.vectorRefineEnabled ? tifFiles : [],
+      tifRefs: store.vectorRefineEnabled ? tifRefs : [],
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })
@@ -661,13 +677,15 @@ export async function startWorkflowExecution(runId) {
   store.execProgress = { current: 0, total: 0, agent: '', task: '' }
   store.execStepStates = []
   store.execStepIndex = 0
-  const { tifFile, tifRef } = resolveTifPayload()
+  const { tifFile, tifRef, tifFiles, tifRefs } = resolveTifPayload()
   try {
     await streamExecution({
       conversationId: cid,
       workflowRunId: runId,
       tifFile: store.vectorRefineEnabled ? tifFile : null,
       tifRef: store.vectorRefineEnabled ? tifRef : null,
+      tifFiles: store.vectorRefineEnabled ? tifFiles : [],
+      tifRefs: store.vectorRefineEnabled ? tifRefs : [],
       signal: abort.signal,
       onEvent: handleStreamEvent,
     })
@@ -845,6 +863,7 @@ export function onFilesChanged(files) {
   pushNode('result')
   saveUploads(files)
   ensureUploadRefs(files)
+  syncVgtAlgoByFileCount()
 }
 
 // 为每个新上传文件自动生成服务端 preview ref（提交走 file_refs 免二次上传 + 刷新后可恢复）。
@@ -887,6 +906,7 @@ export function restoreUploads() {
   store.nodeStatus.upload = 'done'
   pushNode('algorithm')
   pushNode('result')
+  syncVgtAlgoByFileCount()
   store.uploadVersion++
 }
 

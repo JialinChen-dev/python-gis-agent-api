@@ -1,6 +1,7 @@
 import re
 from pathlib import Path
 
+from apps.foundation.utils import sanitize_filename  # noqa: F401 —— 供既有 `from .serializers import sanitize_filename` 导入继续可用
 from django.conf import settings
 from rest_framework import serializers
 
@@ -31,18 +32,6 @@ class TaskHumanReviewSerializer(serializers.Serializer):
             if cp is not None and not isinstance(cp, dict):
                 raise serializers.ValidationError({"corrected_params": "必须是 JSON 对象"})
         return attrs
-
-
-def sanitize_filename(name: str) -> str:
-    """净化文件名：去除路径、空字节、危险字符，限制长度。"""
-    name = Path(name).name
-    name = name.replace("\x00", "")
-    name = re.sub(r'[^\w\.\-]', "_", name)
-    name = name.strip(".")
-    max_len = getattr(settings, "MAX_FILENAME_LENGTH", 200)
-    stem = Path(name).stem[:max_len]
-    ext = Path(name).suffix
-    return f"{stem}{ext}"
 
 
 class MultiFileListField(serializers.ListField):

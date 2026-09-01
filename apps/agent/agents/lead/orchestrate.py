@@ -866,11 +866,25 @@ def param_gate(module, params, message, *, conversation_id=None, tif_path=None,
         for a in audit
     ) if audit else True
 
+    # 缺失字段（供调用方转用户补参）：schema 必填 + 语义必填中当前参数为空的字段
+    missing_fields = []
+    if current_module:
+        try:
+            from ..llm_param.schemas import module_required_fields
+            missing_fields = [
+                f for f in module_required_fields(current_module)
+                if current_params.get(f) in (None, "", [])
+            ]
+        except Exception:  # noqa: BLE001 —— schema 不可用不阻断门控结论
+            missing_fields = []
+
     return {
         "module": current_module,
         "params": current_params,
         "audit": audit,
         "resolved": resolved,
+        "errors": errs_final,
+        "missing_fields": missing_fields,
         "pending_question": None,
     }
 

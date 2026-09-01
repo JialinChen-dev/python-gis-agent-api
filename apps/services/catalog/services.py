@@ -1,8 +1,10 @@
 ﻿"""影像目录服务：检索（search_catalog）与派发（dispatch_to_workflow）。
 
 供 precheck 的替代影像推荐与 LLM 工具（search_catalog / dispatch_image）共用。
-注意：本模块不依赖 apps.agent（避免与 llm.service 形成循环导入），
-validate_params 在 dispatch_to_workflow 内延迟导入。
+本模块只依赖 foundation 层（单向依赖：api → agent → services → foundation）：
+参数校验由调用方（agent 层 dispatch_image 工具）完成；任务创建统一走
+foundation.tasks.task_factory.create_task_and_enqueue（优先模块自有任务，正确
+处理 clip_connectfunc 等非统一 run() 签名，不走硬编码通用执行器）。
 """
 import json
 import logging
@@ -44,54 +46,49 @@ def search_catalog(bbox_4326, *, date_from=None, date_to=None, cloud_max=None, l
 
 
 def dispatch_to_workflow(image_id, module, params):
-    """把库中影像派发到算法工作流：校验参数 → 创建 TaskResult → 入队 execute_algorithm。
+    """把库中影像派发到算法工作流：创建 TaskResult → 入队（模块任务优先）。
 
-    返回 {task_id, status}；参数校验失败返回 {errors}（供 LLM 修正回灌）；
-    记录不存在/状态不可用/未知模块返回 {error}。本函数不抛异常。
+    返回 {task_id, status}；记录不存在/状态不可用/未知模块/入队失败返回 {error}。
+    本函数不抛异常。参数校验（validate_params）由调用方（agent 层 dispatch_image
+    工具）在派发前完成——services 层不反向依赖 agent 校验器。
 
     注意：params 中的 bbox 会被影像自身 bounds_4326 **覆盖**（语义=处理该影像全范围，
     与 process 流程 _resolve_effective_bbox 一致）；如需子区域处理，先裁剪影像再入库。
     """
     from .models import ImageRecord
+    from importlib import import_module
+
+    from apps.foundation.tasks.task_factory import create_task_and_enqueue
 
     try:
         rec = ImageRecord.objects.get(pk=image_id, status="available")
     except ImageRecord.DoesNotExist:
         return {"error": f"影像目录中不存在可用的 image_id={image_id}"}
 
-    # 延迟导入避免与 apps.agent 循环导入（调用方是 LLM 工具时 agent 已加载）
-    from apps.foundation.models import TaskResult
-    from apps.foundation.tasks.execute import execute_algorithm
-    from apps.api.v1.common.views import _init_task_stage
-    from apps.agent.agents.llm_param.validate import validate_params
-
+    # 模块有效性：services 层可判（存在 <module>_task 模块任务），无需反向依赖 agent
     try:
-        errors = validate_params(module, params or {})
-    except (ModuleNotFoundError, KeyError):
-        # 非法模块（get_module_serializer_class 会 import 失败/找不到子类）
+        tasks_mod = import_module(f"apps.services.{module}.tasks")
+    except ImportError:
         return {"error": f"未知模块 {module}"}
-    if errors:
-        return {"errors": errors}
+    if not hasattr(tasks_mod, f"{module}_task"):
+        return {"error": f"未知模块 {module}"}
 
     final_params = dict(params or {})
     bounds = rec.bounds_4326
     if bounds:
         final_params["bbox"] = bounds  # 与 process 流程 _resolve_effective_bbox 一致
 
-    task = TaskResult.objects.create(
-        module=module,
-        status=TaskResult.Status.PENDING,
-        params=final_params,
-        input_files=[rec.file_path],
-    )
-    _init_task_stage(task)
-    task.save(update_fields=["stage", "progress", "stage_log"])
-
-    execute_algorithm.delay(
-        module_name=module, task_id=task.id,
-        input_files=[rec.file_path], params=final_params,
-    )
-    return {"task_id": task.id, "status": "pending"}
+    try:
+        task_id = create_task_and_enqueue(
+            module_name=module,
+            params=final_params,
+            input_files=[rec.file_path],
+        )
+    except Exception as exc:  # noqa: BLE001 —— 派发失败（含入队失败）转错误返回，不抛
+        logger.warning("dispatch_to_workflow 派发失败（image_id=%s, module=%s）: %s",
+                       image_id, module, exc)
+        return {"error": f"影像派发失败：{exc}"}
+    return {"task_id": task_id, "status": "pending"}
 
 
 def _record_to_dict(rec):

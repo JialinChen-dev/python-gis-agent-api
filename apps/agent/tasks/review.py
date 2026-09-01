@@ -385,6 +385,10 @@ def _schema_ok(schema, field, value):
             return False
         if prop.get("enum") and value not in prop["enum"]:
             return False
+    elif ptype == "boolean":
+        # 只接受真 bool（排除整数 0/1 伪装，bool 是 int 子类需显式排除）
+        if not isinstance(value, bool):
+            return False
     else:
         return False
     if prop.get("minimum") is not None and value < prop["minimum"]:

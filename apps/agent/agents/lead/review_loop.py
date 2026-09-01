@@ -42,8 +42,8 @@ def _auto_rounds():
 def _review_only(task):
     """对任务跑 review agent，落 review_data，但**不改任务状态**（本轮可能被下一轮重跑替换）。
 
-    返回 review dict（含 verdict/triggers/suggestions/conclusion）。任何异常 → {"verdict": None}
-    视为「无异常证据」（与 `_converge` 的 L0 语义一致），不阻断主流程。
+    返回 review dict（含 verdict/triggers/suggestions/conclusion）。任何异常 →
+    {"verdict": None}：**判定依据缺失**，由调用方转用户定夺（v4 红线：绝不静默放行）。
     """
     from apps.agent.agents import get_agent
     from apps.agent.tasks.review import _trend
@@ -100,9 +100,18 @@ def lead_review_gate(task, review, *, auto_budget=0, lead_decision=None):
     - ask_user：Lead 无落地参数 / 建议冲突 / auto 配额已尽 → 需用户定夺（绝不降级卡停）。
     """
     verdict = (review or {}).get("verdict")
-    if verdict in ("pass", "reviewed", "ok", None):
+    if verdict in ("pass", "reviewed", "ok"):
         return {"action": "accept", "verdict": verdict,
                 "reason": (review or {}).get("conclusion") or (review or {}).get("reason") or "审核通过"}
+
+    # v4 §10.7：verdict=None = 审核感知不可用（agent 缺失/异常）= 判定依据缺失 →
+    # **转用户定夺，不静默放行**（质量红线：只有明确的 pass/reviewed/ok 才能自动通过）。
+    if verdict is None:
+        return {"action": "ask_user", "verdict": None,
+                "reason": "审核判定依据缺失（"
+                          + ((review or {}).get("error") or "审核感知不可用")
+                          + "），交由用户定夺",
+                "suggestions": (review or {}).get("suggestions") or []}
 
     # v4 §10.7 Q12-A：pending_review = 判定依据缺失（VLM 复核不可用/降级/审核内部异常）→
     # **直接转用户定夺，不调 Lead LLM 裁决**（v4 判定唯一依据 = VLM 宏观复核，依据缺失
@@ -179,9 +188,6 @@ def _parse_param_overrides(feedback):
     text = feedback.replace("，", ",").replace("；", ";")
     for part in re.split(r"[,\n;]", text):
         part = part.strip()
-        if "=" not in part:
-            continue
-        key, _, raw = part.partition("=")
         if "=" not in part:
             continue
         key, _, raw = part.partition("=")
@@ -341,8 +347,8 @@ def run_lead_review_loop(module, params, tif_path, ctx, *,
         if event_sink:
             event_sink("review_started", {"round": round_no, "task_id": task_id, "verdict": verdict})
 
-        # 通过 / 审核不可用 → 接受
-        if verdict in ("pass", "reviewed", "ok", None):
+        # 明确通过 → 接受；verdict=None（审核不可用）≠ 通过 → 走决策门转用户定夺
+        if verdict in ("pass", "reviewed", "ok"):
             _mark_reviewed(task, review)
             accepted = task
             status = "accepted"
@@ -352,9 +358,16 @@ def run_lead_review_loop(module, params, tif_path, ctx, *,
                                            "conclusion": (review or {}).get("conclusion") or "审核通过"})
             break
 
-        # 未达标 → 决策门
+        # 未达标/判定依据缺失 → 决策门
         auto_budget = max(0, auto_rounds - (round_no - 1))
-        gate = lead_review_gate(task, review, auto_budget=auto_budget)
+        if verdict is None:
+            gate = {"action": "ask_user", "verdict": None,
+                    "reason": "审核判定依据缺失（"
+                              + ((review or {}).get("error") or "审核感知不可用")
+                              + "），交由用户定夺",
+                    "suggestions": (review or {}).get("suggestions") or []}
+        else:
+            gate = lead_review_gate(task, review, auto_budget=auto_budget)
         if gate["action"] == "accept":
             # v4 §10.7：Lead 按宏观一致性四维度裁决「接受」（唯一判定面达标）→ **直接 REVIEWED**，
             # 不再弹窗转用户（遗留/优化写进报告，用户按报告换图/调整影像即可；

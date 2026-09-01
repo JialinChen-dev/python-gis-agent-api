@@ -1,7 +1,6 @@
 import base64
 import json
 import os
-import subprocess
 from pathlib import Path
 
 from django.db import models
@@ -71,7 +70,12 @@ class TaskResult(models.Model):
             "task_id": self.id,
             "module": self.module,
             "status": self.status,
-            "input_files": self.input_files or [],
+            # 对外只回文件名（不暴露服务器绝对路径与部署目录结构）；服务端内部
+            # （preview/download/审核证据）均按文件名匹配或直接持有完整路径。
+            "input_files": [
+                Path(p).name if isinstance(p, str) else p
+                for p in (self.input_files or [])
+            ],
             "result_files": self.result_files if deliverable else {},
             "result_data": self.result_data if deliverable else {},
             "error_message": self.error_message,

@@ -5,7 +5,8 @@
 Lead 直属工具注册（§12.1，allowed_agents=("lead",)——仅供 Lead 主循环经注册表直接
 调用，不经 BaseAgent.run_tool_loop 挂载）：
 - `query_task`：查任务状态/结果/审核摘要（感知用，tools/lead_tools.py）;
-- `http_request`：受限 HTTP 外呼（仅超时/体量限制，不限制目标地址）；
+- `http_request`：受限 HTTP 外呼（超时/体量限制 + SSRF 防线：仅公网目标，可选域名
+  白名单 `LEAD_HTTP_ALLOWED_HOSTS`，写方法默认禁用 `LEAD_HTTP_ALLOW_WRITE`）；
 - `execute_algorithm`：**§12.4 从 planner 收归 Lead**（定义保留在 tools/plan_tools.py，
   允许者改为 ("lead",)，此处由 Lead 装配注册）。
 

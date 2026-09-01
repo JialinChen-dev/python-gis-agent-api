@@ -7,6 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Django + DRF 单体内应用，用于遥感影像处理算法服务（由 FastAPI 迁移到单端口架构、按 Claude 式分层重构）。依赖见 `requirements.txt`：**Django 4.2.16 / DRF 3.15**，GDAL / rasterio / geopandas / PyTorch / celery，双数据库（MySQL + PostGIS），LLM + VLM 智能体编排层（app 注册名 `llm`）。
 
 > **文档同步约定（强制）**：每次修改代码/配置后，必须把**项目补充写入根目录 `开发文档.md`**（唯一长期维护文档，由原 AGENTS.md/CLAUDE.md/开发文档A/C 合并而来），不在 `CLAUDE.md`/`AGENTS.md` 里补充。本文件只给概览与命令，深层约定以 `开发文档.md` 为准（Lead 双循环编排、参照候选字典、VLM 精修、planner、Review、Report、WorkflowTool）。
+>
+> **产出文档同步（强制）**：若本次改动属于**功能新增/架构/算法/性能优化/技术选型**类的产出（排除纯 bugfix、纯测试、纯文档微调），除按上一条更新 `开发文档.md` 外，还须在 [docs/项目构建产出总结.md](docs/项目构建产出总结.md) **对应章节追加一段产出记录**（做了什么 + 技术方案 + 可量化收益，格式见该文档附录与 §6）。定位：`开发文档.md` 面向协作技术约定，产出文档面向「简历/实习经验素材库」，两者并行维护，不要省略任一个。
 
 ## 分层架构（依赖单向向内：api → agent → services → foundation，禁止反向）
 
@@ -75,6 +77,7 @@ docker compose exec django python manage.py <command>
 ## 关键约定
 
 - 每个模块必须有 `apps/services/<module>/algorithms/algorithm.py` 的 `run()`（签名 `(input_paths, bbox, output_dir, output_name, **extra_params)`）——大多数模块在自有 `tasks.py` 里调用，`apps/foundation/tasks/task_factory.py:create_task_and_enqueue` 为统一建任务入口（默认优先解析模块自有 `<module>_task`，勿 CDD 硬编码通用 `execute_algorithm` 入参）。
-- 任务创建/审核/报告的**公共逻辑全在 foundation**：`task_factory`（建任务+入队）、Review 信号链（`apps/agent/tasks/review.py`）、Report 信号链（`apps/agent/tasks/report.py`），模块 views 只做薄包装。
-- 临时文件 TTL：`TEMP_TTL_MINUTES`（默认 1440）。上传/预览链路、参照候选字典、LLM 请求配置（qwen 关思考 `enable_thinking=false`、直连不走系统代理、超时重试）等详细实现均见 `开发文档.md`。
+- 任务创建/审核/报告的**公共逻辑全在 foundation**：`task_factory`（建任务+入队，含 attachments 附属文件通道；保存/入队失败任务置 FAILED 并上抛）、Review 信号链（`apps/agent/tasks/review.py`）、Report 信号链（`apps/agent/tasks/report.py`），模块 views 只做薄包装（**禁止覆盖 `process()`**，特殊附件走 `BaseViewSet._process_params_and_attachments` 钩子）。
+- **SSRF 防线**：对外 URL（callback_url / Lead http_request）一律过 `apps/foundation/netguard.py:validate_public_url`（仅公网）；water_auto `huang_*_tif` 仅 MEDIA_ROOT 内 .tif/.tiff 且禁 `/vsi*`。
+- 临时文件 TTL：`TEMP_TTL_MINUTES`（默认 1440）。上传/预览链路、参照候选字典、LLM 请求配置（qwen 关思考 `enable_thinking=false`、直连不走系统代理、超时重试）、安全加固清单（见「安全加固与代码审查修复」章）等详细实现均见 `开发文档.md`。
 - 无 CI、无 pre-commit、无 Makefile、无 pyproject.toml。`apps/llm/service.py` 为未注册遗留死代码，勿修改。

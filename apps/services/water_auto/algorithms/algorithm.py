@@ -11,6 +11,29 @@ from .algo_huang import compute as compute_huang
 
 logger = logging.getLogger(__name__)
 
+
+def _validate_mask_path(path, field):
+    """掩膜路径防线（serializer 已校验，算法层兜底）：仅 MEDIA_ROOT 下 .tif/.tiff，
+    禁 GDAL /vsi* 虚拟路径（防任意文件读取/远程访问）。空值透传（非 HUANG 必需）。"""
+    path = (path or "").strip()
+    if not path:
+        return ""
+    if path.lower().startswith("/vsi"):
+        raise ValueError(f"{field} 不允许 GDAL 虚拟文件系统路径（/vsi*）")
+    from pathlib import Path
+
+    from django.conf import settings as dj_settings
+
+    p = Path(path).resolve()
+    media_root = Path(dj_settings.MEDIA_ROOT).resolve()
+    if not p.is_relative_to(media_root):
+        raise ValueError(f"{field} 仅允许 MEDIA_ROOT 目录内的文件")
+    if p.suffix.lower() not in (".tif", ".tiff"):
+        raise ValueError(f"{field} 仅允许 .tif/.tiff 文件")
+    if not p.is_file():
+        raise ValueError(f"{field} 文件不存在: {path}")
+    return str(p)
+
 ALGO_MAP = {
     "CHI": compute_chi,
     "TSS": compute_tss,
@@ -81,8 +104,8 @@ def run(
         refine_vector=refine_vector or "",
     )
     if algo == "HUANG":
-        kwargs["huang_water_tif"] = huang_water_tif or ""
-        kwargs["huang_vegetation_tif"] = huang_vegetation_tif or ""
+        kwargs["huang_water_tif"] = _validate_mask_path(huang_water_tif, "huang_water_tif")
+        kwargs["huang_vegetation_tif"] = _validate_mask_path(huang_vegetation_tif, "huang_vegetation_tif")
 
     logger.info("water_auto algo=%s input=%s output_dir=%s", algo, input_tif, out_dir)
     compute_func(input_tif, out_dir, out_name, **kwargs)

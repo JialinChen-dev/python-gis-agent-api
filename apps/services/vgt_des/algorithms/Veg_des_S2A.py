@@ -50,57 +50,6 @@ def tif_to_png(input_path, output_path, max_dim=None):
     except Exception as e:
         print(f"转换失败: {e}")
 
-def datatoRSdb(Begin_Time, End_Time, Use_Time, Work_Status, InputFileNames, Log_File_Name):
-    import pymysql
-    # 获取数据库连接
-    dbConn = pymysql.connect(host=hostname,
-                             port=portcode,
-                             user=username,
-                             password=password,
-                             database=database,
-                             # charset='utf8',
-                             cursorclass=pymysql.cursors.DictCursor)
-    # 国际时间
-    cursor = dbConn.cursor()
-    # a = time.localtime()
-    # current_time =
-    InputFileNames =os.path.basename(InputFileNames)
-    current_time = int(datetime.datetime.today().timestamp())
-#    pngname = pngpath.split("/")[-1]
-#    jsonname = jsonpath.split("/")[-1]
-    # 找出表中最大数据ID
-    # SELECT_sql = "SELECT MAX(ID) FROM work_flow_product"
-    # INSERT_sql = f"""INSERT IGNORE INTO `work_flow_info_main`(`Work_flow_Name_EN`, `Work_flow_Name_CN`,`Work_flow_Template_ID`, `Satellite_Name`,
-    #              `Sensor_Name`,`Work_Pattern`,`Work_Status`,`Begin_Time`,`End_Time`,`Use_Time`,`InputFileNames`,
-    #              `Log_File_Name`,`GroupId`,`file_date`,`Execute_Order`,`OS_Platform`) VALUES (%s, %s, %s, %s, %s,
-    #              "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-    # insert_list = [(f"{os.path.basename(InputFileNames)}_{current_time}", "围海养殖",  3401, "GF2", "MSI", "1", 4, Begin_Time,
-    #                 End_Time, Use_Time, InputFileNames,
-    #                 Log_File_Name, 1, 'null', 0, 0)]
-    INSERT_sql = f"""INSERT IGNORE INTO `work_flow_info_main`(`Work_flow_Name_EN`, `Work_flow_Name_CN`,`Work_flow_Template_ID`,`Satellite_Name`,
-                    `Sensor_Name`,`Work_Pattern`,`Work_Status`,`Begin_Time`,`End_Time`,`Use_Time`,`InputFileNames`,`Log_File_Name`
-                    ) VALUES (%s, %s, %s, %s,%s, %s,%s, %s, %s,%s,%s,%s)"""
-    insert_list = [(f"{os.path.splitext(InputFileNames)[0]}_{current_time}", "草地破坏",  3404, "S2A", "MSI", 1,Work_Status, Begin_Time,
-                    End_Time, Use_Time,InputFileNames,Log_File_Name)]
-
-    # try:
-       # 执行 SQL语句
-       # cursor.execute(INSERT_sql)
-       # 插入sql语句
-    res = cursor.executemany(INSERT_sql, insert_list)
-       # print(res)  # 3
-    # except:
-       # 回滚
-       # dbConn.rollback()
-       # print("插入失败")
-    # finally:
-    dbConn.commit()
-    # 释放资源
-    cursor.close()
-    dbConn.close()
-
-
-
 def Show_Progress(percent, msg, tag):
     if 25 <= percent*100 <= 26:
         print("进度：" + "%.2f" % (percent*100) + "%")

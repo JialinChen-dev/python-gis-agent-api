@@ -276,5 +276,11 @@ class DispatchImageTool(Tool):
             return {"error": "image_id 必须为整数"}
         if module not in self._module_keys:
             return {"error": f"未知模块 {module}"}
+        # 参数校验在 agent 层完成（services 层不反向依赖 agent 校验器，§架构单向依赖）
+        from ..agents.llm_param.validate import validate_params
+
+        errors = validate_params(module, params)
+        if errors:
+            return {"errors": errors}
         from apps.services.catalog.services import dispatch_to_workflow
         return dispatch_to_workflow(image_id, module, params)

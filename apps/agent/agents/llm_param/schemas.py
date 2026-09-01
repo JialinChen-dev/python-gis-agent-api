@@ -11,7 +11,6 @@ from importlib import import_module
 from django.conf import settings
 from rest_framework import serializers
 
-from apps.api.v1.common.serializers import BaseProcessSerializer
 from apps.foundation.geo.ref_vector import REF_MODEL_TYPES, query_ref_candidates, ref_field_names
 
 # 11 个算法模块的元数据（供 select_module 工具与系统提示词使用）
@@ -42,10 +41,25 @@ SEMANTIC_REQUIRED = {
 
 
 def get_module_serializer_class(module_key: str):
-    """从 apps.api.v1.modules.<module>.serializers 中找出唯一的 BaseProcessSerializer 子类。"""
+    """从 apps.api.v1.modules.<module>.serializers 中找出唯一的「进程序列化器」。
+
+    判据（duck-typing，避免 agent 层反向 import api 层的 BaseProcessSerializer）：
+    类声明了 input_files 字段、带 allowed_extensions 属性，且定义在本模块
+    serializers 文件内（排除 import 进来的基类）。
+    """
     mod = import_module(f"apps.api.v1.modules.{module_key}.serializers")
     for attr in vars(mod).values():
-        if isinstance(attr, type) and attr is not BaseProcessSerializer and issubclass(attr, BaseProcessSerializer):
+        if not (isinstance(attr, type) and issubclass(attr, serializers.Serializer)):
+            continue
+        # 兼容不同 DRF 版本的声明字段容器（_declared_fields / declared_fields）
+        declared = getattr(attr, "_declared_fields", None)
+        if declared is None:
+            declared = getattr(attr, "declared_fields", {})
+        if (
+            "input_files" in (declared or {})
+            and hasattr(attr, "allowed_extensions")
+            and attr.__module__ == mod.__name__
+        ):
             return attr
     raise KeyError(f"模块 {module_key} 未找到进程序列化器")
 
@@ -187,7 +201,8 @@ def module_required_fields(module_key: str) -> list:
 # 各模块工作流委派表（delegates）—— 经算法实际消费点核实（见 开发文档.md「模块差异化工作流」）。
 # - `vlm_vector` 仅在算法消费 PG 参照/`refine_vector`（create_shp→参照矢量作掩膜）时有意义；
 # - `planner` 仅在模块有影像驱动参数（PLANNABLE_PARAMS v1）时有意义；
-# - `sea_ea`（U-Net 权重缺失）不纳入工作流适配。
+# - `sea_ea`（U-Net 权重缺失）**显式排除**出工作流适配：delegates 置 None（区别于
+#   「空列表=无委派」），module_workflow_profile 据此返回 excluded=True 供消费方区分。
 _MODULE_DELEGATES = {
     "atmos_trace": [], "black_water": [],          # 全幅、无参照、无影像驱动参数
     "clip_connectfunc": ["vlm_vector"],            # 需 PG 参照，无 planner 参数
@@ -198,21 +213,25 @@ _MODULE_DELEGATES = {
     "leg_tsm": ["vlm_vector"],                     # 参照可选（province），无 planner 参数
     "vgt_des": ["planner", "vlm_vector"],          # 参照可选 + algo 可规划，按张数自动切
     "water_auto": ["planner", "vlm_vector"],       # PG 参照（水体掩膜）+ algo/波段 可规划
-    "sea_ea": None,                                # 排除
+    "sea_ea": None,                                # 显式排除（U-Net 权重缺失，未适配工作流）
 }
 
 
 def module_workflow_profile(module_key: str) -> dict:
     """每模块工作流配置：min_files / max_files / delegates（委派哪些子 agent）。
 
-    供前端门禁（TIF 张数）、计划卡步骤展示、执行委派（_build_todo /
-    _ensure_guaranteed_delegation / _parse 兜底 steps）统一消费，one-source-of-truth。
+    excluded=True 表示模块被显式排除出工作流适配（sea_ea），与「delegates=[]
+    无委派」语义可区分；供前端门禁（TIF 张数）、计划卡步骤展示、执行委派
+    （_build_todo / _ensure_guaranteed_delegation / _parse 兜底 steps）统一消费，
+    one-source-of-truth。
     """
     m = MODULE_MAP.get(module_key)
     if m is None:
-        return {"min_files": 1, "max_files": None, "delegates": []}
+        return {"min_files": 1, "max_files": None, "delegates": [], "excluded": False}
+    raw = _MODULE_DELEGATES.get(module_key)
     return {
         "min_files": m["min_files"],
         "max_files": m.get("max_files"),
-        "delegates": list(_MODULE_DELEGATES.get(module_key) or []),
+        "delegates": list(raw or []),
+        "excluded": module_key in _MODULE_DELEGATES and raw is None,
     }

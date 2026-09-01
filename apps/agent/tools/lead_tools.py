@@ -1,9 +1,10 @@
 """Lead 主 Agent 直属工具集（plan §12.4）：query_task / http_request。
 
 - `query_task`：查任务状态/结果文件/review 审核证据（Lead 感知环节用，§12.6 ④）；
-- `http_request`：**通用 HTTP 请求工具**——向任意 URL 发请求（GET/POST 等）、接收响应
-  并整理成用户可读结果；仅超时（LEAD_HTTP_TIMEOUT）与响应大小（LEAD_HTTP_MAX_SIZE）
-  限制，**不限制目标地址**（按用户确认，§12.9 红线）；
+- `http_request`：**通用 HTTP 请求工具**——向 URL 发请求（GET/POST 等）、接收响应
+  并整理成用户可读结果；超时（LEAD_HTTP_TIMEOUT）与响应大小（LEAD_HTTP_MAX_SIZE）
+  限制，**SSRF 防线**：仅公网目标（拒绝内网/环回/元数据地址），可选域名白名单
+  `LEAD_HTTP_ALLOWED_HOSTS`，写方法默认禁用（`LEAD_HTTP_ALLOW_WRITE` 开启）；
 - `delegate_to_agent` / `request_user_confirm`：复用 `orchestrator_tools.py`（装配方
   从 AGENTS 注册表派生目录/权限注入）；
 - `execute_algorithm`：从 planner 收归 Lead 直属（§12.4），定义仍在 `plan_tools.py`
@@ -102,17 +103,22 @@ def _review_summary(task):
 
 
 class HttpRequestTool(Tool):
-    """通用 HTTP 请求工具（Lead 直属，§12.4）：向任意 URL 发请求并整理成用户可读结果。
+    """通用 HTTP 请求工具（Lead 直属，§12.4）：向 URL 发请求并整理成用户可读结果。
 
-    仅限制：超时（LEAD_HTTP_TIMEOUT，默认 30s）与响应大小（LEAD_HTTP_MAX_SIZE，默认
-    1MB）；**不限制目标地址**（用户确认，§12.9 红线——仅超时/大小限制）。绕过系统代理
-    （与 llm_client 一致，避免本地代理 SSL 证书拦截）。
+    限制：
+    - 超时（LEAD_HTTP_TIMEOUT，默认 30s）与响应大小（LEAD_HTTP_MAX_SIZE，默认 1MB）；
+    - **SSRF 防线**（foundation.netguard）：仅允许公网 http/https 目标，拒绝内网/
+      环回/链路本地/云元数据地址（防提示注入诱导访问内网服务）；
+    - 可选域名白名单 `LEAD_HTTP_ALLOWED_HOSTS`（非空时仅允许列表内主机）；
+    - 写方法（POST/PUT/PATCH/DELETE）默认禁用，需显式 `LEAD_HTTP_ALLOW_WRITE=True`
+      开启（默认仅 GET/HEAD，写操作须单独审批）。
     """
 
     name = "http_request"
     allowed_agents = ("lead",)
 
     METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+    WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
     def __init__(self):
         super().__init__(
@@ -157,12 +163,25 @@ class HttpRequestTool(Tool):
 
         import requests
 
+        from apps.foundation.netguard import validate_public_url
+
         url = str(args.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            return {"error": "url 须为 http/https 完整地址"}
+        try:
+            validate_public_url(url)
+        except ValueError as exc:
+            return {"error": f"url 不允许：{exc}"}
+        allowed_hosts = [h.lower() for h in (getattr(settings, "LEAD_HTTP_ALLOWED_HOSTS", None) or [])]
+        if allowed_hosts:
+            from urllib.parse import urlparse
+
+            host = (urlparse(url).hostname or "").lower()
+            if host not in allowed_hosts:
+                return {"error": f"目标主机不在白名单内：{host}"}
         method = str(args.get("method") or "GET").upper()
         if method not in self.METHODS:
             return {"error": f"不支持的 HTTP 方法 {method}"}
+        if method in self.WRITE_METHODS and not getattr(settings, "LEAD_HTTP_ALLOW_WRITE", False):
+            return {"error": f"写方法 {method} 默认禁用（LEAD_HTTP_ALLOW_WRITE=True 可开启）"}
         timeout = int(getattr(settings, "LEAD_HTTP_TIMEOUT", 30) or 30)
         max_size = int(getattr(settings, "LEAD_HTTP_MAX_SIZE", 1024 * 1024) or 1024 * 1024)
         headers = {"User-Agent": "agent-lead/1.0"}
@@ -170,11 +189,9 @@ class HttpRequestTool(Tool):
         params = args.get("query") or {}
         json_body = args.get("body")
 
-        # 绕过系统代理：本地代理（抓包/加速）会返回自身证书导致 SSL 校验失败（与 llm_client 一致）
         kwargs = {
             "timeout": timeout,
             "headers": headers,
-            "proxies": {"http": None, "https": None},
         }
         if method == "GET":
             kwargs["params"] = params

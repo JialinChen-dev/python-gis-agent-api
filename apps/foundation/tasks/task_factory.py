@@ -24,13 +24,8 @@ def _default_enqueue(module_name, task_id, input_files, params):
     各模块算法 run() 签名各异（如 clip_connectfunc 为
     `run(tif_path, province, work_dir, bbox, refine_vector)`，非通用
     `run(input_paths, bbox, output_dir, output_name, **extra)`），通用
-<<<<<<< HEAD
     `execute_algorithm` 硬编码 `input_paths` 会 TypeError。故先查模块自有任务
     （apps.services.<module>.tasks.<module>_task），找不到（新模块未建任务）才回退通用兜底。
-=======
-    `execute_algorithm` 硬编码 `input_paths` 会 TypeError。故先查模块自有任务，
-    找不到（新模块未建任务）才回退通用兜底。
->>>>>>> fix/lead-delegate-module-key
     """
     try:
         mod = import_module(f"apps.services.{module_name}.tasks")
@@ -60,35 +55,95 @@ def init_task_stage(task):
     }]
 
 
+def _safe_filename(name):
+    """foundation 层安全文件名（与 api 层 sanitize_filename 同规则，供附件落盘用）。"""
+    import re
+
+    name = Path(str(name)).name
+    name = name.replace("\x00", "")
+    name = re.sub(r"[^\w\.\-]", "_", name)
+    name = name.strip(".")
+    max_len = getattr(settings, "MAX_FILENAME_LENGTH", 200)
+    stem = Path(name).stem[:max_len]
+    ext = Path(name).suffix
+    return f"{stem}{ext}"
+
+
+def _unique_dest(upload_dir, name, used):
+    """目标文件名防覆盖：同批（upload/ref/附件）内同名自动追加序号后缀。
+
+    只按本次调用的 `used` 集合判重——磁盘已有同名残留属历史任务产物（DB 回滚
+    但磁盘不回滚），覆盖无害且避免误改名破坏端到端文件名约定。
+    """
+    if name in used:
+        stem, ext = Path(name).stem, Path(name).suffix
+        i = 1
+        while f"{stem}_{i}{ext}" in used:
+            i += 1
+        name = f"{stem}_{i}{ext}"
+    used.add(name)
+    return upload_dir / name
+
+
 def save_input_files(files, task_id, file_refs=None):
     """上传文件（UploadedFile）与 preview 落盘 ref 统一保存到任务 uploads 目录。
 
     另支持**已落盘路径字符串**（planner 执行注入的 TIF 路径）：复制进任务目录，
     与 input_files 统一生命周期。file_refs 为服务端 MEDIA_ROOT/preview/ 下已落盘
     路径（serializer 已做目录安全校验）。返回落盘路径列表。
+
+    防覆盖：上传文件与 file_refs 同名时自动追加序号后缀（不同子目录同名 preview、
+    upload 与 ref 同名等跨列表碰撞不互相覆盖）。字符串路径不存在时抛 ValueError
+    （由 create_task_and_enqueue 转为任务 FAILED，不留 PENDING 僵尸任务）。
     """
     saved = []
+    used = set()
     upload_dir = Path(settings.MEDIA_ROOT) / "uploads" / str(task_id)
     upload_dir.mkdir(parents=True, exist_ok=True)
     for f in files or []:
         if isinstance(f, str):
             # 已落盘路径（planner 执行注入）：复制进任务 uploads 目录统一生命周期
             src = Path(f)
-            dest = upload_dir / src.name
+            if not src.is_file():
+                raise ValueError(f"输入文件不存在: {f}")
+            dest = _unique_dest(upload_dir, src.name, used)
             shutil.copy2(src, dest)
             saved.append(str(dest))
             continue
-        dest = upload_dir / f.name
+        dest = _unique_dest(upload_dir, _safe_filename(f.name), used)
         with open(dest, "wb") as buf:
             for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
                 buf.write(chunk)
         saved.append(str(dest))
     for ref in file_refs or []:
         src = Path(ref)
-        dest = upload_dir / src.name
+        if not src.is_file():
+            raise ValueError(f"file_refs 文件不存在: {ref}")
+        dest = _unique_dest(upload_dir, src.name, used)
         shutil.copy2(src, dest)
         saved.append(str(dest))
     return saved
+
+
+def save_attachment_files(attachments, task_id):
+    """附属文件（如 black_water.water_shp）保存到任务 uploads 目录，返回 {field: 落盘路径}。
+
+    供 BaseViewSet._process_params_and_attachments 钩子与 create_task_and_enqueue
+    的 attachments 参数使用；文件名经 _safe_filename 净化并做防覆盖处理。
+    """
+    upload_dir = Path(settings.MEDIA_ROOT) / "uploads" / str(task_id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    out = {}
+    used = set()
+    for field, f in (attachments or {}).items():
+        if f is None:
+            continue
+        dest = _unique_dest(upload_dir, _safe_filename(f.name), used)
+        with open(dest, "wb") as buf:
+            for chunk in f.chunks(chunk_size=8 * 1024 * 1024):
+                buf.write(chunk)
+        out[field] = str(dest)
+    return out
 
 
 def coerce_bbox(raw):
@@ -135,12 +190,14 @@ def resolve_effective_bbox(task, saved_files):
 
 
 def create_task_and_enqueue(module_name, params, input_files=None, file_refs=None,
-                            *, enqueue=None, extra_result_data=None):
+                            *, enqueue=None, extra_result_data=None, attachments=None):
     """创建 TaskResult + 保存输入文件 + bbox 规整 + 入队算法任务（公共函数）。
 
     - params：算法请求参数 dict（不含 input_files/file_refs 文件字段）；
     - input_files：UploadedFile 列表 或 已落盘路径字符串列表（planner 执行注入）；
     - file_refs：preview 落盘路径列表（免二次上传）；
+    - attachments：{字段名: UploadedFile} 附属文件（如 black_water.water_shp），
+      落盘到任务 uploads 目录后把路径注入 params[字段名]；
     - enqueue：可调用 `enqueue(module_name, task_id, input_files, params)`，
       缺省用 `_default_enqueue`：优先模块自有任务 `<module>_task`（与各模块
       views.process 一致，正确处理各自 run() 签名），找不到才回退通用
@@ -148,6 +205,9 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
     - extra_result_data：**入队前**写入 result_data 的系统标记（如 `_lead_owned`），
       必须在 enqueue 前落库，保证 eager 模式下 SUCCESS 信号也能读到（防双通知路径竞态）。
     返回 task_id。
+
+    状态机保证：输入文件保存失败或入队失败 → 任务置 FAILED（带错误信息）并抛出
+    原异常，绝不返回「已提交」假象。
     """
     from apps.foundation.models import TaskResult
 
@@ -168,7 +228,20 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
     init_task_stage(task)
     task.save(update_fields=["stage", "progress", "stage_log"])
 
-    saved = save_input_files(input_files or [], task.id, file_refs or [])
+    try:
+        saved = save_input_files(input_files or [], task.id, file_refs or [])
+        if attachments:
+            saved_att = save_attachment_files(attachments, task.id)
+            if saved_att:
+                task.params = {**task.params, **saved_att}
+                task.save(update_fields=["params"])
+    except Exception:
+        task.status = TaskResult.Status.FAILED
+        task.error_message = "输入文件保存失败：" + "|".join(
+            str(p) for p in (input_files or []) + list((file_refs or []))
+        )
+        task.save(update_fields=["status", "error_message"])
+        raise
     task.input_files = saved
     task.save(update_fields=["input_files"])
 
@@ -183,6 +256,10 @@ def create_task_and_enqueue(module_name, params, input_files=None, file_refs=Non
         )
     except Exception:
         logger.exception("Failed to enqueue task %s", task.id)
+        task.status = TaskResult.Status.FAILED
+        task.error_message = "任务入队失败（队列暂不可用），请稍后重试"
+        task.save(update_fields=["status", "error_message"])
+        raise
     return task.id
 
 

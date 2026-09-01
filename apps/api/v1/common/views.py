@@ -36,6 +36,19 @@ class BaseViewSet(viewsets.GenericViewSet):
     def get_module_name(self):
         return self.module_name or self.__class__.__module__.split(".")[-2]
 
+    def _process_params_and_attachments(self, validated_data):
+        """把 validated_data 拆分为 (params, attachments)（模块可覆写）。
+
+        params：入 task.params 的算法参数；attachments：{字段名: UploadedFile}
+        附属文件（如 black_water.water_shp），由任务工厂统一落盘到任务 uploads
+        目录并把路径注入 params[字段名]。
+        """
+        params = {
+            k: v for k, v in validated_data.items()
+            if k not in ("input_files", "file_refs")
+        }
+        return params, {}
+
     @action(detail=False, methods=["get"])
     def health(self, request):
         return Response({
@@ -54,16 +67,21 @@ class BaseViewSet(viewsets.GenericViewSet):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        params = {
-            k: v for k, v in serializer.validated_data.items()
-            if k not in ("input_files", "file_refs")
-        }
-        task_id = create_task_and_enqueue(
-            module_name=self.get_module_name(),
-            params=params,
-            input_files=serializer.validated_data.get("input_files") or [],
-            file_refs=serializer.validated_data.get("file_refs") or [],
-        )
+        params, attachments = self._process_params_and_attachments(serializer.validated_data)
+        try:
+            task_id = create_task_and_enqueue(
+                module_name=self.get_module_name(),
+                params=params,
+                input_files=serializer.validated_data.get("input_files") or [],
+                file_refs=serializer.validated_data.get("file_refs") or [],
+                attachments=attachments,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 保存/入队失败：任务已置 FAILED，向调用方明确报错
+            logger.exception("process(%s) 任务创建/入队失败", self.get_module_name())
+            return Response({
+                "error": f"任务提交失败：{exc}",
+                "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         return Response({
             "task_id": task_id,
@@ -280,14 +298,16 @@ class BaseViewSet(viewsets.GenericViewSet):
 
     @action(detail=False, methods=["post"])
     def cleanup(self, request):
+        from apps.foundation.storage import FileStorage
+
         cutoff = timezone.now() - timezone.timedelta(minutes=settings.TEMP_TTL_MINUTES)
         deleted_count = TaskResult.objects.filter(
             module=self.get_module_name(), created_at__lt=cutoff
         ).count()
+        storage = FileStorage()
         for task in TaskResult.objects.filter(module=self.get_module_name(), created_at__lt=cutoff):
-            work_dir = Path(settings.MEDIA_ROOT) / "work" / str(task.id)
-            if work_dir.exists():
-                shutil.rmtree(work_dir, ignore_errors=True)
+            # 统一清理 uploads/work/results 全部磁盘产物（与 cleanup_expired 同一实现）
+            storage.purge_task_dirs(task.id)
             task.delete()
         # preview 落盘文件按同 TTL 清理（成功后保留供 file_refs 复用，未消费的过期即删）
         preview_root = Path(settings.MEDIA_ROOT) / "preview"

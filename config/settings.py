@@ -312,6 +312,12 @@ LEAD_PARAM_MAX_RETRY = int(os.environ.get("LEAD_PARAM_MAX_RETRY", "2"))
 # Lead 直属 http_request 工具限制（§12.4）：超时与响应大小上限
 LEAD_HTTP_TIMEOUT = int(os.environ.get("LEAD_HTTP_TIMEOUT", "30"))
 LEAD_HTTP_MAX_SIZE = int(os.environ.get("LEAD_HTTP_MAX_SIZE", str(1024 * 1024)))
+# SSRF 防线（foundation.netguard）：仅公网目标（拒绝内网/环回/链路本地/元数据地址）恒生效；
+# 可选域名白名单（逗号分隔，非空时仅允许列表内主机）；写方法默认禁用（显式开启才可用）
+LEAD_HTTP_ALLOWED_HOSTS = [
+    h.strip().lower() for h in os.environ.get("LEAD_HTTP_ALLOWED_HOSTS", "").split(",") if h.strip()
+]
+LEAD_HTTP_ALLOW_WRITE = os.environ.get("LEAD_HTTP_ALLOW_WRITE", "false").lower() in ("1", "true", "yes")
 
 # === WorkflowTool 工作流工具（docs/WorkflowTool工作流工具方案.md）===
 # 总开关：false 时 Lead 不进入 workflow 分支（对话全走常规编排，工具仍注册但不可达）

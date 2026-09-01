@@ -26,11 +26,7 @@ import copy
 # GDAL_DATA / PROJ_LIB should be configured via system env or Django settings,
 # not overridden at runtime (causes concurrency issues in multi-worker mode).
 
-hostname = 'localhost'
-portcode = 3306
-username = 'rs'
-password = 'rs123'
-database = 'rsdb'
+# DB 连接仅遗留 __main__ CLI 使用；一律环境变量注入，无默认口令（fail-fast）
 
 from PIL import Image
 import os
@@ -63,13 +59,25 @@ import pymysql
 import datetime
 
 
+def _legacy_db_connect():
+    import os as _os
+    import pymysql
+
+    missing = [k for k in ("MYSQL_HOST", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_NAME") if not _os.environ.get(k)]
+    if missing:
+        raise RuntimeError("遗留 DB 连接需要环境变量: " + ", ".join(missing))
+    return pymysql.connect(
+        host=_os.environ["MYSQL_HOST"],
+        port=int(_os.environ.get("MYSQL_PORT", "3306")),
+        user=_os.environ["MYSQL_USER"],
+        password=_os.environ["MYSQL_PASSWORD"],
+        database=_os.environ["MYSQL_NAME"],
+        cursorclass=pymysql.cursors.DictCursor,
+    )
+
+
 def datatoRSdb(Begin_Time, End_Time, Use_Time, Work_Status, InputFileNames, Log_File_Name):
-    dbConn = pymysql.connect(host=hostname,
-                             port=portcode,
-                             user=username,
-                             password=password,
-                             database=database,
-                             cursorclass=pymysql.cursors.DictCursor)
+    dbConn = _legacy_db_connect()
     cursor = dbConn.cursor()
     InputFileNames = os.path.basename(InputFileNames)
     current_time = int(datetime.datetime.today().timestamp())

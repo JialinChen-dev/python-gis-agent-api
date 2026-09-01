@@ -799,6 +799,13 @@ class LeadAgent(BaseAgent):
         ):
             convo.status = Conversation.Status.PLANNING
             convo.save(update_fields=["status", "updated_at"])
+            # 方案一：计划卡第一步即返回 llm_param 提取的模块与参数（不阻断计划生成）。
+            # **先提取确定 plan_module**，steps/workflow/plan 全部基于同一 module 生成
+            #（防「steps 按旧模块生成、workflow 按 plan_module 裁剪」的不一致）。
+            extracted = self._plan_param_extract(
+                message, module, prev_module, prev_params, convo.id, tif_path, cancel_check,
+            )
+            plan_module = extracted.get("module") or module
             # F2：decision 未给出委派 steps 时（模型判定无可委派子 agent），仍给
             # 兜底通用编排计划待确认——run_main_loop 在有 TIF 时恒委派 planner+vlm_vector。
             # steps 为空数组表示「确认后按通用编排执行」（前端按钮提示「确认执行」）。
@@ -806,22 +813,21 @@ class LeadAgent(BaseAgent):
             if not steps:
                 # 兜底委派按模块 profile：全幅无参照模块（est_ph 等）→ 空 steps（Lead 直属 execute）
                 from ..llm_param.schemas import module_workflow_profile as _profile
-                _d = _profile(module).get("delegates") or []
+                _d = _profile(plan_module).get("delegates") or []
                 steps = []
                 for _a in _d:
                     if _a == "planner":
                         steps.append({"agent": "planner", "task": "影像参数规划"})
                     elif _a == "vlm_vector":
                         steps.append({"agent": "vlm_vector", "task": "参照矢量面精修"})
-            plan = decision.get("plan") or (
-                "完整工作流：解析参数 → 影像参数规划(planner) → 参照矢量面精修(vlm_vector)"
-                " → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告"
-            )
-            # 方案一：计划卡第一步即返回 llm_param 提取的模块与参数（不阻断计划生成）
-            extracted = self._plan_param_extract(
-                message, module, prev_module, prev_params, convo.id, tif_path, cancel_check,
-            )
-            plan_module = extracted.get("module") or module
+            plan = decision.get("plan")
+            if not plan:
+                # 兜底文案与 steps/workflow 一致：无 delegates 的模块不再宣称「参数规划/矢量精修」
+                if steps:
+                    plan = ("完整工作流：" + " → ".join(s.get("task") or s.get("agent") for s in steps)
+                            + " → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告")
+                else:
+                    plan = "完整工作流：解析参数 → 执行算法任务（产出结果）→ 自动审核与反馈 → 可生成报告"
             data = {
                 "mode": "plan",
                 "plan": plan,
@@ -860,6 +866,43 @@ class LeadAgent(BaseAgent):
                 f"[参数审核 L1] {a.get('reason')}" for a in gate["audit"]
                 if a.get("stage", "").startswith("L1") and not a.get("ok")
             )
+
+        # 门控未通过（§12.5「不通过不执行」）：绝不把无效参数带进执行链，
+        # 把缺失/错误回给用户，等待补参后重新发起。
+        if not gate.get("resolved", True):
+            # 合并提取阶段与门控的错误（保留提取阶段的 _message 提示）
+            errs = dict(extracted.get("errors") or {})
+            for k, v in (gate.get("errors") or {}).items():
+                errs[k] = v
+            missing = list(dict.fromkeys(
+                list(extracted.get("missing_fields") or []) + list(gate.get("missing_fields") or [])
+            ))
+            err_desc = "；".join(f"{k}: {', '.join(map(str, v))}" for k, v in errs.items()) if isinstance(errs, dict) else str(errs)
+            if missing:
+                err_desc = (err_desc + "；" if err_desc else "") + "缺少必填参数: " + ", ".join(missing)
+            reply = (
+                f"参数未通过执行前审核门（模块：{module or '未识别'}），本次未执行算法。"
+                + (f"问题：{err_desc}。" if err_desc else "")
+                + "请补充或修正参数后重新提交。"
+            )
+            data = {
+                "mode": "parse",
+                "module": module,
+                "params": params,
+                "confidence": extracted.get("confidence"),
+                "missing_fields": missing,
+                "errors": errs,
+                "region": extracted.get("region"),
+                "agent_trace": [],
+                "loop_history": [],
+                "converge": {"precise": False, "reason": "参数审核门未通过，未执行"},
+                "degradations": [],
+                "lead_direct": [],
+                "reply": reply,
+            }
+            convo.status = Conversation.Status.DONE
+            convo.save(update_fields=["status", "updated_at"])
+            return data, reply
 
         orchestrate_ctx = {
             "conversation_id": convo.id,

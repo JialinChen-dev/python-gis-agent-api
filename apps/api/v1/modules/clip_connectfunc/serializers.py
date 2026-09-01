@@ -10,8 +10,18 @@ class ClipConnectfuncProcessSerializer(BaseProcessSerializer):
     )
     callback_url = serializers.URLField(
         required=False,
-        help_text="任务完成后的回调 URL",
+        help_text="任务完成后的回调 URL（仅允许公网 http/https 地址，拒绝内网/环回/元数据目标）",
     )
+
+    def validate_callback_url(self, value):
+        from apps.foundation.netguard import validate_public_url
+
+        if not value:
+            return value
+        try:
+            return validate_public_url(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(f"callback_url 不允许：{exc}")
 
     allowed_extensions = [".tif", ".tiff"]
     max_upload_size_mb = 2048

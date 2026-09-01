@@ -35,12 +35,20 @@ from .Four_to_three import main_mask
 # os.environ['GDAL_DATA']= '/usr/local/lib/python3.9/dist-packages/osgeo/data/proj'
 # os.environ['PROJ_LIB'] = '/usr/local/lib/python3.9/dist-packages/osgeo/data/proj'
 
-####生产数据库信息 (仅 __main__ CLI 使用)
-hostname = os.environ.get('MYSQL_HOST', 'localhost')
-portcode = int(os.environ.get('MYSQL_PORT', 3306))
-username = os.environ.get('MYSQL_USER', 'rs')
-password = os.environ.get('MYSQL_PASSWORD', 'rs123')
-database = os.environ.get('MYSQL_NAME', 'rsdb')
+####生产数据库信息（仅 __main__ CLI 使用；环境变量注入，无默认口令，缺失时 fail-fast）
+def _legacy_db_config():
+    import os as _os
+    cfg = {
+        "host": _os.environ.get('MYSQL_HOST'),
+        "port": int(_os.environ.get('MYSQL_PORT', 3306)),
+        "user": _os.environ.get('MYSQL_USER'),
+        "password": _os.environ.get('MYSQL_PASSWORD'),
+        "database": _os.environ.get('MYSQL_NAME'),
+    }
+    missing = [k for k, v in cfg.items() if k != "port" and not v]
+    if missing:
+        raise RuntimeError("遗留 DB 连接需要环境变量: " + ", ".join("MYSQL_" + m.upper() for m in missing))
+    return cfg
 
 
 def create_transformer(wgs84_srs, raster_srs):
@@ -705,12 +713,13 @@ def detect_mult(filePaths, outDir, outFileName, coord_list):
 
 def datatodb(Begin_Time, End_Time, Use_Time, Work_Status, InputFileNames, Log_File_Name):
     import pymysql
-    # 获取数据库连接
-    dbConn = pymysql.connect(host=hostname,
-                             port=portcode,
-                             user=username,
-                             password=password,
-                             database=database,
+    # 获取数据库连接（环境变量注入，无默认口令）
+    cfg = _legacy_db_config()
+    dbConn = pymysql.connect(host=cfg["host"],
+                             port=cfg["port"],
+                             user=cfg["user"],
+                             password=cfg["password"],
+                             database=cfg["database"],
                              # charset='utf8',
                              cursorclass=pymysql.cursors.DictCursor)
     # 国际时间

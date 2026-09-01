@@ -258,6 +258,11 @@ class StreamViewSet(viewsets.ViewSet):
                     outbox.put(("error", {"message": f"执行循环异常：{exc}"}))
                 finally:
                     close_old_connections()
+                    # 临时目录清理放 worker 侧 finally：客户端断开（GeneratorExit）时
+                    # worker 可能仍在消费这些 TIF（VLM/planner/任务复制），由 worker
+                    # 真正退出后再删，杜绝「stream/<uuid> 影像被提前删除」。
+                    if tmp_dir:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
 
             worker = threading.Thread(target=run_execution, daemon=True)
             worker.start()
@@ -270,9 +275,8 @@ class StreamViewSet(viewsets.ViewSet):
                         continue
                     yield _sse(event_name, payload)
             finally:
+                # 只等待、不删目录：worker 未结束（客户端断开）时其 finally 兜底清理
                 worker.join(timeout=5)
-                if tmp_dir:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
         response = StreamingHttpResponse(
             event_stream(),

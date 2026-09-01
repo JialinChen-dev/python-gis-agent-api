@@ -67,6 +67,7 @@ Docker 全栈：`docker compose up -d --build`（含 MySQL + PostGIS + Redis + N
 - **API 无认证**（AllowAny），`DefaultRouter(trailing_slash=False)` 无尾部斜杠
 - **无 CI、无 pre-commit、无 Makefile、无 pyproject.toml**
 - **文档同步**：每次修改代码/配置后，必须把变更补充写入 `开发文档.md`，不在 CLAUDE.md/AGENTS.md 里补充
+- **产出文档同步**：若本次改动属于功能新增/架构/算法/性能优化/技术选型类产出，还须在 `docs/项目构建产出总结.md` 对应章节追加产出记录（做了什么 + 技术方案 + 可量化收益），供简历/实习经验摘取。两者独立定位，并行维护
 
 ## LLM 配置（详见 `开发文档.md`）
 
@@ -74,3 +75,11 @@ Docker 全栈：`docker compose up -d --build`（含 MySQL + PostGIS + Redis + N
 - VLM 精修：`VECTOR_REFINE_MAX_STEPS=5`、`VECTOR_REFINE_MAX_RENDER_SIDE=1024`
 - 审核：`REVIEW_TASK_HOOK=True`（生产自动触发），测试默认 False
 - 报告：`REPORT_TASK_HOOK=True`（任务终态自动生成报告）
+- Lead `http_request` SSRF 防线：仅公网目标恒生效（`foundation/netguard.py`）；`LEAD_HTTP_ALLOWED_HOSTS`（域名白名单，空=任意公网）、`LEAD_HTTP_ALLOW_WRITE`（false，写方法默认禁用）
+
+## 关键安全约束（/apps 审查修复，详见 `开发文档.md`「安全加固与代码审查修复」）
+
+- 任务创建**唯一入口** `create_task_and_enqueue`（含 attachments 附属文件通道）；模块 views 不覆盖 `process()`
+- 对外 URL（callback_url / http_request）一律过 `foundation/netguard.validate_public_url`（仅公网）
+- water_auto `huang_*_tif` 掩膜路径仅允许 MEDIA_ROOT 内 .tif/.tiff，禁 `/vsi*`
+- `param_gate().resolved=False` 时 `_parse` 必须阻断执行链；review `verdict=None` 一律转用户，不静默通过

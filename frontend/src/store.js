@@ -1123,6 +1123,15 @@ export function startPolling() {
     // 刷新恢复落点：所有轮询到达的任务（含表单提交/重跑子任务）都记 {module, task_id}——
     // SSE 事件只在对话执行时 fires，表单提交路径此前无落点，刷新后报告/下载入口全丢
     saveLastTask(store.task?.module, t.task_id)
+    // 本地任务历史统一在终态记账（按 task_id 去重）：此前只有表单提交路径 saveHistory，
+    // 对话工作流产生的任务从不进历史，刷新后无从恢复（用户反馈）
+    if (t.task_id && !store.history.some((h) => h.task_id === t.task_id)) {
+      saveHistory([
+        { module: t.module || store.task?.module, task_id: t.task_id, created_at: new Date().toLocaleString() },
+        ...store.history,
+      ])
+      store.history = loadHistory()
+    }
     // pending_review 为终态且结果已产出：结果卡按「完成（待人工复核）」展示，不显失败红态
     store.nodeStatus.result = ['success', 'reviewed', 'pending_review'].includes(t.status) ? 'done' : 'failed'
     store.nodeStatus.algorithm = 'done'

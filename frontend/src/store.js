@@ -1064,6 +1064,7 @@ export async function submit() {
   try {
     const res = await submitTask(module, direct, params, store.extraFiles, refs)
     store.task = { module, ...res }
+    saveLastTask(module, res.task_id)
     saveHistory([
       { module, task_id: res.task_id, created_at: new Date().toLocaleString() },
       ...store.history,
@@ -1119,6 +1120,9 @@ export function startPolling() {
   }
   const settle = (t) => {
     stopPolling()
+    // 刷新恢复落点：所有轮询到达的任务（含表单提交/重跑子任务）都记 {module, task_id}——
+    // SSE 事件只在对话执行时 fires，表单提交路径此前无落点，刷新后报告/下载入口全丢
+    saveLastTask(store.task?.module, t.task_id)
     // pending_review 为终态且结果已产出：结果卡按「完成（待人工复核）」展示，不显失败红态
     store.nodeStatus.result = ['success', 'reviewed', 'pending_review'].includes(t.status) ? 'done' : 'failed'
     store.nodeStatus.algorithm = 'done'
@@ -1240,6 +1244,7 @@ export async function restoreTask(item) {
   try {
     const t = await fetchTask(item.module, item.task_id)
     store.task = { module: item.module, ...t }
+    saveLastTask(item.module, item.task_id)
     // 历史还原时同步回填报告落点：保证「查看完整报告」按钮/弹窗对已生成报告的历史任务可点
     store.report = t.result_data?.report || null
     store.nodeStatus.result = t.status === 'success' ? 'done' : t.status === 'failed' ? 'failed' : 'running'

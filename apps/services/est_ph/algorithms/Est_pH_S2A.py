@@ -28,14 +28,9 @@ import copy
 
 # DB 连接仅遗留 __main__ CLI 使用；一律环境变量注入，无默认口令（fail-fast）
 
-from PIL import Image
-import os
-
 
 def tif_to_png(input_path, output_path):
     try:
-        from PIL import Image
-        import numpy as np
         ds = gdal.Open(input_path)
         if ds is None:
             print(f"无法打开: {input_path}")
@@ -659,7 +654,7 @@ def runtask(data):
     imglist = img_in_tifs.split("|")
     templist = data[4]
     today = datetime.datetime.today()
-    result_dir = data[2] + fr"/{today.year}_{today.month}_{today.day}_{today.hour}_{today.minute}_{today.second}"
+    result_dir = data[2]
     os.makedirs(result_dir, exist_ok=True)
     print("输入影像框{inpulist}")
     for file in imglist:
@@ -691,7 +686,7 @@ def runtask(data):
             print(f"报错原因{e} \n"
                   f"ClipBBOX为空，不做剪裁")
     time_Str = datetime.datetime.today().strftime("%Y-%m-%d_%H_%M_%S")
-    main_dir = os.path.join(docker_path, time_Str)
+    main_dir = os.path.join(data[2], f"temp_{time_Str}")
     ndvi_sv_dir = fr"{main_dir}/NDVI_files"
     os.makedirs(ndvi_sv_dir, exist_ok=True)
     ndvi_batch_cal(imglist, ndvi_sv_dir)

@@ -1159,12 +1159,16 @@ export function startPolling() {
   store.pollTimer = setInterval(tick, config.POLL_INTERVAL)
 }
 
-// 报告就绪的统一反馈：聊天消息 + reportReadyTick 触发对话节点内联面板自动展开。
+// 报告就绪的统一反馈：直接在对话窗口推一条 AI 消息（内容含「已生成报告」）——
+// AiChatNode 的 isReportMessage 会识别该气泡并就地挂「查看完整报告 / 下载报告」按钮，
+// 用户在对话窗口内一步拿到下载入口，不必绕结果节点/执行卡；reportReadyTick 同时
+// 触发执行卡内联面板展开（双通道可见）。
 function _notifyReportReady() {
   if (!store.report) return
+  const summary = store.report.summary || ''
   store.messages.push({
-    role: 'system',
-    content: '📄 AI 报告已生成，可点击「查看报告 / 下载报告 / 查看完整报告」',
+    role: 'ai',
+    content: summary ? `📄 已生成报告：${summary}` : '📄 已生成报告，可点击下方按钮查看/下载',
   })
   store.reportReadyTick += 1
 }
@@ -1202,6 +1206,11 @@ async function _autoGenerateReport(taskId) {
     const report = res?.result_data?.report
     if (report && !report.degraded) {
       store.report = report
+      // 合并响应里最新的 result_files（含后端刚落盘的 .docx 下载 URL）——
+      // 轮询 tick 落后的 result_files 缺 docx 键时，「下载报告」会误走 Markdown 回退
+      if (res?.result_files && Object.keys(res.result_files).length) {
+        store.task = { ...(store.task || {}), task_id: taskId, result_files: res.result_files }
+      }
       _notifyReportReady()
     } else {
       ElMessage.error(report?.reason || '报告生成失败（后端未返回报告）')

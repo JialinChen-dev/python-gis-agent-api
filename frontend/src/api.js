@@ -85,6 +85,52 @@ export function generateReport(taskId) {
   })
 }
 
+// 报告 Word(.docx) 下载：后端报告生成时已把 .docx 路径写入 result_files（复用
+// /tasks/<id>/download 端点自动产出的下载 URL）。找到 .docx 键并打开；无则返回 false
+//（Word 未生成，调用方提示或回退 markdown）。
+export function downloadReportFile(task) {
+  const docxKey = Object.keys(task?.result_files || {}).find((k) => String(k).toLowerCase().endsWith('.docx'))
+  if (docxKey && task.result_files[docxKey]) {
+    window.open(task.result_files[docxKey], '_blank')
+    return true
+  }
+  return false
+}
+
+// 报告 Word 未落盘时的兜底：纯前端把四段式 result_data.report 序列化成 Markdown 导出
+// （后端 python-docx 缺失 / 报告降级时保证下载入口始终可用，与 downloadReportFile 配对）。
+// 三处下载入口（ResultNode/ReportDialog/AiChatNode）共用，避免各持一份实现。
+export function downloadReportMarkdown(task, report) {
+  const lines = []
+  const push = (s) => { if (s) lines.push(String(s).trim()) }
+  push(`# ${task?.module || ''} 任务报告 #${task?.task_id}`)
+  push('')
+  if (task?.status) push(`> 任务状态：${task.status}`)
+  if (report?.generated_at) push(`> 生成时间：${report.generated_at}`)
+  push('')
+  push('## 结论'); push(report?.summary || ''); push('')
+  if (report?.spatial_desc) { push('## 空间分布'); push(report.spatial_desc); push('') }
+  if (report?.confidence) { push('## 置信度'); push(report.confidence); push('') }
+  ;(report?.sections || []).forEach((s) => {
+    if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') }
+  })
+  if ((report?.appendix || []).length) {
+    push('## 附表')
+    report.appendix.forEach((a) => {
+      if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') }
+    })
+  }
+  const name = `${task?.module || 'task'}-task-${task?.task_id}-report.md`
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = name
+  document.body.appendChild(a); a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  ElMessage.success('报告已下载')
+}
+
 // 参照候选字典：GET /api/v1/llm/ref_candidates?module=leg_ena（module 可选，空则全量）
 // 返回数据库参照库实际存在的省份/区域候选 {provinces, names, pairs}，供表单下拉级联
 export function fetchRefCandidates(module) {

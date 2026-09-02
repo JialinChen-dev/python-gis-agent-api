@@ -1,7 +1,8 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { store, closeReportDialog } from '../../store'
+import { downloadReportFile, downloadReportMarkdown } from '../../api'
 
 // 大报告弹窗（plan §13 交付展示）：单栏、舒适宽度（不占全屏）、底部可下载。
 // 由内联面板的醒目「查看完整报告」按钮打开（Q2=C：报告就绪只自动展开内联，不抢焦）。
@@ -14,36 +15,14 @@ const task = computed(() => store.task)
 const reportSections = computed(() => (report.value?.sections || []).filter((s) => s?.heading))
 const reportAppendix = computed(() => (report.value?.appendix || []).filter((s) => s?.title))
 
-const statusText = computed(() => task.value?.status || '')
-
-// 下载报告（Markdown 导出，纯前端）：与 ResultNode/AiChatNode 同源，保证弹窗内下载一致
+// 下载报告：优先下载后端落盘的 Word(.docx)；Word 未生成（后端降级）时回退纯前端
+// Markdown 导出（共享 helper），保证弹窗内下载入口始终可用（与 ResultNode/AiChatNode 同源）。
 function onDownloadReport() {
   const r = report.value
   if (!r) { ElMessage.info('暂无报告可下载'); return }
-  const lines = []
-  const push = (t) => { if (t) lines.push(String(t).trim()) }
-  push(`# ${task.value?.module || ''} 任务报告 #${task.value?.task_id}`)
-  push('')
-  if (statusText.value) push(`> 任务状态：${statusText.value}`)
-  if (r.generated_at) push(`> 生成时间：${r.generated_at}`)
-  push('')
-  push('## 结论'); push(r.summary || ''); push('')
-  if (r.spatial_desc) { push('## 空间分布'); push(r.spatial_desc); push('') }
-  if (r.confidence) { push('## 置信度'); push(r.confidence); push('') }
-  ;(r.sections || []).forEach((s) => { if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') } })
-  if ((r.appendix || []).length) {
-    push('## 附表')
-    r.appendix.forEach((a) => { if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') } })
-  }
-  const name = `${task.value?.module || 'task'}-task-${task.value?.task_id}-report.md`
-  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url; a.download = name
-  document.body.appendChild(a); a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  ElMessage.success('报告已下载')
+  if (downloadReportFile(task.value)) return
+  ElMessage.warning('报告 Word 尚未生成，已回退 Markdown 导出')
+  downloadReportMarkdown(task.value, report.value)
 }
 </script>
 

@@ -30,6 +30,8 @@ opencv-python-headless
 Pillow==10.4.0
 pandas==2.2.2
 openpyxl==3.1.5
+# Word 报告落盘导出
+python-docx==1.2.0
 
 # === HTTP ===
 requests==2.32.3

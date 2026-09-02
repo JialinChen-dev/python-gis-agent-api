@@ -10,7 +10,7 @@ import {
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
   openReportDialog,
 } from '../../store'
-import { parseParams, cancelParse, generateReport, submitTaskReview, fetchReviewEvidence } from '../../api'
+import { parseParams, cancelParse, generateReport, submitTaskReview, fetchReviewEvidence, downloadReportFile, downloadReportMarkdown } from '../../api'
 import { getModule, requiredFilesFor } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
@@ -471,41 +471,14 @@ async function submitReview() {
 }
 
 function onDownloadReportInline() {
-  const r = store.report
-  if (!r || !store.task) {
+  if (!store.report || !store.task) {
     ElMessage.info('暂无报告可下载')
     return
   }
-  const lines = []
-  const push = (t) => { if (t) lines.push(String(t).trim()) }
-  push(`# ${store.task.module || ''} 任务报告 #${store.task.task_id}`)
-  push('')
-  push(`> 任务状态：${store.task.status}`)
-  if (r.generated_at) push(`> 生成时间：${r.generated_at}`)
-  push('')
-  push('## 结论')
-  push(r.summary || '')
-  push('')
-  if (r.spatial_desc) { push('## 空间分布'); push(r.spatial_desc); push('') }
-  if (r.confidence) { push('## 置信度'); push(r.confidence); push('') }
-  ;(r.sections || []).forEach((s) => {
-    if (s?.heading) { push(`## ${s.heading}`); push(s.content || ''); push('') }
-  })
-  if ((r.appendix || []).length) {
-    push('## 附表')
-    r.appendix.forEach((a) => {
-      if (a?.title) { push(`### ${a.title}`); push(a.content || ''); push('') }
-    })
-  }
-  const name = `${store.task.module}-task-${store.task.task_id}-report.md`
-  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url; a.download = name
-  document.body.appendChild(a); a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  ElMessage.success('报告已下载')
+  // 优先下载后端落盘的 Word(.docx)；未生成（后端降级）回退纯前端 Markdown（共享 helper）
+  if (downloadReportFile(store.task)) return
+  ElMessage.warning('报告 Word 尚未生成，已回退 Markdown 导出')
+  downloadReportMarkdown(store.task, store.report)
 }
 
 function onAskQuestionInline() {

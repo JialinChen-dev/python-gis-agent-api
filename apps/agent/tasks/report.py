@@ -17,6 +17,7 @@ from django.db.models.signals import post_save, pre_save
 
 from apps.agent.agents import get_agent
 from apps.foundation.models import TaskResult
+from apps.foundation.report_export import render_report_docx
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,36 @@ def run_task_report_impl(task_id, *, task_brief=None):
             "reason": f"报告生成失败：{exc}",
             "existing_report": (task.result_data or {}).get("report"),
         }
+    # 仅真报告落盘：降级 dict（agent.run 失败 / 异常路径返回的 {degraded, reason}）
+    # 绝不写 Word——否则会用近空白 docx 覆盖此前正常生成的报告（§13 红线：保留已有报告）
+    if report and not report.get("degraded"):
+        _persist_report_docx(task, report)
     return task, report
+
+
+def _persist_report_docx(task, report):
+    """报告 JSON 落库后同步渲染 Word(.docx) 写入 result_files（§13 交付扩展）。
+
+    - REPORT_DOCX_ENABLED 守卫；缺 python-docx / 渲染 / 写盘失败一律降级跳过
+      （报告 JSON 已在库，前端回退 markdown 下载），绝不抛、不改任务状态；
+    - 重生成/重跑覆盖写同名 fname，result_files 幂等；
+    - 仅改 result_files，status 不变 → 不会误触发 _maybe_dispatch_report。
+    """
+    try:
+        if not getattr(settings, "REPORT_DOCX_ENABLED", True):
+            return
+        task.refresh_from_db()  # agent 内部已 save result_data["report"]
+        fname = f"{task.module}_report_{task.id}.docx"
+        out = task.get_result_path(fname)
+        if not render_report_docx(report, task, out):
+            return
+        result_files = dict(task.result_files or {})
+        result_files[fname] = str(out)
+        task.result_files = result_files
+        task.save(update_fields=["result_files"])
+        logger.info("Word 报告已落盘：%s", out)
+    except Exception:  # noqa: BLE001 —— 熔断：绝不阻断报告主链路
+        logger.warning("Word 报告落盘失败（忽略，task %s）", task.id, exc_info=True)
 
 
 @shared_task(name="apps.agent.tasks.report.run_task_report", max_retries=2)

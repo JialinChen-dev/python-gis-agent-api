@@ -396,6 +396,9 @@ REPORT_VLM_ENABLED = os.environ.get("REPORT_VLM_ENABLED", "true").lower() in ("1
 REPORT_MAX_TOKENS = int(os.environ.get("REPORT_MAX_TOKENS", "2048"))
 # report_qa 交互问答回复 token 预算
 REPORT_QA_MAX_TOKENS = int(os.environ.get("REPORT_QA_MAX_TOKENS", "2048"))
+# 报告同步渲染 Word(.docx) 落盘并写入 result_files（§13 交付扩展）；
+# 缺 python-docx/渲染失败一律降级跳过，报告 JSON 不受影响
+REPORT_DOCX_ENABLED = os.environ.get("REPORT_DOCX_ENABLED", "true").lower() in ("1", "true", "yes")
 
 # water_auto settings
 WATER_AUTO_WATERBODY_PATH = os.environ.get(

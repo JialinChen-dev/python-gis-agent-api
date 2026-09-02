@@ -479,6 +479,15 @@ export function handleStreamEvent(ev) {
                   : (ev.status === 'degraded' || ev.status === 'cancelled' ? 'failed' : st.state)
           }
         }
+        // 工作流/委派路径建任务（无 lead_exec 事件）：trace 带 task_id 时落 store.task——
+        // 否则 done 后不启动轮询，审核/报告全在后台静默完成，前端报告/下载入口恒空（519 根因）
+        if (ev.task_id) {
+          const module = ev.module || store.task?.module || store.moduleKey
+          if (!store.task?.task_id || store.task.task_id !== ev.task_id) {
+            store.task = { ...(store.task || {}), task_id: ev.task_id, module, status: store.task?.status || 'pending' }
+            saveLastTask(module, ev.task_id)
+          }
+        }
       }
       break
     case 'agent_rerun':
@@ -580,6 +589,12 @@ export function handleStreamEvent(ev) {
         ev.agent_trace.forEach((t) => {
           const st = store.execStepStates[t.index]
           if (st) st.trace = { ...(st.trace || {}), ...t }
+          // 恢复场景 live agent_trace 可能漏收：终态 trace 里捞任务号（同 agent_trace 分支）
+          if (t.task_id && (!store.task?.task_id || store.task.task_id !== t.task_id)) {
+            const module = t.module || store.task?.module || store.moduleKey
+            store.task = { ...(store.task || {}), task_id: t.task_id, module, status: store.task?.status || 'pending' }
+            saveLastTask(module, t.task_id)
+          }
         })
         // 结果接入缩略图：取 vlm_vector 最终勾画面 refined_polygons（最后一次非空）落 store
         const refined = ev.agent_trace

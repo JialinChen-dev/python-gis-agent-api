@@ -1314,14 +1314,20 @@ _TRACE_SKIP_KEYS = frozenset({"refine_vector", "orig_render", "refined_render", 
 
 
 def _trace_result_payload(result):
-    """trace/SSE 追加展示载荷：llm_param 的 module/params、planner 的 plan_params。
+    """trace/SSE 追加展示载荷：llm_param 的 module/params、planner 的 plan_params、
+    execute/review/report 节点的 task_id。
 
     使前端执行卡概览与 llm_param 步骤详情能显示具体参数（此前 trace 只有摘要，
     参数提取结果的 module/params 不随 agent_trace 下发 → 前端一直拿不到参数）。
+    **task_id 必随 trace 下发**：工作流模式无 lead_exec 事件，前端只能从 agent_trace
+    捞任务号落 store.task——缺此键 done 后不启动轮询，审核/报告全在后台静默完成，
+    前端报告/下载入口恒空（519 反馈根因）。
     """
     if not isinstance(result, dict):
         return {}
     out = {}
+    if result.get("task_id"):
+        out["task_id"] = result["task_id"]
     if result.get("module"):
         out["module"] = result["module"]
     if isinstance(result.get("params"), dict):

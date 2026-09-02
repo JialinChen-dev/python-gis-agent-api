@@ -1,4 +1,4 @@
-import { reactive, computed } from 'vue'
+﻿import { reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   submitTask, fetchTask,
@@ -196,7 +196,6 @@ export const store = reactive({
   polling: false,
   // 大报告弹窗（ReportDialog.vue）：显隐 + 报告就绪内联自动展开信号（AiChatNode watch 消费）
   reportDialogVisible: false,
-  reportReadyTick: 0,
   history: loadHistory(),
 
   // ---- AI 对话（头节点）----
@@ -573,7 +572,8 @@ export function handleStreamEvent(ev) {
           saveLastTask(store.task.module, ev.task_id)
           store.nodeStatus.result = 'done'
           store.nodeStatus.report = 'done'
-          store.reportReadyTick += 1  // 通知内联报告面板自动展开（Q2=C：仅展开不抢弹窗）
+          // 报告展示统一收敛到「结果输出」面板：不再向对话窗口推按钮气泡/展开内联面板
+          _notifyReportReady()
         }
       }
       break
@@ -1174,18 +1174,13 @@ export function startPolling() {
   store.pollTimer = setInterval(tick, config.POLL_INTERVAL)
 }
 
-// 报告就绪的统一反馈：直接在对话窗口推一条 AI 消息（内容含「已生成报告」）——
-// AiChatNode 的 isReportMessage 会识别该气泡并就地挂「查看完整报告 / 下载报告」按钮，
-// 用户在对话窗口内一步拿到下载入口，不必绕结果节点/执行卡；reportReadyTick 同时
-// 触发执行卡内联面板展开（双通道可见）。
+// 报告就绪的统一反馈：对话窗口只推一条轻提示（不带按钮/预览），报告查看/下载/追问
+// 统一收敛到「结果输出」面板（用户决策：报告入口单点化，避免对话窗口与结果面板双入口漂移）。
 function _notifyReportReady() {
-  if (!store.report) return
-  const summary = store.report.summary || ''
   store.messages.push({
-    role: 'ai',
-    content: summary ? `📄 已生成报告：${summary}` : '📄 已生成报告，可点击下方按钮查看/下载',
+    role: 'system',
+    content: '📄 报告已生成，请到「结果输出」面板查看 / 下载',
   })
-  store.reportReadyTick += 1
 }
 
 export function stopPolling() {
@@ -1308,7 +1303,6 @@ export function resetWorkflow() {
   store.task = null
   store.report = null
   store.reportDialogVisible = false
-  store.reportReadyTick = 0
   store.vectorRefinement = null
   store.bboxCheck = null
   store.refineVector = null

@@ -8,9 +8,8 @@ import {
   stopExecution, startWorkflowExecution, cancelPlan, refreshTask,
   ensureConversation, loadConversations, loadConversation,
   startNewConversation, manualSummarize, removeConversation, restoreConversation,
-  openReportDialog,
 } from '../../store'
-import { parseParams, cancelParse, generateReport, submitTaskReview, fetchReviewEvidence, downloadReportFile, downloadReportMarkdown } from '../../api'
+import { parseParams, cancelParse, submitTaskReview, fetchReviewEvidence } from '../../api'
 import { getModule, requiredFilesFor } from '../../modules'
 import { mockReply } from '../../mock/chat'
 
@@ -204,12 +203,6 @@ watch(
   }
 )
 
-// ---- 报告就绪自动展开内联面板（Q2=C：report_ready 事件到来，仅在对话节点展开不抢大弹窗）----
-watch(
-  () => store.reportReadyTick,
-  () => { if (store.reportReadyTick && store.report) showReportPanel.value = true }
-)
-
 // ---- 对话记忆（长期记忆：恢复/历史/摘要）----
 onMounted(() => {
   restoreConversation()
@@ -374,38 +367,6 @@ async function onApproveWorkflow() {
   loadConversations() // 刷新历史会话列表的条数
 }
 
-// 执行出结果后，一键生成 AI 报告（四段式）：写入任务 result_data.report 并回显摘要
-const reportGenerating = ref(false)
-const showReportPanel = ref(false)
-const reportQuestionInput = ref('')
-
-// 识别 chat 中的「报告已生成」提示消息（后端推送 ai 消息）：气泡下挂查看/下载报告入口
-const isReportMessage = (m) =>
-  m && m.role === 'ai' && typeof m.content === 'string' && m.content.includes('已生成报告')
-
-async function onGenerateReport() {
-  const tid = store.task?.task_id
-  if (!tid || reportGenerating.value) return
-  reportGenerating.value = true
-  try {
-    const task = await generateReport(tid)
-    await refreshTask()
-    const report = task?.result_data?.report
-    store.report = report || null
-    if (report?.summary) {
-      store.messages.push({ role: 'ai', content: `📄 已生成报告：${report.summary}` })
-    } else {
-      store.messages.push({ role: 'ai', content: '📄 已生成报告，可在「结果」节点查看完整内容' })
-    }
-    scrollBottom()
-    ElMessage.success('报告已生成')
-  } catch (e) {
-    ElMessage.error(e.message || '生成报告失败')
-  } finally {
-    reportGenerating.value = false
-  }
-}
-
 // ---- 人工复核（对话模式补齐，plan §10.9/UX7）：任务停在 pending_review（转人工待定夺）时，
 // ---- 对话结果卡同样提供「人工复核」入口 —— 工作流结果节点已有，对话节点此前缺失（v4 修复）。
 const reviewDialog = ref(false)
@@ -469,25 +430,6 @@ async function submitReview() {
     reviewBusy.value = false
   }
 }
-
-function onDownloadReportInline() {
-  if (!store.report || !store.task) {
-    ElMessage.info('暂无报告可下载')
-    return
-  }
-  // 优先下载后端落盘的 Word(.docx)；未生成（后端降级）回退纯前端 Markdown（共享 helper）
-  if (downloadReportFile(store.task)) return
-  ElMessage.warning('报告 Word 尚未生成，已回退 Markdown 导出')
-  downloadReportMarkdown(store.task, store.report)
-}
-
-function onAskQuestionInline() {
-  const text = reportQuestionInput.value.trim()
-  if (!text || !store.task) return
-  store.pendingQuestion = text
-  reportQuestionInput.value = ''
-  ElMessage.success('已跳转到 AI 对话节点提问')
-}
 </script>
 
 <template>
@@ -520,11 +462,6 @@ function onAskQuestionInline() {
     <div class="chat-list" ref="listRef">
       <div v-for="(m, i) in store.messages" :key="i" class="msg" :class="m.role">
         <div class="bubble">{{ m.content }}</div>
-        <!-- 「报告已生成」提示处直接给查看入口：气泡下挂 查看完整报告/下载报告 按钮 -->
-        <div v-if="isReportMessage(m)" class="msg-report-actions">
-          <el-button size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
-          <el-button size="small" @click="onDownloadReportInline">下载报告</el-button>
-        </div>
       </div>
       <div v-if="store.aiThinking" class="msg ai">
         <div class="bubble typing"><span></span><span></span><span></span></div>
@@ -760,19 +697,9 @@ function onAskQuestionInline() {
         </div>
         <!-- 结果反馈：执行出结果后，可生成/查看 AI 报告（四段式，可折叠面板） -->
         <div class="exec-result" v-if="store.task?.task_id && !store.executing">
-          <!-- 报告可见性兜底:普通信号链任务(pending_review 等)report 落在 task.result_data.report,
-               可能未写 store.report —— hereReport 统一两者,按钮据此显示 -->
+          <!-- 报告查看/下载统一收敛到「结果输出」面板（用户决策）：对话窗口仅保留
+               任务号提示与人工复核入口，不再展示报告按钮/内联预览 -->
           <div class="exec-result-row">
-            <el-button
-              size="small" type="primary" plain
-              :loading="reportGenerating"
-              @click="onGenerateReport"
-            >{{ store.report || store.task?.result_data?.report ? '重新生成' : '生成报告' }}</el-button>
-            <el-button v-if="store.report || store.task?.result_data?.report" size="small" @click="showReportPanel = !showReportPanel">
-              {{ showReportPanel ? '收起报告' : '查看报告' }}
-            </el-button>
-            <el-button v-if="store.report || store.task?.result_data?.report" size="small" @click="onDownloadReportInline">下载报告</el-button>
-            <el-button v-if="store.report || store.task?.result_data?.report" size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
             <!-- v4：对话模式人工复核入口——任务停在 pending_review（转人工待定夺）时，
                  结果卡提供「人工复核」按钮（工作流结果节点已有，对话节点此前缺失）。 -->
             <el-button
@@ -781,46 +708,9 @@ function onAskQuestionInline() {
               @click="openReviewDialog"
             >人工复核</el-button>
             <span class="exec-result-hint">结果任务号 {{ store.task.task_id }}</span>
+            <span class="exec-result-hint">报告与下载请见「结果输出」面板</span>
             <span v-if="store.task?.status === 'pending_review'" class="exec-result-hint review">结果待人工复核</span>
           </div>
-          <transition name="report-slide">
-            <div v-if="showReportPanel && store.report" class="report-panel-inline">
-              <div class="report-inline-header">
-                <span class="report-inline-title">AI 报告</span>
-                <span class="report-inline-time" v-if="store.report.generated_at">{{ store.report.generated_at }}</span>
-                <el-button size="small" text @click="showReportPanel = false">关闭</el-button>
-              </div>
-              <div class="report-inline-summary">{{ store.report.summary || '' }}</div>
-              <div v-if="store.report.spatial_desc" class="report-inline-block">
-                <div class="report-inline-label">空间分布</div>
-                <div class="report-inline-text">{{ store.report.spatial_desc }}</div>
-              </div>
-              <div v-if="store.report.confidence" class="report-inline-block">
-                <div class="report-inline-label">置信度</div>
-                <div class="report-inline-text">{{ store.report.confidence }}</div>
-              </div>
-              <div v-for="(s, i) in (store.report.sections || []).filter(s => s?.heading)" :key="'s'+i" class="report-inline-block">
-                <div class="report-inline-label">{{ s.heading }}</div>
-                <div class="report-inline-text">{{ s.content }}</div>
-              </div>
-              <div v-if="(store.report.appendix || []).length" class="report-inline-block">
-                <div class="report-inline-label">附表</div>
-                <div v-for="(a, i) in store.report.appendix" :key="'a'+i" class="report-inline-appendix">
-                  <div class="report-inline-app-title">{{ a.title }}</div>
-                  <pre class="report-inline-app-content">{{ a.content }}</pre>
-                </div>
-              </div>
-              <div class="report-inline-actions">
-                <el-input
-                  v-model="reportQuestionInput" size="small" class="report-inline-q-input"
-                  placeholder="追问：如「为什么北岸浓度高？」（跳转到 AI 对话）"
-                  @keyup.enter="onAskQuestionInline"
-                />
-                <el-button size="small" :disabled="!reportQuestionInput.trim()" @click="onAskQuestionInline">追问</el-button>
-                <el-button size="small" type="primary" plain @click="openReportDialog">查看完整报告</el-button>
-              </div>
-            </div>
-          </transition>
         </div>
       </div>
     </div>
@@ -946,8 +836,6 @@ function onAskQuestionInline() {
   color: var(--ink);
 }
 .msg.user .bubble { background: var(--pine); color: #f4f2ea; border: none; }
-/* 报告提示消息气泡下的操作行（查看完整报告 / 下载报告） */
-.msg-report-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .typing span {
   display: inline-block;
   width: 6px;
@@ -1242,55 +1130,4 @@ function onAskQuestionInline() {
 .review-item { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .review-item-name { color: var(--ink-2); }
 .review-input { margin-top: 4px; }
-
-/* 可折叠报告面板 */
-.report-panel-inline {
-  margin-top: 10px;
-  padding: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--pine);
-  border-radius: 8px;
-  font-size: 12px;
-}
-.report-inline-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.report-inline-title { font-weight: 600; font-size: 13px; }
-.report-inline-time { color: var(--ink-3); font-size: 11px; margin-left: auto; }
-.report-inline-summary { font-size: 13px; font-weight: 600; color: var(--ink); line-height: 1.6; }
-.report-inline-block { margin-top: 8px; }
-.report-inline-label { font-size: 12px; color: var(--ink-3); margin-bottom: 2px; }
-.report-inline-text { font-size: 13px; color: var(--ink-2); line-height: 1.7; word-break: break-word; }
-.report-inline-appendix { margin-top: 6px; }
-.report-inline-app-title { font-size: 12px; color: var(--ink-2); }
-.report-inline-app-content {
-  margin: 4px 0 0; padding: 8px 10px;
-  background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 6px;
-  font-family: var(--mono); font-size: 11px; color: var(--ink-2);
-  white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 200px;
-}
-.report-inline-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
-.report-inline-q-input { flex: 1; min-width: 0; }
-
-/* 面板展开/收起动画 */
-.report-slide-enter-active,
-.report-slide-leave-active {
-  transition: max-height .3s ease, opacity .25s ease, margin-top .25s ease;
-  overflow: hidden;
-}
-.report-slide-enter-from,
-.report-slide-leave-to {
-  max-height: 0;
-  opacity: 0;
-  margin-top: 0;
-}
-.report-slide-enter-to,
-.report-slide-leave-from {
-  max-height: 800px;
-  opacity: 1;
-}
 </style>

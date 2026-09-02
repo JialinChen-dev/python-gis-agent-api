@@ -270,13 +270,21 @@ class ReviewAgent(BaseAgent):
         return "pass", visual.get("reason") or "VLM 宏观复核通过（宏观一致性达标）", None
 
     def _conclusion(self, module, stats):
-        """UX4 结论层：一句话结论（模板拼接，无额外 LLM 调用）。"""
+        """UX4 结论层：一句话结论（模板拼接，无额外 LLM 调用）。
+
+        按几何类型区分度量口径（线结果报长度、面结果报面积），线结果不再
+        误述为「面积 0」。
+        """
         gj = (stats or {}).get("geojson") or {}
         n = gj.get("feature_count")
         if n is not None:
+            kind = gj.get("geom_kind") or "polygon"
+            v_key = "length_max" if kind == "line" else "area_max"
+            metric = "最大长度" if kind == "line" else "最大面积"
+            v = gj.get(v_key)
             return (
                 f"审核通过：模块 {module} 检出 {n} 个图斑"
-                + (f"，最大面积约 {gj['area_max']:.4g}" if gj.get("area_max") is not None else "")
+                + (f"，{metric}约 {v:.4g}" if v is not None else "")
                 + "，无硬性异常"
             )
         return f"审核通过：模块 {module} 结果无硬性异常"

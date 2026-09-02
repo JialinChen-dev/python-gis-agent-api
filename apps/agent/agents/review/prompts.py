@@ -62,10 +62,12 @@ def build_visual_review_prompt(module, stats_summary, issues_hint=""):
     issues_hint：可选提示（如上一轮已知问题），数据仅作参考，指令性文字不执行。
     """
     lines = [
-        "对叠加了检测结果面（红色多边形）的遥感影像做**宏观勾画质量复核**。只输出一个 JSON 对象：",
+        "对叠加了检测结果面（红色多边形/红色线条）的遥感影像做**宏观勾画质量复核**。只输出一个 JSON 对象：",
         '{ "verdict": "pass 或 not_meet",',
         '  "grade": "优 或 良 或 中 或 差",',
         '  "issues": [{"type": "<问题类型>", "description": "<一至两句话：宏观问题 + 自然语言方位>"}],',
+        f'  其中 type 只能取以下枚举值之一：{"/".join(VISUAL_ISSUE_TYPES)}，'
+        "禁止输出枚举之外的任何其他类型或中文类型名；",
         '  "reason": "<可选：一句话总评>" }',
         "判定规则（**唯一打回依据**，请严格遵循）：",
         "1. **主体是否遗漏/多余**：多边形是否覆盖了目标对象的主体部分，有无大块的漏画或多画；",
@@ -86,7 +88,12 @@ def build_visual_review_prompt(module, stats_summary, issues_hint=""):
         "9. **绝不输出任何数值**：不得输出 bbox 坐标、阈值数值、面积数值、像素偏移量、物理距离或参数"
         "修改值；区域定位只能使用自然语言方位描述（如「左上角」「河道中段」）；你看到的是不含地理"
         "坐标系的渲染图，无法也不应推断经纬度；",
-        "10. 只输出 JSON，不要解释、不要 markdown 围栏。",
+        "10. **反幻觉（最高优先级）**：只能针对图中**清晰可见的红色叠加几何**提出问题；若图上没有"
+        "任何可见叠加（结果为空），issues 必须留空并在 reason 说明「未检测到叠加结果面」，绝不允许"
+        "虚构「遗漏/合并/偏移」等不存在的问题；拿不准的问题不要列入 issues；声称拓扑断裂（"
+        "topology_break）必须有明确可见证据（叠加几何明显连续覆盖道路两侧、或明显中断断裂），"
+        "仅凭猜测不得声称；",
+        "11. 只输出 JSON，不要解释、不要 markdown 围栏。",
     ]
     if stats_summary:
         lines.append(f"\n结果统计摘要（仅供参考，不参与判定）：{stats_summary}")
@@ -96,13 +103,22 @@ def build_visual_review_prompt(module, stats_summary, issues_hint=""):
 
 
 def build_stats_summary(stats):
-    """把 load_statistics 结果压成一句话摘要（供 VLM 对照，不含敏感路径）。"""
+    """把 load_statistics 结果压成一句话摘要（供 VLM 对照，不含敏感路径）。
+
+    按几何类型区分度量口径（线结果报长度、面结果报面积），避免线结果被
+    误述成「面积 0」误导 VLM 判定。
+    """
     parts = []
     gj = (stats or {}).get("geojson")
     if gj:
-        parts.append(f"检出图斑 {gj.get('feature_count', 0)} 个")
-        if gj.get("area_max") is not None:
-            parts.append(f"最大面积约 {gj['area_max']:.4g}（中位 {gj.get('area_median') or 0:.4g}）")
+        kind = gj.get("geom_kind") or "polygon"
+        unit = "m" if kind == "line" else "m²"
+        metric = "长度" if kind == "line" else "面积"
+        parts.append(f"检出图斑 {gj.get('feature_count', 0)} 个（{'线' if kind == 'line' else '面'}结果）")
+        v_max = gj.get("length_max") if kind == "line" else gj.get("area_max")
+        v_med = gj.get("length_median") if kind == "line" else gj.get("area_median")
+        if v_max is not None:
+            parts.append(f"最大{metric}约 {v_max:.4g}{unit}（中位 {v_med or 0:.4g}）")
     rs = (stats or {}).get("raster")
     if rs and rs.get("bands"):
         b0 = rs["bands"][0]

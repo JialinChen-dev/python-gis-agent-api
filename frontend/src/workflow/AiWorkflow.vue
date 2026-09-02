@@ -11,11 +11,13 @@ import LeadConfirmDialog from './nodes/LeadConfirmDialog.vue'
 import ReportDialog from './nodes/ReportDialog.vue'
 import ResultNode from './nodes/ResultNode.vue'
 import ResultViewer from './ResultViewer.vue'
-import { store, restoreUploads } from '../store'
+import { store, restoreUploads, restoreLastTask } from '../store'
 
 // 页面载入：恢复上次会话的上传文件（预览 ref 免二次上传，与对话记忆恢复互补）
+// + 恢复最近一次对话执行的任务（终态任务含报告，刷新后报告/下载入口不丢）
 onMounted(() => {
   restoreUploads()
+  restoreLastTask()
 })
 
 const workflowStatus = computed(() => {

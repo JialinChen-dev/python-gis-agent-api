@@ -14,6 +14,7 @@ const HISTORY_KEY = 'ai_workflow_history'
 const CONV_KEY = 'ai_workflow_conversation'
 const REFINE_PREF_KEY = 'bbox_refine_enabled'
 const UPLOADS_KEY = 'ai_workflow_uploads'
+const LAST_TASK_KEY = 'ai_workflow_last_task'
 
 // VLM bbox 精修开关偏好（默认开启；localStorage 持久化，'1'/'0'，缺省 true）
 function loadBboxRefinePref() {
@@ -42,6 +43,25 @@ function loadConvId() {
 function saveConvId(id) {
   if (id) localStorage.setItem(CONV_KEY, String(id))
   else localStorage.removeItem(CONV_KEY)
+}
+
+// 对话执行任务的刷新恢复落点：lead_exec/report_ready/review_done 记 {module, task_id}，
+// 页面载入时 restoreLastTask 拉任务终态（含 result_data.report）回填 store——
+// 否则对话执行的任务刷新后 store.task/report 全空，报告/下载入口彻底消失（518 反馈）。
+function saveLastTask(module, taskId) {
+  if (!module || !taskId) return
+  try {
+    localStorage.setItem(LAST_TASK_KEY, JSON.stringify({ module, task_id: taskId }))
+  } catch { /* 配额满忽略 */ }
+}
+
+function loadLastTask() {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST_TASK_KEY) || 'null')
+    return v && v.module && v.task_id ? v : null
+  } catch {
+    return null
+  }
 }
 
 // ---- 上传文件持久化（刷新恢复，走 preview 落盘 ref + file_refs 免二次上传）----
@@ -490,6 +510,7 @@ export function handleStreamEvent(ev) {
       // Lead 直属执行产出算法任务：记录 task_id 供结果反馈与生成报告使用
       if (ev.task_id) {
         store.task = { task_id: ev.task_id, module: ev.module, status: ev.status || 'pending' }
+        saveLastTask(ev.module, ev.task_id)
         // 执行循环步骤表追加「执行算法任务」一步并标记完成（计划必有结果）
         const leadStep = store.execStepStates.find((s) => s.agent === 'lead')
         if (!leadStep) {
@@ -523,7 +544,10 @@ export function handleStreamEvent(ev) {
         conclusion: ev.conclusion, source: ev.source || 'agent',
       }
       store.reviewActive = null
-      if (ev.task_id) store.task = { ...(store.task || {}), task_id: ev.task_id }
+      if (ev.task_id) {
+        store.task = { ...(store.task || {}), task_id: ev.task_id }
+        saveLastTask(store.task.module, ev.task_id)
+      }
       break
     case 'report_ready':
       // 进程内内联报告（Lead 编排自有任务）：report agent 已在执行循环内同步生成，
@@ -537,6 +561,7 @@ export function handleStreamEvent(ev) {
           store.report = ev.report
           store.task = { ...(store.task || {}), task_id: ev.task_id,
             result_data: { ...(store.task?.result_data || {}), report: ev.report } }
+          saveLastTask(store.task.module, ev.task_id)
           store.nodeStatus.result = 'done'
           store.nodeStatus.report = 'done'
           store.reportReadyTick += 1  // 通知内联报告面板自动展开（Q2=C：仅展开不抢弹窗）
@@ -1105,10 +1130,13 @@ export function startPolling() {
     // 任务终态：已有报告直接存入，没有则自动生成。
     // pending_review（转人工待定夺）同样进入报告分支 —— 人工复核需要报告作为可交付展示载体，
     // 不再「直接收尾」：后端 _reportable 已对 PENDING_REVIEW 触发报告信号链，此处兜底读/自动生成。
+    // 报告就绪必须给显式反馈（聊天消息 + 自动展开内联面板），否则用户只看到
+    // 「已创建任务 #N」步骤文本，感知不到报告已生成（518 反馈）。
     if (['success', 'reviewed', 'pending_review'].includes(t.status)) {
       const existing = t.result_data?.report
       if (existing) {
         store.report = existing
+        _notifyReportReady()
       } else {
         _autoGenerateReport(t.task_id)
       }
@@ -1116,6 +1144,16 @@ export function startPolling() {
   }
   tick()
   store.pollTimer = setInterval(tick, config.POLL_INTERVAL)
+}
+
+// 报告就绪的统一反馈：聊天消息 + reportReadyTick 触发对话节点内联面板自动展开。
+function _notifyReportReady() {
+  if (!store.report) return
+  store.messages.push({
+    role: 'system',
+    content: '📄 AI 报告已生成，可点击「查看报告 / 下载报告 / 查看完整报告」',
+  })
+  store.reportReadyTick += 1
 }
 
 export function stopPolling() {
@@ -1151,11 +1189,36 @@ async function _autoGenerateReport(taskId) {
     const report = res?.result_data?.report
     if (report && !report.degraded) {
       store.report = report
+      _notifyReportReady()
     } else {
       ElMessage.error(report?.reason || '报告生成失败（后端未返回报告）')
     }
   } catch (e) {
     ElMessage.error(e.message || '报告生成失败，请手动点击「生成报告」重试')
+  }
+}
+
+// 页面载入：恢复最近一次对话执行的任务（刷新后 store.task/report 本会丢失，
+// 报告/下载/人工复核入口随之消失）。拉任务终态回填：终态直接落 store.report；
+// 未终态（pending/processing）继续轮询。失败静默（不影响正常流程）。
+export async function restoreLastTask() {
+  if (store.task?.task_id) return
+  const last = loadLastTask()
+  if (!last) return
+  try {
+    const t = await fetchTask(last.module, last.task_id)
+    store.task = { module: last.module, ...t }
+    store.report = t.result_data?.report || null
+    const terminal = ['failed', 'reviewed', 'rejected', 'pending_review'].includes(t.status)
+      || (t.status === 'success' && (!t.review_data || !Object.keys(t.review_data).length))
+    store.nodeStatus.result = terminal
+      ? (['failed'].includes(t.status) ? 'failed' : 'done')
+      : 'running'
+    store.nodeStatus.algorithm = 'done'
+    if (!terminal && (t.status === 'pending' || t.status === 'processing')) startPolling()
+  } catch {
+    // 任务可能已被清理（TTL）：清掉落点防每次载入都白拉一次
+    localStorage.removeItem(LAST_TASK_KEY)
   }
 }
 
@@ -1189,8 +1252,8 @@ export async function restoreTask(item) {
 
 export function resetWorkflow() {
   stopPolling()
-  store.uploadFiles = []
   localStorage.removeItem(UPLOADS_KEY)
+  localStorage.removeItem(LAST_TASK_KEY)
   store.extraFiles = {}
   store.params = defaultParams(store.moduleKey)
   store.parseResult = null

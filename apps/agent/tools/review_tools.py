@@ -34,7 +34,12 @@ def _safe_float(v, default=None):
 
 
 def _vector_stats(geojson_path):
-    """GeoJSON 结果面统计：面数 / 面积分布（几何面积，单位随 CRS，仅用于相对判断）。"""
+    """GeoJSON 结果统计：面数 / 面积或长度分布（几何度量，单位随 CRS，仅用于相对判断）。
+
+    **按几何类型区分度量**（518 案例）：clip_connectfunc 等模块输出 LineString 河段，
+    旧版统一取 `.area` 恒为 0 → 报告「面积统计全为 0.0」误导 + R07 面积离群规则失真。
+    面几何 → area_*；线几何 → length_*；返回 geom_kind 标记维度。
+    """
     try:
         with open(geojson_path, encoding="utf-8") as f:
             data = json.load(f)
@@ -43,48 +48,63 @@ def _vector_stats(geojson_path):
     features = data.get("features") if isinstance(data, dict) else None
     if not isinstance(features, list):
         return None
-    areas, has_nan = [], False
     from shapely.geometry import shape as _shape
 
+    values, has_nan = [], False
+    geom_kind = "polygon"
     for feat in features:
         geom = feat.get("geometry") if isinstance(feat, dict) else None
         if not geom or geom.get("type") in (None, "None"):
             has_nan = True
             continue
         try:
-            poly = _shape(geom)
+            g = _shape(geom)
         except Exception:  # noqa: BLE001
             has_nan = True
             continue
-        if poly.is_empty or not poly.is_valid:
+        if g.is_empty or not g.is_valid:
             has_nan = True
             continue
+        gt = getattr(g, "geom_type", "") or ""
+        if gt in ("LineString", "MultiLineString"):
+            geom_kind = "line"
+        elif gt in ("Polygon", "MultiPolygon"):
+            geom_kind = "polygon"
         try:
-            area = poly.area
-            if not math.isfinite(area):
+            # 线取长度、面取面积（一次遍历内以首个有效几何定维度，混合时以线为准——
+            # 面积对线无意义，长度对面对比度弱但不会伪 0）
+            v = g.length if gt in ("LineString", "MultiLineString") else g.area
+            if not math.isfinite(v):
                 has_nan = True
                 continue
-            areas.append(area)
+            values.append(v)
         except Exception:  # noqa: BLE001
             has_nan = True
-    if not areas:
+    if not values:
         return {
-            "feature_count": len(features),
+            "feature_count": len(features), "geom_kind": geom_kind,
             "area_min": None, "area_median": None, "area_p95": None,
             "area_max": None, "total_area": 0.0, "has_nan": bool(has_nan),
         }
-    areas_sorted = sorted(areas)
-    n = len(areas_sorted)
-    idx = lambda p: areas_sorted[min(n - 1, max(0, int(round(p * (n - 1)))))]  # noqa: E731
-    return {
-        "feature_count": n,
-        "area_min": float(areas_sorted[0]),
+    values_sorted = sorted(values)
+    n = len(values_sorted)
+    idx = lambda p: values_sorted[min(n - 1, max(0, int(round(p * (n - 1)))))]  # noqa: E731
+    stats = {
+        "feature_count": n, "geom_kind": geom_kind,
+        "area_min": float(values_sorted[0]),
         "area_median": float(idx(0.5)),
         "area_p95": float(idx(0.95)),
-        "area_max": float(areas_sorted[-1]),
-        "total_area": float(sum(areas)),
+        "area_max": float(values_sorted[-1]),
+        "total_area": float(sum(values)),
         "has_nan": bool(has_nan),
     }
+    if geom_kind == "line":
+        # 线结果：area_* 字段置 None（面积无意义），长度经 length_* 别名暴露
+        for k in ("area_min", "area_median", "area_p95", "area_max"):
+            stats[f"length_{k.split('_', 1)[1]}"] = stats.pop(k)
+        stats["total_length"] = stats.pop("total_area")
+        stats["area_median"] = stats["area_max"] = None
+    return stats
 
 
 def _raster_stats(tif_path, max_side=512, max_bands=6):
@@ -290,6 +310,25 @@ class VlmVisualReviewTool(Tool):
         # 结果面：result geojson（或 shp 伴生 geojson）→ 多边形列表
         polygons = _load_result_polygons(task.result_files)
         max_side = int(getattr(settings, "REVIEW_VLM_MAX_SIDE", 1024))
+
+        # 叠加可见性守卫（518 案例教训）：结果几何一个都画不出来（如旧版渲染不支持的
+        # 线要素）时，绝不能把「裸影像 + 号称已叠加结果面」的图交给 VLM——必然幻觉出
+        # 不存在的遗漏/合并问题。此时审核降级转人工（判定依据缺失，不静默放行）。
+        from apps.foundation.geo.raster import overlay_drawable_count
+
+        drawn = overlay_drawable_count(polygons)
+        if polygons and drawn == 0:
+            return {
+                "error": "结果几何无法叠加渲染（不支持的可视化类型），视觉复核依据缺失",
+                "degraded": True,
+            }
+        # 叠加事实注入：把「图上到底有没有叠加、叠了几个」显式告知 VLM，
+        # 杜绝「裸图被当成已叠加」的幻觉通道（空结果任务走 R02 空面归因语义）。
+        overlay_facts = (
+            f"叠加事实：本图叠加了 {drawn} 个结果几何（红色）。" if drawn
+            else "叠加事实：本任务结果为空，图上没有任何叠加面。"
+        )
+
         try:
             if polygons:
                 jpeg = render_overlay_polygon(tif_path, polygons, max_dim=max_side)
@@ -311,7 +350,7 @@ class VlmVisualReviewTool(Tool):
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": self._prompt_builder(task.module, stats, "")},
+                    {"type": "text", "text": overlay_facts + self._prompt_builder(task.module, stats, "")},
                     {"type": "image_url", "image_url": {
                         "url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"}},
                 ],
@@ -331,6 +370,30 @@ class VlmVisualReviewTool(Tool):
         if not isinstance(parsed, dict):
             return {"error": "VLM 输出无法解析为 JSON", "degraded": True}
         return _normalize_visual_output(parsed)
+
+
+# VLM 问题类型中文方言 → 枚举归一映射（prompt 已强制枚举，此处兜底模型违规输出的
+# 中文/变体写法——518 案例中 VLM 输出「主体遗漏/拓扑错误」中文类型，不在枚举内，
+# 被误判为「意外模式」转人工，且绕过了 target_missing 的落地建议通道）。
+_ISSUE_TYPE_ALIASES = {
+    "主体遗漏": "target_missing", "大块漏画": "target_missing", "漏画": "target_missing",
+    "漏检": "target_missing", "遗漏": "target_missing",
+    "主体多余": "target_extra", "大块多画": "target_extra", "多画": "target_extra",
+    "误检": "target_extra", "多余": "target_extra",
+    "形状不符": "shape_mismatch", "宏观形状不符": "shape_mismatch",
+    "形状偏差": "shape_mismatch", "边界不符": "shape_mismatch",
+    "拓扑错误": "topology_break", "拓扑断裂": "topology_break",
+    "不封闭": "topology_break", "穿越": "topology_break",
+    "重心偏离": "centroid_offset", "重心偏移": "centroid_offset",
+    "云残留": "cloud_residue", "云雪残留": "cloud_residue", "条带残留": "cloud_residue",
+    "图斑破碎": "fragmentation", "破碎": "fragmentation", "碎片化": "fragmentation",
+}
+
+
+def _normalize_issue_type(t):
+    """问题类型归一：中文同义词/变体 → 审核枚举（未知类型原样返回，交意外模式通道）。"""
+    t = str(t or "").strip()
+    return _ISSUE_TYPE_ALIASES.get(t, t)
 
 
 def _normalize_visual_output(parsed):
@@ -354,7 +417,7 @@ def _normalize_visual_output(parsed):
         return {"error": f"VLM verdict 非法：{verdict!r}（应为 pass/not_meet）", "degraded": True}
     issues = parsed.get("issues")
     issues = [
-        {"type": str(i.get("type") or ""), "description": str(i.get("description") or "")}
+        {"type": _normalize_issue_type(i.get("type")), "description": str(i.get("description") or "")}
         for i in (issues if isinstance(issues, list) else [])
         if isinstance(i, dict) and i.get("type")
     ]

@@ -14,6 +14,8 @@ const STEPS = [
 const EVENT_LABEL = {
   queued: '任务提交',
   algorithm: '算法执行',
+  review: 'AI 审核',
+  report: '报告生成',
   done: '完成',
   failed: '失败',
 }

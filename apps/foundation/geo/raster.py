@@ -206,16 +206,56 @@ def _render_base(src_path, max_dim):
         return None
 
 
-def render_overlay_polygon(src_path, polygons_4326, max_dim=2048):
-    """渲染 JPEG 缩略图并在其上叠画一个或多个 4326 多边形（半透明填充 + 描边）。
+def _overlay_project_coords(coords, src_crs, src_transform, scale):
+    """把一组 (lon, lat) 坐标投影到渲染图像素坐标列表；失败返回 None。"""
+    from rasterio.warp import transform as warp_transform
 
-    供 VLM 矢量面精修的初始视图：让模型看到参照面（原面）所在位置，再判断漏加/多余。
-    polygons_4326：shapely Polygon/MultiPolygon 或 GeoJSON 字典列表。
-    失败返回 None。
+    xs = [c[0] for c in coords]
+    ys = [c[1] for c in coords]
+    gx, gy = warp_transform("EPSG:4326", src_crs, xs, ys)
+    inv = ~src_transform
+    pts = []
+    for lon, lat in zip(gx, gy):
+        col, row = inv * (float(lon), float(lat))
+        pts.append((col * scale, row * scale))
+    return pts
+
+
+def overlay_drawable_count(polygons_4326):
+    """统计可叠加渲染的几何个数（Polygon 需 exterior、Line 需 coords）；失败计 0。
+
+    供审核工具在调 VLM 前校验「叠加是否真的画了东西」：线要素结果
+    （如 clip_connectfunc 的 MultiLineString 河段）在旧版只支持面的渲染里会被
+    全部静默跳过 → VLM 拿到裸影像幻觉出「合并/遗漏」等不存在的问题（518 案例）。
+    """
+    n = 0
+    for poly in polygons_4326 or []:
+        try:
+            geom = poly
+            if isinstance(geom, dict):
+                from shapely.geometry import shape as _shape
+                geom = _shape(geom)
+            gt = getattr(geom, "geom_type", "") or ""
+            if gt in ("LineString", "MultiLineString"):
+                if geom.coords or list(getattr(geom, "geoms", []) or []):
+                    n += 1
+            elif getattr(geom, "exterior", None) is not None:
+                n += 1
+        except Exception:  # noqa: BLE001 —— 单个几何异常不计入
+            continue
+    return n
+
+
+def render_overlay_polygon(src_path, polygons_4326, max_dim=2048):
+    """渲染 JPEG 缩略图并在其上叠画一个或多个 4326 几何（失败返回 None）。
+
+    供 VLM 矢量面精修的初始视图与审核叠加渲染：让模型看到参照面（原面）所在位置，
+    再判断漏加/多余。polygons_4326：shapely Polygon/MultiPolygon/LineString/
+    MultiLineString 或 GeoJSON 字典列表——**面**画半透明填充 + 描边，**线**
+    （如河流连通段的线结果）画不透明粗线，二者都保证在叠加图上清晰可见。
     """
     try:
         from PIL import ImageDraw
-        from rasterio.warp import transform as warp_transform
 
         base = _render_base(src_path, max_dim)
         if base is None:
@@ -226,28 +266,35 @@ def render_overlay_polygon(src_path, polygons_4326, max_dim=2048):
 
         for poly in polygons_4326 or []:
             # 兼容 shapely 与 GeoJSON dict
-            coords = None
-            if isinstance(poly, dict):
+            geom = poly
+            if isinstance(geom, dict):
                 try:
                     from shapely.geometry import shape as _shape
-                    poly = _shape(poly)
+                    geom = _shape(geom)
                 except Exception:  # noqa: BLE001
                     continue
+            gt = getattr(geom, "geom_type", "") or ""
+            if gt in ("LineString", "MultiLineString"):
+                # 线几何（河流中心线/连通段等）：粗实线叠加，保证小尺度下可见
+                lines = [geom] if gt == "LineString" else list(getattr(geom, "geoms", []) or [])
+                for line in lines:
+                    coords = list(getattr(line, "coords", []) or [])
+                    if len(coords) < 2:
+                        continue
+                    pts = _overlay_project_coords(coords, src_crs, src_transform, scale)
+                    if pts:
+                        draw.line(pts, fill=(255, 0, 0, 255), width=lw, joint="curve")
+                continue
+            # 面几何：半透明填充 + 描边
+            coords = None
             try:
-                coords = list(poly.exterior.coords)
+                coords = list(geom.exterior.coords)
             except Exception:  # noqa: BLE001
                 coords = None
             if not coords:
                 continue
-            xs = [c[0] for c in coords]
-            ys = [c[1] for c in coords]
-            gx, gy = warp_transform("EPSG:4326", src_crs, xs, ys)
-            inv = ~src_transform
-            pts = []
-            for lon, lat in zip(gx, gy):
-                col, row = inv * (float(lon), float(lat))
-                pts.append((col * scale, row * scale))
-            if len(pts) < 3:
+            pts = _overlay_project_coords(coords, src_crs, src_transform, scale)
+            if not pts or len(pts) < 3:
                 continue
             draw.polygon(pts, fill=(255, 0, 0, 40), outline=(255, 0, 0, 255), width=lw)
 

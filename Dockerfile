@@ -1,5 +1,10 @@
 FROM python:3.11-slim AS builder
 
+# 安装 GDAL 编译依赖（与 runtime stage 版本一致），供 pip install GDAL 编译绑定
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgdal-dev gdal-bin \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --user --no-cache-dir -r requirements.txt
@@ -32,6 +37,7 @@ ENV PATH=/root/.local/bin:$PATH
 
 COPY . .
 
+RUN chmod +x ./scripts/entrypoint.sh
 RUN python -m compileall -q .
 
 EXPOSE 8000

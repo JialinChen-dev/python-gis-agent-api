@@ -231,7 +231,7 @@ LLM_TOKEN_LATIN_DIVISOR = float(os.environ.get("LLM_TOKEN_LATIN_DIVISOR", "4"))
 
 # === 阶段零：数据质量预检 + 智能大气校正选型（apps.llm.vision / rules / atmos / recommend）===
 # 视觉 VLM（DashScope compatible-mode 多模态；方案 6.7.2 V1 档 qwen3-vl-flash）
-LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "qwen3-vl-flash")
+LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL")
 LLM_VISION_TIMEOUT = int(os.environ.get("LLM_VISION_TIMEOUT", "30"))
 LLM_VISION_MAX_TOKENS = int(os.environ.get("LLM_VISION_MAX_TOKENS", "2048"))
 # 视觉链路独立 key/base_url（用户要求：VLM key 与 LLM 分开）；未设时回退 LLM_API_KEY/LLM_BASE_URL

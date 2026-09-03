@@ -40,6 +40,19 @@ requests==2.32.3
 gunicorn==22.0.0
 uvicorn==0.30.6
 
+# 算法模块隐藏依赖补齐（celery autodiscover 导入 tasks 链必需）：
+# pymysql/Clip_ConnectFunc_main、tqdm/Get_Clip、matplotlib+sklearn/lingdi_v2、
+# onnx 三件套/sea_ea unet、skimage/Four_to_three、numba/water_auto water.py
+pymysql==1.2.0
+tqdm==4.69.0
+matplotlib==3.11.1
+scikit-learn==1.9.0
+scikit-image==0.26.0
+onnx==1.16.2
+onnxruntime==1.18.1
+onnxsim==0.4.36
+numba==0.60.0
+
 # === 深度学习（需从 PyTorch 官方源安装，详见 Dockerfile） ===
 torch==2.13.0
 torchvision==0.28.0

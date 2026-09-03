@@ -16,6 +16,45 @@ __pycache__/
 .pytest_cache/
 
 # 排除本地数据文件（容器用数据卷）
-media/uploads/
-media/results/
+media/
+result/
 logs/
+test_media/
+
+# 排除测试用遥感文件
+*.tif
+*.tif.aux.xml
+*.tif.ovr
+*.geojson
+_water_test_tif/
+裁剪*.tif
+Mentougou_S2_Median*.tif
+
+# 排除外部参照数据（容器用数据卷挂载）
+srcdata/
+bj_ref/
+
+# 排除 shapefile 测试数据
+**/test.shp
+**/test.shx
+**/test.dbf
+**/test.prj
+**/test.cpg
+**/outmask.shp
+**/outmask.shx
+**/outmask.dbf
+**/outmask.prj
+**/outmask.cpg
+
+# 排除构建/开发配置
+.vscode/
+.claude/
+.idea/
+docker-compose*.yml
+Dockerfile
+docs/
+frontend/
+scripts/
+start_dev.bat
+开发文档.md
+LICENSE

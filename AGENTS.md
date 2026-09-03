@@ -55,10 +55,11 @@ python -m celery -A apps.foundation.tasks.celery:app worker -l info -c 2 --max-t
 python manage.py runserver
 ```
 
-Docker 全栈：`docker compose up -d --build`（含 MySQL + PostGIS + Redis + Nginx）。
+Docker 全栈：`docker compose up -d --build`（含 MySQL + PostGIS + Redis + Nginx）。entrypoint.sh 自动等待数据库就绪 + 执行迁移 + collectstatic。
 
 ## 关键约束
 
+- **前端弹窗**：所有 `el-dialog` 弹窗组件必须添加 `append-to-body` 属性，确保弹窗挂载到 `document.body` 而非被父容器限制。当前已修复：`ResultNode.vue`、`AiChatNode.vue` 中的人工复核弹窗。
 - **依赖层级单向**：api → agent → services → foundation。tools/ 禁止反向依赖 agents/
 - **Agent 注册**：`apps/agent/agents/__init__.py` 的 AGENTS 注册表 + AGENT_CHOICES 必须同步，`AppConfig.ready()` fail-fast 校验
 - **Tool 注册**：`apps/agent/tools/__init__.py` 的 TOOLS 注册表，按 `allowed_agents` 装配权限

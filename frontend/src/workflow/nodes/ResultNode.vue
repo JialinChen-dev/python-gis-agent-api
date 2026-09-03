@@ -316,7 +316,7 @@ function onDownloadReport() {
     </div>
 
     <!-- 人工复核弹窗（UX7：带证据图 + 触发项/建议 + approve/reject/修正参数） -->
-    <el-dialog v-model="reviewDialog" title="人工复核" width="640px" :close-on-click-modal="false">
+    <el-dialog v-model="reviewDialog" title="人工复核" width="640px" :close-on-click-modal="false" append-to-body>
       <div class="review-dlg">
         <div class="evidence-box">
           <img v-if="evidenceImg" :src="evidenceImg" alt="审核证据图（结果面叠加）" class="evidence-img" />

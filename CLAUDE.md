@@ -50,8 +50,9 @@ python manage.py test apps.foundation.tests.test_api.HealthCheckTests --settings
 python manage.py test apps.foundation.tests.test_api.ProcessEndpointTests.test_process_with_valid_file --settings config.test_settings
 
 # Docker 部署
-docker compose up -d --build
+docker compose up -d --build           # 首次构建并启动（含 entrypoint 自动迁移/collectstatic）
 docker compose exec django python manage.py <command>
+docker compose logs -f django          # 查看启动日志
 ```
 
 测试要点：
@@ -76,6 +77,7 @@ docker compose exec django python manage.py <command>
 
 ## 关键约定
 
+- **前端弹窗**：所有 `el-dialog` 弹窗组件必须添加 `append-to-body` 属性，确保弹窗挂载到 `document.body` 而非被父容器限制。当前已修复：`ResultNode.vue`、`AiChatNode.vue` 中的人工复核弹窗。
 - 每个模块必须有 `apps/services/<module>/algorithms/algorithm.py` 的 `run()`（签名 `(input_paths, bbox, output_dir, output_name, **extra_params)`）——大多数模块在自有 `tasks.py` 里调用，`apps/foundation/tasks/task_factory.py:create_task_and_enqueue` 为统一建任务入口（默认优先解析模块自有 `<module>_task`，勿 CDD 硬编码通用 `execute_algorithm` 入参）。
 - 任务创建/审核/报告的**公共逻辑全在 foundation**：`task_factory`（建任务+入队，含 attachments 附属文件通道；保存/入队失败任务置 FAILED 并上抛）、Review 信号链（`apps/agent/tasks/review.py`）、Report 信号链（`apps/agent/tasks/report.py`），模块 views 只做薄包装（**禁止覆盖 `process()`**，特殊附件走 `BaseViewSet._process_params_and_attachments` 钩子）。
 - **SSRF 防线**：对外 URL（callback_url / Lead http_request）一律过 `apps/foundation/netguard.py:validate_public_url`（仅公网）；water_auto `huang_*_tif` 仅 MEDIA_ROOT 内 .tif/.tiff 且禁 `/vsi*`。

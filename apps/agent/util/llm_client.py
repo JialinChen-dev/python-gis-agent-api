@@ -87,6 +87,7 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=No
     # 公网瞬态超时（Read timed out / connect）重试：重上下文 agentic 调用常命中，
     # 数次小抖动多数能自愈，显著降低编排降级到 parse 的概率。每次重试前再查取消令牌。
     attempts = max(1, int(getattr(settings, "LLM_TIMEOUT_RETRIES", 0)))
+    _t0 = time.time()
     resp = None
     last_exc = None
     for attempt in range(attempts):
@@ -100,13 +101,33 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=No
             resp = requests.post(
                 _endpoint(base_url), json=payload, headers=headers, **post_kwargs,
             )
-            break
         except requests.RequestException as exc:
             last_exc = exc
+            resp = None
+            logger.warning(
+                "LLM 请求异常（第 %d/%d 次）model=%s err=%s",
+                attempt + 1, attempts, payload.get("model"), exc,
+            )
             if attempt + 1 < attempts:
                 time.sleep(0.5 + attempt * 0.5)  # 0.5s / 1.0s … 小退避
+            continue
+        if resp.status_code == 429 and attempt + 1 < attempts:
+            # 限流（limit_requests）：瞬态，退避重试而非立即熔断降级
+            # （多 agent 并发触发 QPM 限额的典型场景：勾画/编排/审核连发）
+            _wait = 2.0 * (attempt + 1) + 1.0
+            logger.warning(
+                "LLM 限流 429（第 %d/%d 次）model=%s，退避 %ss 后重试",
+                attempt + 1, attempts, payload.get("model"), _wait,
+            )
+            resp.close()
+            resp = None
+            time.sleep(_wait)
+            continue
+        break
     if resp is None:
-        raise LlmError(f"请求 LLM 失败：{last_exc}")
+        if last_exc is not None:
+            raise LlmError(f"请求 LLM 失败：{last_exc}")
+        raise LlmError("请求 LLM 失败：重试次数耗尽（含限流退避）")
     try:
         if cancel_check is not None:
             chunks = []
@@ -120,11 +141,20 @@ def _chat(payload, *, timeout=None, api_key=None, base_url=None, cancel_check=No
             resp._content = b"".join(chunks)
 
         if resp.status_code >= 400:
+            logger.warning(
+                "LLM 响应错误 model=%s status=%s body=%s",
+                payload.get("model"), resp.status_code, resp.text[:200],
+            )
             raise LlmError(f"LLM 接口返回 {resp.status_code}：{resp.text[:300]}")
 
         data = resp.json()
     finally:
         resp.close()
+
+    logger.info(
+        "LLM 调用 model=%s tools=%s 耗时=%dms",
+        payload.get("model"), bool(payload.get("tools")), int((time.time() - _t0) * 1000),
+    )
 
     try:
         return data["choices"][0]["message"]

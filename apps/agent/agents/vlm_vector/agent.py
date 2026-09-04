@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 
 from django.conf import settings
 
@@ -48,6 +49,47 @@ _AGENT = "vlm_vector"
 
 def _cfg(name, default):
     return getattr(settings, name, default)
+
+
+def _coerce_text_tool_calls(msg):
+    """思考版 VL 模型兼容：把 content 里的文本工具意图还原成结构化 tool_calls。
+
+    部分 thinking 模型（如 qwen3-vl-235b-a22b-thinking）在非流式+工具循环下不落
+    结构化 tool_calls，而是把 `[{"tool": name, "arguments": {...}}]` 以纯文本输出在
+    content（enable_thinking=false 对思考版不生效）。这里解析该形态并合成 tool_calls，
+    保证循环对任何模型都可用；已是 tool_calls 或解析失败时原样返回。
+    """
+    if msg.get("tool_calls") or not isinstance(msg.get("content"), str):
+        return msg
+    text = msg["content"].strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```\s*$", "", text)
+    if not (text.startswith("[") or text.startswith("{")):
+        return msg
+    try:
+        arr = json.loads(text)
+    except json.JSONDecodeError:
+        return msg
+    if isinstance(arr, dict):
+        arr = [arr]
+    if not (isinstance(arr, list) and arr and all(isinstance(x, dict) and x.get("tool") for x in arr)):
+        return msg
+    logger.warning("VLM 工具调用以文本形式返回（思考版模型），已解析还原 %d 个工具意图", len(arr))
+    msg = dict(msg)
+    msg["content"] = ""
+    msg["tool_calls"] = [
+        {
+            "id": f"call_text_{i}",
+            "type": "function",
+            "function": {
+                "name": str(x["tool"]),
+                "arguments": json.dumps(x.get("arguments") or {}, ensure_ascii=False),
+            },
+        }
+        for i, x in enumerate(arr)
+    ]
+    return msg
 
 
 # ---------------- 推理缓存（红线#3b：影像+面集 hash，禁止重复付费推理） ----------------
@@ -295,20 +337,20 @@ class VlmVectorAgent(BaseAgent):
         def chat_func(msgs, tools_, choice, step):
             steps[0] = step
             try:
-                return vision.vision_chat(
+                return _coerce_text_tool_calls(vision.vision_chat(
                     msgs, tools=tools_, tool_choice=choice,
                     model=refine_model, max_tokens=refine_max_tokens, cancel_check=cancel_check,
-                )
+                ))
             except LlmError as exc:
                 # provider 拒收 required/指定函数（部分兼容服务 4xx）→ 降级 auto 重试一次；
                 # 仍失败则由外层熔断回退原面（红线#2）；用户取消不重试直接上抛
                 if isinstance(exc, LlmCancelled):
                     raise
                 logger.warning("refine tool_choice %r 被拒，降级 auto 重试: %s", choice, exc)
-                return vision.vision_chat(
+                return _coerce_text_tool_calls(vision.vision_chat(
                     msgs, tools=tools_, tool_choice="auto",
                     model=refine_model, max_tokens=refine_max_tokens, cancel_check=cancel_check,
-                )
+                ))
 
         def build_tools(step):
             return [t.spec(state) for t in self._tools]
@@ -441,9 +483,13 @@ class VlmVectorAgent(BaseAgent):
             if from_scratch and not polys:
                 # 从零勾画未产出任何区域：降级返回（提示人工标注/换影像），不阻断主链路。
                 # 注意：此时 state["finalized"] 可能为 True（VLM 直接 finalize 提交空面集）。
+                # 带上 VLM 末次文本（截断）便于定位「为什么没调工具」。
+                reason = "从零勾画失败：VLM 未勾画出任何目标区域（请人工标注或更换影像）"
+                if last_vlm_text[0]:
+                    reason += f"；VLM末次文本：{last_vlm_text[0][:120]}"
                 return _vector_result(orig_geojson, refined_geojson, steps[0], state["actions"],
                                       degraded=True,
-                                      reason="从零勾画失败：VLM 未勾画出任何目标区域（请人工标注或更换影像）",
+                                      reason=reason,
                                       orig_render=orig_render, refined_render=refined_render)
             if not state["finalized"]:
                 # 未显式调 finalize：视为当前面集已收敛并自动提交，不再降级、不跳过确认。

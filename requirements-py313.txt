@@ -1,0 +1,67 @@
+# Python 3.13 专用锁定版本（Windows 本地开发环境 .venv313）
+# 与 requirements.txt（Python 3.11 / Docker 容器，生产口径）二选一使用：
+#   - 容器/生产：pip install -r requirements.txt（Python 3.11）
+#   - 本地 Windows + Python 3.13：pip install -r requirements-py313.txt
+# 差异原因：requirements 锁定的旧版本（numpy 1.26.4 / rasterio 1.3.10 / Django 4.2 等）
+# 均无 cp313 wheel，Python 3.13 下必须使用新版本线。
+# GDAL 无 Windows 官方 wheel，需先安装 cgohlke wheel：
+#   pip install https://github.com/cgohlke/geospatial-wheels/releases/download/v2024.9.22/GDAL-3.9.2-cp313-cp313-win_amd64.whl
+# torch 需从 PyTorch 官方 CPU 源安装：
+#   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
+
+# === 框架 ===
+django==6.0.7
+djangorestframework==3.17.1
+djangorestframework-simplejwt==5.5.1
+django-cors-headers==4.9.0
+django-filter==26.1
+django-celery-results==2.6.0
+
+# === 数据库 ===
+mysqlclient==2.2.8
+psycopg2-binary==2.9.12
+
+# === 异步任务 ===
+celery==5.6.3
+redis==8.0.1
+
+# === 空间处理 ===
+numpy==2.4.6
+scipy==1.18.0
+GDAL==3.9.2
+rasterio==1.5.0
+geopandas==1.1.4
+shapely==2.1.2
+pyproj==3.7.2
+utm==0.8.1
+opencv-python-headless==5.0.0.93
+
+# === 数据处理 ===
+Pillow==12.3.0
+pandas==3.0.3
+openpyxl==3.1.5
+python-docx==1.2.0
+
+# === HTTP ===
+requests==2.32.3
+gunicorn==26.2.0
+uvicorn==0.51.0
+
+# === 深度学习（PyTorch CPU 源） ===
+torch==2.13.0
+torchvision==0.28.0
+
+# === 工具 ===
+python-dotenv==1.2.2
+python-dateutil==2.9.0.post0
+
+# === 算法模块依赖（含隐藏依赖补齐，见开发文档） ===
+pymysql==1.2.0
+tqdm==4.70.0
+matplotlib==3.11.1
+scikit-learn==1.9.0
+scikit-image==0.26.0
+onnx==1.22.0
+onnxruntime==1.29.0
+onnxsim==0.7.3
+numba==0.67.0

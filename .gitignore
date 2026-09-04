@@ -12,6 +12,7 @@ dist/
 .env
 config/settings_local.py
 .venv311/
+.venv313/
 
 # 数据库
 db.sqlite3

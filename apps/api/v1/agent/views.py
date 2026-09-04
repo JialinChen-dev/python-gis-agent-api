@@ -354,6 +354,10 @@ class ConversationViewSet(viewsets.ModelViewSet):
     pagination_class = StandardPagination
 
     def get_queryset(self):
+        if self.action != "list":
+            # 详情/删除不过滤 agent：Lead 编排会话（agent=lead）也要能按 pk 直取，否则 404
+            return Conversation.objects.all().annotate(message_count=Count("messages"))
+
         agent = self.request.query_params.get("agent") or "llm_param"
         return (
             Conversation.objects.filter(agent=agent)

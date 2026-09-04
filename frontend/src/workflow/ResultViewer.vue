@@ -311,8 +311,12 @@ watch(
   (has) => { if (has && !execDyn.value) jumpToDrawableFrame() },
 )
 
-// 影像与叠加层同比例容器（cover 模式下不再锁定宽高比，让容器自由撑满检视台）
-const stageStyle = computed(() => null)
+// 影像与叠加层同比例容器（aspect-ratio 撑开，避免 contain 错位）
+const stageStyle = computed(() => {
+  const f = cur.value
+  if (!f || !f.width || !f.height) return null
+  return { aspectRatio: `${f.width} / ${f.height}` }
+})
 
 const taskState = computed(() => {
   const t = store.task
@@ -679,20 +683,18 @@ const feats = computed(() => cur.value?.data?.features || [])
 /* 影像 + 标记叠加层：同一容器等比撑开，避免 object-fit 下 SVG 错位 */
 .stage {
   position: relative;
-  flex: 1;
-  width: 100%;
-  height: 100%;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
   z-index: 1;
   animation: swell .3s ease both;
-  overflow: hidden;
-  padding: 5%;
-  box-sizing: border-box;
 }
 .stage .frame-img {
   display: block;
+  max-width: 100%;
+  max-height: 100%;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: 2px;
 }
 .bbox-overlay {

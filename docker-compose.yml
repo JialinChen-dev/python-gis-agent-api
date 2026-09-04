@@ -14,18 +14,25 @@ services:
     build: .                                           # 使用 Dockerfile 构建 Django 镜像
     command: >                                         # 容器启动命令: gunicorn + uvicorn worker
       gunicorn config.wsgi:application
-      -w 4                                             # 4 个 worker 进程
-      -k uvicorn.workers.UvicornWorker                 # 使用 Uvicorn ASGI worker
-      --bind 0.0.0.0:8000                              # 监听 8000 端口
-      --max-requests 1200                              # 每个 worker 最多处理 1200 请求后重启
-      --max-requests-jitter 100                        # 重启请求数抖动值, 防止集体重启
-      --timeout 300                                     # worker 超时秒数
+      -w 4                                             
+      -k uvicorn.workers.UvicornWorker                 
+      --bind 0.0.0.0:8000                              
+      --max-requests 1200                              
+      --max-requests-jitter 100                        
+      --timeout 300                                    
     volumes:
       - .:/app                                          # 挂载项目代码到 /app (热更新)
       - media_data:/app/media                           # 持久化用户上传/结果文件
       - static_data:/app/static                         # 持久化静态文件
       - ./srcdata:/mnt/srcdata                          # 算法参照数据（水体掩膜/模型权重等）
     env_file: .env                                      # 从 .env 文件加载环境变量
+    environment:                                        # 显式定义数据库环境变量（与 .env 保持一致）
+      # MySQL (default 数据库)
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      # PostgreSQL/PostGIS (spatial 数据库)
+      PG_HOST: postgis
+      PG_PORT: 5432
     ports:
       - "8000:8000"                                     # 宿主机 8000 -> 容器 8000
     depends_on:
@@ -53,6 +60,11 @@ services:
       - media_data:/app/media
       - ./srcdata:/mnt/srcdata                          # 算法参照数据
     env_file: .env
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      PG_HOST: postgis
+      PG_PORT: 5432
     depends_on:
       django:
         condition: service_started
@@ -69,6 +81,11 @@ services:
     volumes:
       - .:/app
     env_file: .env
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      PG_HOST: postgis
+      PG_PORT: 5432
     depends_on:
       django:
         condition: service_started
@@ -96,7 +113,6 @@ services:
   mysql:
     image: mysql:8.0
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}          # root 密码 (来自 .env)
       MYSQL_DATABASE: ${MYSQL_NAME}                        # 初始创建的数据库名 (来自 .env)
       MYSQL_USER: ${MYSQL_USER}                            # 业务用户名 (来自 .env)
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}                    # 业务用户密码 (来自 .env)

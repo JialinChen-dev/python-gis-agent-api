@@ -89,7 +89,7 @@ DATABASES = {
         "HOST": os.environ.get("FOREST_LAND_OPTICS_DB_HOST", "117.50.164.132"),
         "PORT": int(os.environ.get("FOREST_LAND_OPTICS_DB_PORT", "5433")),
         "USER": os.environ.get("FOREST_LAND_OPTICS_DB_USER", "postgres"),
-        "PASSWORD": os.environ.get("FOREST_LAND_OPTICS_DB_PASSWORD", "zkyaircas728"),
+        "PASSWORD": os.environ.get("FOREST_LAND_OPTICS_DB_PASSWORD", ""),
     },
 }
 

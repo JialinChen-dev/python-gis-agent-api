@@ -51,7 +51,9 @@ python manage.py test apps.foundation.tests.test_api.HealthCheckTests --settings
 
 ```powershell
 # Windows 本地：双窗口（或 start_dev.bat）
-python -m celery -A apps.foundation.tasks.celery:app worker -l info -c 2 --max-tasks-per-child 50
+# 注意：Windows 下必须 --pool=threads（celery 5.4.0 的 billiard spawn 池在 Windows 有
+# IPC 信号量缺陷，子进程秒崩 WinError 6/PermissionError 5）；容器/Linux 用默认 prefork 即可
+python -m celery -A apps.foundation.tasks.celery:app worker -l info -c 2 --pool=threads --max-tasks-per-child 50
 python manage.py runserver
 ```
 

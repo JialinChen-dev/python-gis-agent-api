@@ -32,3 +32,11 @@ if os.name == "nt":
 app = Celery("remote_sensing")
 app.config_from_object("django.conf:settings", namespace="CELERY")
 app.autodiscover_tasks()
+
+# Windows 默认强制 threads 池：celery 5.4.0 的 billiard spawn/prefork 池在 Windows 有
+# IPC 信号量缺陷，子进程收到任务即崩（WinError 6 句柄无效 / PermissionError 5），
+# celery 5.5+ 才修复；threads 池不经过进程 IPC，实测任务执行正常。CLI 未显式传 --pool
+# 时读取 conf.worker_pool 兜底（celery 5.4 bin/worker.py 的默认池回退键），
+# 裸命令 `celery -A ... worker` 在 Windows 直接可用；容器/Linux 不受影响。
+if os.name == "nt":
+    app.conf.worker_pool = "threads"
